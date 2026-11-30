@@ -1,47 +1,23 @@
-//! `envar` `mode: spec`: a service's documented environment variables and,
-//! for each, named values that break its rule.
-//!
-//! # Design notes
-//!
-//! **Chosen:** the specification is a small YAML file written from the
-//! service's documentation, `VARIABLE: { <type>: <options>, used_when: … }`.
-//! Each type has a fixed catalog of invalid values with stable names, like
-//! `mode: schema` for JSON fields, so a saved case names what it sent and
-//! `replay` rebuilds it. Textual values carry a `nadir-` marker so they can
-//! be searched for in the program's output without false matches.
-
 use std::path::Path;
 
 use serde_yaml::Value;
 
-/// One variable's rule.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecRule {
     pub kind: SpecType,
-    /// The variable is only read when these other variables have these values.
     pub used_when: Vec<(String, String)>,
-    /// Catalog cases the documentation allows (for example `empty` when an
-    /// empty value means the default).
     pub skip: Vec<String>,
-    /// No default: without the variable the program must refuse to start.
-    /// Otherwise an `unset` case expects it to start with its default.
     pub required: bool,
 }
 
-/// The case that removes the variable from the environment. It only runs
-/// when the base environment sets the variable (otherwise it is the base).
 pub const UNSET_CASE: &str = "unset";
 
-/// A file case built from the variable's own file in the working directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prepared {
-    /// The file with this mode (`max_mode` plus one forbidden bit).
     Mode(u32),
-    /// The file padded with newlines past `max_size`.
     Size(u64),
 }
 
-/// Group/other read and write bits, with their case names.
 const PERMISSION_BITS: &[(&str, u32)] = &[
     ("group_readable", 0o040),
     ("other_readable", 0o004),
@@ -49,8 +25,6 @@ const PERMISSION_BITS: &[(&str, u32)] = &[
     ("other_writable", 0o002),
 ];
 
-/// The prepared cases of a rule: a permission case per bit beyond
-/// `max_mode`, and `too_large` with `max_size`.
 pub fn prepared(kind: &SpecType) -> Vec<(&'static str, Prepared)> {
     let SpecType::File { max_mode, max_size, .. } = kind else {
         return Vec::new();
@@ -69,15 +43,10 @@ pub fn prepared(kind: &SpecType) -> Vec<(&'static str, Prepared)> {
     cases
 }
 
-/// Where a prepared case's file goes in the working directory.
 pub fn prepared_path(variable: &str, case: &str) -> String {
     format!("nadir-files/{variable}/{case}")
 }
 
-/// Every case of `variable`, in order: the catalog, the prepared file cases
-/// and `unset` (`None`: the variable removed). The prepared and `unset`
-/// cases need the variable in the base environment: they start from its
-/// file, or remove it.
 pub fn cases_for(
     variable: &str,
     rule: &SpecRule,
@@ -98,9 +67,6 @@ pub fn cases_for(
     out
 }
 
-/// Build the prepared files of `variable` in `workdir` from its file
-/// (`base_value`, relative to the working directory). A missing file
-/// leaves them out: those cases then find no file.
 pub fn prepare(workdir: &Path, variable: &str, rule: &SpecRule, base_value: &str) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let source = workdir.join(base_value);
@@ -116,7 +82,6 @@ pub fn prepare(workdir: &Path, variable: &str, rule: &SpecRule, base_value: &str
         match how {
             Prepared::Mode(mode) => std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(mode))?,
             Prepared::Size(size) => {
-                // Trailing newlines keep the content otherwise valid.
                 let mut bytes = std::fs::read(&destination)?;
                 let wanted = usize::try_from(size).unwrap_or(usize::MAX).saturating_add(1);
                 if bytes.len() < wanted {
@@ -129,21 +94,15 @@ pub fn prepare(workdir: &Path, variable: &str, rule: &SpecRule, base_value: &str
     Ok(())
 }
 
-/// Whether the `unset` case applies to `name` with this base environment.
 pub fn unset_applies(name: &str, rule: &SpecRule, base_env: Option<&std::collections::HashMap<String, String>>) -> bool {
     base_env.is_some_and(|env| env.contains_key(name)) && !rule.skip.iter().any(|skipped| skipped == UNSET_CASE)
 }
 
-/// What a documented variable accepts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecType {
     Enum(Vec<String>),
     Bool,
     Int { min: Option<i64>, max: Option<i64> },
-    /// `max_mode`: the most permissive mode the documentation allows (one
-    /// case per group/other read or write bit beyond it); `max_size`: the
-    /// largest size in bytes (a `too_large` case). Both are prepared from
-    /// the variable's own file.
     File { readable: bool, writable: bool, max_mode: Option<u32>, max_size: Option<u64> },
     Dir,
     Filename,
@@ -157,17 +116,13 @@ pub enum SpecType {
     Nonempty,
 }
 
-/// Files the working directory gets so `unreadable` and `regular_file`
-/// cases point at something real.
 pub const UNREADABLE_FILE: &str = "nadir-unreadable";
 pub const REGULAR_FILE: &str = "nadir-file";
 
-/// The `absolute` value of `filename`: a file in the system temp directory.
 fn absolute_file() -> String {
     std::env::temp_dir().join("nadir-absolute-file").to_string_lossy().into_owned()
 }
 
-/// Load a specification, keeping the file's order.
 pub fn load(path: &Path) -> Result<Vec<(String, SpecRule)>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     parse(&text).map_err(|error| format!("{}: {error}", path.display()))
@@ -303,7 +258,6 @@ fn parse_type(key: &str, options: &Value) -> Result<SpecType, String> {
             known_options(&["readable", "writable", "max_mode", "max_size"])?;
             let max_mode = match option(options, "max_mode") {
                 None => None,
-                // "0600" (or 600): octal digits.
                 Some(value) => {
                     let text = match value {
                         Value::String(text) => text.clone(),
@@ -362,7 +316,6 @@ fn parse_type(key: &str, options: &Value) -> Result<SpecType, String> {
     })
 }
 
-/// The invalid values of a rule, `(stable name, value)`, in catalog order.
 pub fn cases(rule: &SpecRule) -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = vec![("empty", String::new())];
     let mut push = |name: &'static str, value: String| out.push((name, value));
@@ -409,9 +362,6 @@ pub fn cases(rule: &SpecRule) -> Vec<(&'static str, String)> {
         SpecType::Filename => {
             push("with_separator", "nadir/file".into());
             push("dot_dot", "..".into());
-            // A path the program could write if it joins without checking:
-            // an absolute path replaces the base directory. It points into
-            // the system temp directory, so an accepted value stays harmless.
             push("absolute", absolute_file());
         }
         SpecType::SocketAddr => {
@@ -458,14 +408,11 @@ pub fn cases(rule: &SpecRule) -> Vec<(&'static str, String)> {
         }
         SpecType::Nonempty => {}
     }
-    // Every documented value is text: bytes that are not UTF-8 break any type.
     out.push(("non_unicode", super::osvalue::non_unicode()));
     out.retain(|(name, _)| !rule.skip.iter().any(|skipped| skipped == name));
     out
 }
 
-/// The variables whose `used_when` the base environment satisfies, and the
-/// skipped ones with the reason.
 pub fn applicable<'a>(
     spec: &'a [(String, SpecRule)],
     base_env: &std::collections::HashMap<String, String>,
@@ -542,7 +489,6 @@ FLAG: { bool: {} }
                 ("overflow", "99999999999999999999999".into()), ("non_unicode", nonutf8),
             ]
         );
-        // `negative` is skipped when it equals `below_min`.
         assert!(!names(SpecType::Int { min: Some(0), max: None }).contains(&"negative"));
         assert_eq!(names(SpecType::Hex { length: Some(64) }), ["empty", "short", "long", "not_hex", "non_unicode"]);
         assert_eq!(cases(&rule(SpecType::Hex { length: Some(4) }))[1].1, "aaa");
@@ -565,7 +511,6 @@ FLAG: { bool: {} }
         assert_eq!(cases(&lenient[0].1).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["empty", "other_word"]);
     }
 
-
     #[test]
     fn file_limits_prepare_permission_and_size_cases_from_the_variable_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -580,7 +525,6 @@ FLAG: { bool: {} }
         let cases = cases_for("KEY", &spec[0].1, Some(&base));
         assert!(cases.contains(&("too_large".into(), Some("nadir-files/KEY/too_large".into()))), "{cases:?}");
         assert_eq!(cases.last(), Some(&("unset".into(), None)));
-        // Without the variable in the base there is no file to start from.
         assert!(!cases_for("KEY", &spec[0].1, None).iter().any(|(name, _)| name == "too_large"));
 
         let dir = std::env::temp_dir().join(format!("nadir-prepare-{}", std::process::id()));

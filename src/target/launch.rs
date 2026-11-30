@@ -1,14 +1,3 @@
-//! Start an experiment's `target` process for a CLI run, wait until it is
-//! ready, and report on it afterwards.
-//!
-//! # Design notes
-//!
-//! **Chosen:** the target listens on the address of `adapters.http.base_url`;
-//! `${target.port}` expands to that port. Paths in the `target` block are
-//! relative to the experiment file, like `adapters.http.openapi`. The running
-//! process is shared between the CLI (which stops it and reports on it) and the
-//! workflow runner (which polls it to detect a crash mid-case).
-
 use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::Path;
@@ -18,20 +7,24 @@ use std::time::Duration;
 use url::{Host, Url};
 
 use crate::experiment::selectors::{parse_binding_value, BindingParseResult, Reference};
-use crate::experiment::types::{CompositePart, TargetConfig};
+use crate::execution::deadline::{time_left, Deadline};
+use crate::experiment::types::{CompositePart, Experiment, TargetConfig};
 use crate::target::monitor::ProcessMonitor;
+use crate::target::process::TERM_GRACE;
 use crate::target::supervisor::{ManagedTarget, ProcessStatus, StartupError, StopError};
 
-/// Lines of target stderr shown in diagnostics.
 const STDERR_EXCERPT_LINES: usize = 20;
 
-/// Errors while launching the target for a run.
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     #[error("target: adapters.http.base_url must be an IP literal URL to start target.command")]
     Address,
     #[error("target: cannot use the experiment directory {path}: {error}")]
     Directory { path: String, error: std::io::Error },
+    #[error("target.cwd: cannot use {path}: {error}")]
+    WorkingDirectory { path: std::path::PathBuf, error: std::io::Error },
+    #[error("target.command must specify a program")]
+    Command,
     #[error(
         "target: {0} is already accepting connections; stop that service or remove the target block"
     )]
@@ -46,91 +39,121 @@ pub enum LaunchError {
     Startup { error: StartupError, stderr: String },
 }
 
-/// A target process started for this run.
 pub struct RunningTarget {
     process: Rc<RefCell<ManagedTarget>>,
     secrets: Vec<String>,
 }
 
-/// Start `config.command`, then wait for `config.ready.path` to return 2xx.
-///
-/// `secrets` are redacted from any stderr excerpt in errors and reports.
+pub(crate) struct PreparedTarget {
+    address: SocketAddr,
+    base_url: String,
+    config: TargetConfig,
+}
+
 pub fn launch(
     config: &TargetConfig,
     base_url: &str,
     experiment_dir: &Path,
     secrets: Vec<String>,
 ) -> Result<RunningTarget, LaunchError> {
-    let address = socket_address(base_url).ok_or(LaunchError::Address)?;
-    if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
-        return Err(LaunchError::AddressInUse(address));
+    PreparedTarget::prepare(config, base_url, experiment_dir)?.start(secrets, Deadline::default())
+}
+
+impl PreparedTarget {
+    pub(crate) fn for_experiment(
+        experiment: &Experiment,
+        directory: &Path,
+    ) -> Result<Option<Self>, LaunchError> {
+        experiment.target.as_ref().map(|config| {
+            let http = experiment.protocols.http.as_ref().ok_or(LaunchError::Address)?;
+            Self::prepare(config, &http.base_url, directory)
+        }).transpose()
     }
 
-    let experiment_dir = experiment_dir
-        .canonicalize()
-        .map_err(|error| LaunchError::Directory {
-            path: experiment_dir.display().to_string(),
+    fn prepare(config: &TargetConfig, base_url: &str, directory: &Path) -> Result<Self, LaunchError> {
+        let address = socket_address(base_url).ok_or(LaunchError::Address)?;
+        let directory = directory.canonicalize().map_err(|error| LaunchError::Directory {
+            path: directory.display().to_string(),
             error,
         })?;
-    let mut config = config.clone();
-    let port = address.port();
-    config.command = config
-        .command
-        .iter()
-        .map(|value| expand(value, port))
-        .collect::<Result<_, _>>()?;
-    for value in config.env.values_mut() {
-        *value = expand(value, port)?;
+        let mut config = config.clone();
+        for value in config.command.iter_mut().chain(config.env.values_mut()) {
+            *value = expand(value, address.port())?;
+        }
+        if config.command.first().is_none_or(|program| program.trim().is_empty()) {
+            return Err(LaunchError::Command);
+        }
+
+        let cwd = match &config.cwd {
+            Some(cwd) => directory.join(cwd),
+            None => directory,
+        };
+        let directory_error = |error| LaunchError::WorkingDirectory { path: cwd.clone(), error };
+        if !cwd.metadata().map_err(directory_error)?.is_dir() {
+            return Err(directory_error(std::io::ErrorKind::NotADirectory.into()));
+        }
+        config.cwd = Some(cwd.to_string_lossy().into_owned());
+        Ok(Self { address, base_url: base_url.to_owned(), config })
     }
-    let cwd = match &config.cwd {
-        Some(cwd) => experiment_dir.join(cwd),
-        None => experiment_dir,
-    };
-    config.cwd = Some(cwd.to_string_lossy().into_owned());
 
+    pub(crate) fn ready_url(&self) -> String {
+        format!("{}{}", self.base_url.trim_end_matches('/'), self.config.ready.path)
+    }
 
-    let mut process =
-        ManagedTarget::start(&config, address.port()).map_err(|error| LaunchError::Startup {
+    pub(crate) fn start(self, secrets: Vec<String>, deadline: Deadline) -> Result<RunningTarget, LaunchError> {
+        let Self { address, config, .. } = self;
+        let expired = || LaunchError::Startup { error: StartupError::DeadlineExpired, stderr: String::new() };
+        let (probe_at, _) = deadline.limit(Duration::from_millis(200));
+        if TcpStream::connect_timeout(&address, time_left(probe_at).map_err(|_| expired())?).is_ok() {
+            return Err(LaunchError::AddressInUse(address));
+        }
+        if deadline.expired() {
+            return Err(expired());
+        }
+        let mut process = ManagedTarget::start(&config, address.port()).map_err(|error| LaunchError::Startup {
             error,
             stderr: String::new(),
         })?;
-    let timeout = Duration::from_millis(config.ready.timeout_ms);
-    if let Err(error) = process.wait_ready(address, &config.ready.path, timeout) {
-        let _ = process.stop();
-        return Err(LaunchError::Startup {
-            error,
-            stderr: stderr_excerpt(&process.stderr_tail(), &secrets),
-        });
-    }
+        let timeout = Duration::from_millis(config.ready.timeout_ms);
+        if let Err(error) = process.wait_ready_before(address, &config.ready.path, timeout, deadline) {
+            let (stop_at, _) = deadline.limit(TERM_GRACE);
+            let _ = process.stop_with_grace(stop_at.saturating_duration_since(std::time::Instant::now()));
+            return Err(LaunchError::Startup {
+                error,
+                stderr: stderr_excerpt(&process.stderr_tail(), &secrets),
+            });
+        }
 
-    Ok(RunningTarget {
-        process: Rc::new(RefCell::new(process)),
-        secrets,
-    })
+        Ok(RunningTarget {
+            process: Rc::new(RefCell::new(process)),
+            secrets,
+        })
+    }
 }
 
 impl RunningTarget {
-    /// A monitor the workflow runner polls to notice that the target exited.
     pub fn monitor(&self) -> Box<dyn ProcessMonitor> {
         Box::new(SharedMonitor(self.process.clone()))
     }
 
-    /// PID of the target process while it runs.
     pub fn pid(&self) -> Option<u32> {
         self.process.borrow().pid()
     }
 
-    /// Stop the target. If it exited on its own (waiting up to `grace` for an
-    /// exit in progress), describe the exit and include the end of its stderr.
     pub fn finish(self, grace: Duration) -> (Option<String>, Result<(), StopError>) {
+        self.finish_before(grace, Deadline::default())
+    }
+
+    pub(crate) fn finish_before(self, grace: Duration, run_deadline: Deadline) -> (Option<String>, Result<(), StopError>) {
         let mut process = self.process.borrow_mut();
-        let deadline = std::time::Instant::now() + grace;
+        let (deadline, _) = run_deadline.limit(grace);
         let mut status = process.is_running();
         while status == ProcessStatus::Running && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_millis(20)));
             status = process.is_running();
         }
-        let stopped = process.stop();
+        let (stop_at, _) = run_deadline.limit(TERM_GRACE);
+        let stopped = process.stop_with_grace(stop_at.saturating_duration_since(std::time::Instant::now()));
         let report = match status {
             ProcessStatus::Exited { code, signal } => Some(format!(
                 "target process exited unexpectedly ({}){}",
@@ -151,7 +174,6 @@ impl ProcessMonitor for SharedMonitor {
     }
 }
 
-/// Expand `${target.port}` and `${env.NAME[:-default]}` in a target value.
 fn expand(value: &str, port: u16) -> Result<String, LaunchError> {
     let parts = match parse_binding_value(&serde_json::Value::String(value.to_owned())) {
         BindingParseResult::Reference(reference) => vec![CompositePart::Reference(reference)],
@@ -183,7 +205,6 @@ fn expand(value: &str, port: u16) -> Result<String, LaunchError> {
     Ok(expanded)
 }
 
-/// `exit code 1` / `signal 9`.
 pub fn describe_exit(code: Option<i32>, signal: Option<i32>) -> String {
     match (code, signal) {
         (Some(code), _) => format!("exit code {code}"),
@@ -202,7 +223,6 @@ fn socket_address(base_url: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, url.port_or_known_default()?))
 }
 
-/// The last lines of stderr, with each hidden value replaced by `[hidden]`.
 fn stderr_excerpt(stderr: &[u8], secrets: &[String]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = text.lines().collect();
@@ -257,7 +277,6 @@ mod tests {
         assert!(!excerpt.contains("line 11\n"), "{excerpt}");
         assert!(excerpt.contains("line 30"), "{excerpt}");
         assert!(excerpt.ends_with("password is [hidden]"), "{excerpt}");
-        // Values shorter than four characters are never hidden.
         assert!(excerpt.contains("line 21"), "{excerpt}");
         assert!(!excerpt.contains("hunter22"), "{excerpt}");
         assert_eq!(stderr_excerpt(b"", &[]), "");

@@ -1,8 +1,3 @@
-//! Static validation of `RawExperiment` before resolution.
-//!
-//! Validates structural constraints that can be checked from the YAML
-//! alone, without needing OpenAPI contracts.
-
 use std::collections::HashSet;
 
 use crate::config::types::{
@@ -15,7 +10,6 @@ use crate::experiment::selectors::{
 };
 use crate::experiment::step_references::{StepReferenceError, StepReferences};
 
-/// Run static validation on a deserialized `RawExperiment`.
 pub fn validate_raw_experiment(raw: &RawExperiment) -> Result<(), String> {
     if raw.version != 1 {
         return Err(format!(
@@ -52,10 +46,7 @@ fn validate_exploration(exploration: &Option<RawExploration>) -> Result<(), Stri
         return Ok(());
     };
 
-    // Validate strategy. `fuzz` runs without a target too; with one, it also
-    // detects crashes.
     match expl.strategy.as_str() {
-        // Enumeration changes one part per case.
         "enumerate" if expl.max_fields.is_some() => {
             return Err("exploration max_fields requires strategy: fuzz".into());
         }
@@ -80,7 +71,6 @@ fn validate_exploration(exploration: &Option<RawExploration>) -> Result<(), Stri
         }
     }
 
-    // Validate seed if present
     if let Some(seed) = expl.seed {
         if seed == 0 {
             return Err("exploration seed must be non-zero".into());
@@ -95,12 +85,10 @@ fn validate_target(target: Option<&RawTarget>) -> Result<(), String> {
         return Ok(());
     };
 
-    // Command must not be empty
     if target.command.is_empty() {
         return Err("target.command must contain at least one element".into());
     }
 
-    // Coverage requires target (already ensured by presence)
     if let Some(coverage) = &target.coverage {
         validate_coverage(coverage)?;
     }
@@ -109,7 +97,6 @@ fn validate_target(target: Option<&RawTarget>) -> Result<(), String> {
 }
 
 fn validate_coverage(coverage: &crate::config::types::RawCoverage) -> Result<(), String> {
-    // Validate transport name
     match coverage.transport.as_str() {
         "mmap_file" | "afl_shm" => {}
         other => {
@@ -120,7 +107,6 @@ fn validate_coverage(coverage: &crate::config::types::RawCoverage) -> Result<(),
         }
     }
 
-    // Validate map_size is a power of two
     if !coverage.map_size.is_power_of_two() {
         return Err(format!(
             "coverage map_size {} is not a power of two",
@@ -146,7 +132,6 @@ fn validate_coverage(coverage: &crate::config::types::RawCoverage) -> Result<(),
 }
 
 fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
-    // Check for duplicate step IDs
     let mut seen_ids: HashSet<&str> = HashSet::new();
     for step in steps {
         if !seen_ids.insert(&step.id) {
@@ -193,11 +178,6 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
         }
     }
 
-    // Check that bound body fields are not also mutated (within the same
-    // step). Fields compare by path segment, so `metadata` and
-    // `metadata.source` overlap but `subtitle` and `title` do not. Header and
-    // path values may be bound and mutated: the baseline sends the bound
-    // value and each mutated case replaces it.
     for step in steps {
         let (Some(cases), Some(bind_map)) = (&step.cases, &step.bind) else {
             continue;
@@ -226,7 +206,6 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
         }
     }
 
-    // Oracle ids identify findings, so they must exist and be unique per step.
     for step in steps {
         let mut oracle_ids: HashSet<&str> = HashSet::new();
         for oracle in &step.oracles {
@@ -257,14 +236,12 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
         }
     }
 
-    // Check for duplicate example IDs within each step
     for step in steps {
         if let Some(cases) = &step.cases {
             validate_example_ids(&step.id, &cases.examples)?;
         }
     }
 
-    // Protocol-specific validation
     for step in steps {
         match step.protocol.as_str() {
             "http" | "http_raw" => {
@@ -287,7 +264,6 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
         }
     }
 
-    // Envar mutator validation
     for step in steps {
         let Some(cases) = &step.cases else { continue };
         for mutator in &cases.mutators {
@@ -302,21 +278,60 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
             } else if mutator.edits.is_some() {
                 return Err(format!("step '{}': edits is an option of use: body", step.id));
             }
+            validate_flips(step, mutator)?;
             if mutator.r#use != "malform" && mutator.sizes.is_some() {
                 return Err(format!("step '{}': sizes is an option of use: malform", step.id));
             }
-            if mutator.r#use != "envfile"
-                && (mutator.file.is_some() || mutator.limits.is_some() || mutator.prohibited.is_some())
-            {
+            if mutator.r#use == "json" && step.protocol == "cli" {
+                validate_cli_json_mutator(step, mutator)?;
+            }
+            let file_option = mutator.r#use == "envfile"
+                || (step.protocol == "cli" && matches!(mutator.r#use.as_str(), "json" | "body"));
+            if !file_option && mutator.file.is_some() {
                 return Err(format!(
-                    "step '{}': file, limits and prohibited are options of use: envfile",
+                    "step '{}': file is an option of use: envfile, and of use: json and body in cli steps",
                     step.id
                 ));
+            }
+            if mutator.expect.is_some() && !(step.protocol == "cli" && matches!(mutator.r#use.as_str(), "json" | "body")) {
+                return Err(format!(
+                    "step '{}': expect is an option of use: json and body with file in cli steps (use expect_status for key renames)",
+                    step.id
+                ));
+            }
+            if mutator.r#use != "envfile" && (mutator.limits.is_some() || mutator.prohibited.is_some()) {
+                return Err(format!("step '{}': limits and prohibited are options of use: envfile", step.id));
             }
         }
     }
 
     Ok(())
+}
+
+const MAX_FLIPS: u16 = 4096;
+
+fn validate_flips(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
+    let Some(count) = mutator.flips else { return Ok(()) };
+    let id = &step.id;
+    if count == 0 || count > MAX_FLIPS {
+        return Err(format!("step '{id}': flips must be between 1 and {MAX_FLIPS}"));
+    }
+    match mutator.r#use.as_str() {
+        "body" if mutator.edits.is_some() => Err(format!("step '{id}': use: body takes flips or edits, not both")),
+        "body" => Ok(()),
+        "json" | "http" | "envar" if mutator.keys.is_some() => {
+            Err(format!("step '{id}': flips changes values, not key names (remove keys or flips)"))
+        }
+        "json" | "http" | "envar" if !mutator.mode.as_deref().is_some_and(super::modes::is_generator) => Err(format!(
+            "step '{id}': flips requires mode: {} (the alphabet of the new characters)",
+            super::modes::generator_list()
+        )),
+        "json" | "http" | "envar" if mutator.length.is_some() => {
+            Err(format!("step '{id}': flips keeps the original length; remove length"))
+        }
+        "json" | "http" | "envar" => Ok(()),
+        other => Err(format!("step '{id}': flips is an option of use: json, http, envar and body (found use: {other})")),
+    }
 }
 
 fn validate_cli_step(step: &RawStep) -> Result<(), String> {
@@ -328,17 +343,19 @@ fn validate_cli_step(step: &RawStep) -> Result<(), String> {
         .map_err(|error| format!("step '{}': {error}", step.id))
 }
 
-/// `use: body`: an http step, a text mode and at most `edits`.
 fn validate_body_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
-    if step.protocol != "http" {
+    if !matches!(step.protocol.as_str(), "http" | "cli") {
         return Err(format!(
-            "step '{}': mutator 'use: body' requires protocol 'http', found '{}'",
+            "step '{}': mutator 'use: body' requires protocol 'http' or 'cli', found '{}'",
             step.id, step.protocol
         ));
     }
+    if step.protocol == "cli" {
+        validate_mutated_file(step, "body", mutator.file.as_deref())?;
+    }
     if let Some(mode) = mutator.mode.as_deref() {
-        if !["alpha", "alphanum", "num", "raw"].contains(&mode) {
-            return Err(format!("step '{}': use: body takes mode: alpha, alphanum, num or raw (found {mode})", step.id));
+        if !super::modes::ModeOwner::Body.accepts(mode) {
+            return Err(format!("step '{}': use: body takes mode: {} (found {mode})", step.id, super::modes::generator_list()));
         }
     }
     if mutator.edits.is_some_and(|edits| edits.max == 0 || edits.max > 64) {
@@ -363,7 +380,40 @@ fn validate_body_mutator(step: &RawStep, mutator: &crate::config::types::RawMuta
     Ok(())
 }
 
-/// `use: envfile`: a cli step, the file it breaks, and only its own options.
+fn validate_mutated_file(step: &RawStep, mutator: &str, file: Option<&str>) -> Result<(), String> {
+    match file {
+        None | Some("") => Err(format!(
+            "step '{}': use: {mutator} in a cli step requires 'file' (a workdir.copy destination)",
+            step.id
+        )),
+        Some(file) if file.contains(':') => {
+            Err(format!("step '{}': use: {mutator} file '{file}' must not contain ':'", step.id))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn validate_cli_json_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
+    validate_mutated_file(step, "json", mutator.file.as_deref())?;
+    if mutator.fields.as_ref().is_none_or(Vec::is_empty) {
+        return Err(format!("step '{}': use: json in a cli step requires 'fields'", step.id));
+    }
+    let foreign = [
+        ("variables", mutator.variables.is_some()),
+        ("spec", mutator.spec.is_some()),
+        ("keys", mutator.keys.is_some()),
+        ("rename_to", mutator.rename_to.is_some()),
+        ("expect_status", mutator.expect_status.is_some()),
+        ("seed", mutator.seed.is_some()),
+        ("repetitions", mutator.repetitions.is_some()),
+        ("only", mutator.only.is_some()),
+    ];
+    if let Some((name, _)) = foreign.iter().find(|(_, present)| *present) {
+        return Err(format!("step '{}': '{name}' does not apply to 'use: json' in a cli step", step.id));
+    }
+    Ok(())
+}
+
 fn validate_envfile_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
     if step.protocol != "cli" {
         return Err(format!(
@@ -403,11 +453,6 @@ fn validate_envfile_mutator(step: &RawStep, mutator: &crate::config::types::RawM
     Ok(())
 }
 
-/// Known generative modes for `envar`.
-const ENVAR_MODES: &[&str] = &["alpha", "alphanum", "num", "raw", "absent", "edge_cases", "unconstrained"];
-/// The `envar` modes that generate text and accept `length`.
-const ENVAR_GENERATORS: &[&str] = &["alpha", "alphanum", "num", "raw"];
-
 fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
     if step.protocol != "cli" {
         return Err(format!(
@@ -416,7 +461,6 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
         ));
     }
 
-    // Fields of other mutators would be silently ignored: reject them.
     let foreign = [
         ("fields", mutator.fields.is_some()),
         ("repetitions", mutator.repetitions.is_some()),
@@ -432,7 +476,6 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
         ));
     }
 
-    // `mode: spec` lists its variables in the specification file.
     if mutator.mode.as_deref() == Some("spec") {
         if mutator.spec.as_deref().is_none_or(str::is_empty) {
             return Err(format!("step '{}': envar mode: spec requires 'spec'", step.id));
@@ -463,12 +506,9 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
         )
     })?;
 
-    // With `env_file` the variables are only known after reading it.
     let step_env = step.env.as_ref().filter(|_| step.env_file.is_none());
     let mut seen_vars: HashSet<&str> = HashSet::new();
 
-    // `all` and `spec` take the list form's options; their names are known
-    // once the base environment and the specification are read.
     let no_names = Vec::new();
     match variables {
         crate::config::types::EnvarVariables::List(_)
@@ -495,10 +535,10 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
                 }
             }
             match (mutator.mode.as_deref(), mutator.path.as_deref(), &mutator.values) {
-                (Some(mode), _, _) if !ENVAR_MODES.contains(&mode) => {
+                (Some(mode), _, _) if !super::modes::ModeOwner::Envar.accepts(mode) => {
                     return Err(format!(
                         "step '{}': unknown envar mode '{}' (expected one of: {})",
-                        step.id, mode, ENVAR_MODES.join(", ")
+                        step.id, mode, super::modes::ModeOwner::Envar.modes().join(", ")
                     ));
                 }
                 (_, Some(""), _) => {
@@ -513,12 +553,12 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
                 Some(_) if mutator.mode.is_none() => {
                     return Err(format!("step '{}': envar 'length' requires 'mode'", step.id));
                 }
-                Some(_) if !mutator.mode.as_deref().is_some_and(|mode| ENVAR_GENERATORS.contains(&mode)) => {
+                Some(_) if !mutator.mode.as_deref().is_some_and(super::modes::is_generator) => {
                     return Err(format!(
                         "step '{}': envar mode: {} takes no 'length' (only {})",
                         step.id,
                         mutator.mode.as_deref().unwrap_or_default(),
-                        ENVAR_GENERATORS.join(", ")
+                        super::modes::GENERATOR_MODES.join(", ")
                     ));
                 }
                 Some(length) if length.reference.is_none() => {
@@ -569,7 +609,6 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
                         ));
                     }
                 }
-                // Each rule must have exactly one of value, values or path.
                 let given = [rule.value.is_some(), rule.values.is_some(), rule.path.is_some()];
                 match given.iter().filter(|present| **present).count() {
                     0 => {
@@ -602,12 +641,10 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
     Ok(())
 }
 
-/// Two dotted paths overlap when they are equal or one is a prefix of the other.
 fn paths_overlap(first: &[&str], second: &[&str]) -> bool {
     first.iter().zip(second).all(|(a, b)| a == b)
 }
 
-/// Check that example IDs are unique within a step.
 fn validate_example_ids(step_id: &str, examples: &[crate::config::types::RawExample]) -> Result<(), String> {
     let mut seen: HashSet<&str> = HashSet::new();
     for example in examples {
@@ -641,14 +678,11 @@ fn validate_binding_reference(
     }
 }
 
-// ── Tests ──────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::types::*;
 
-    /// Helper: create a minimal valid experiment block.
     fn minimal_block() -> RawExperimentBlock {
         RawExperimentBlock {
             name: "test".into(),
@@ -809,7 +843,6 @@ mod tests {
             validate_step(step_with_bind_and_mutator("body.metadata.source", "json", "metadata.id"))
                 .is_ok()
         );
-        // A bound header can be mutated: each case replaces the bound value.
         assert!(validate_step(step_with_bind_and_mutator(
             "header.accept-language",
             "headers",
@@ -871,7 +904,6 @@ mod tests {
     fn test_rejects_forward_reference() {
         let mut block = minimal_block();
         let mut step1 = make_step("login");
-        // Reference step2 which is declared later
         step1.bind = Some(
             vec![(
                 "body.token".into(),
@@ -963,9 +995,6 @@ mod tests {
 
     #[test]
     fn test_rejects_non_loopback_base_url() {
-        // Base URL validation is done in validate() once we have the URL parser.
-        // For now, this is tested at the protocol level. We'll add it when the
-        // HttpAdapter validator is implemented.
     }
 
     #[test]
@@ -1018,10 +1047,6 @@ mod tests {
 
     #[test]
     fn test_rejects_coverage_without_target() {
-        // Coverage without target is already enforced by the type system
-        // (coverage is a field on RawTarget). The validation just ensures
-        // that if coverage is set, the parent target exists, which is
-        // structurally guaranteed.
     }
 
     #[test]
@@ -1071,8 +1096,6 @@ mod tests {
 
     #[test]
     fn test_accepts_both_examples() {
-        // This test is in config/mod.rs as it uses the `load` function
-        // which reads actual files.
     }
 
     #[test]
@@ -1195,7 +1218,6 @@ mod tests {
         assert!(err.contains("unknown envar mode"), "{err}");
     }
 
-    /// Helper: produce a step with fields that make the CLI validator happy
     fn make_missing_step_defaults(protocol: &str) -> RawStep {
         RawStep {
             id: "tmp".into(),

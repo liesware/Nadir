@@ -1,12 +1,9 @@
-//! Select fields from a completed HTTP or CLI observation.
-
 use crate::adapters::http::transport::HttpObservation;
 use crate::formats::json;
 
 #[derive(Debug)]
 pub enum StepObservation {
     Http(HttpObservation),
-    /// Result of executing a CLI command.
     Cli(crate::adapters::cli::CliObservation),
     #[cfg(test)]
     InMemory(serde_json::Value),
@@ -47,13 +44,16 @@ impl StepObservation {
                 ObservationSelector::ProcessStdout => {
                     SelectedValue::Present(serde_json::Value::String(cli.stdout.clone()))
                 }
+                ObservationSelector::ProcessStdoutJson(path) => match json::decode(cli.stdout.trim().as_bytes()) {
+                    Ok(root) => select_json_path(&root, path),
+                    Err(_) => SelectedValue::Missing,
+                },
                 ObservationSelector::ProcessStderr => {
                     SelectedValue::Present(serde_json::Value::String(cli.stderr.clone()))
                 }
                 ObservationSelector::ProcessTimedOut => {
                     SelectedValue::Present(serde_json::Value::Bool(cli.timed_out))
                 }
-                // Only `service` steps have these.
                 ObservationSelector::ProcessReady => match cli.ready {
                     Some(ready) => SelectedValue::Present(serde_json::Value::Bool(ready)),
                     None => SelectedValue::Missing,
@@ -75,7 +75,6 @@ impl StepObservation {
 use crate::experiment::selectors::{JsonPathSegment, ObservationSelector};
 use serde_json::Value;
 
-/// A selector can fail to observe a response, or observe a response without the field.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SelectedValue {
     Unavailable(ObservationError),
@@ -124,6 +123,7 @@ pub(crate) fn select_response(
         ObservationSelector::Step { .. }
         | ObservationSelector::ProcessExitCode
         | ObservationSelector::ProcessStdout
+        | ObservationSelector::ProcessStdoutJson(_)
         | ObservationSelector::ProcessStderr
         | ObservationSelector::ProcessTimedOut
         | ObservationSelector::ProcessReady
@@ -137,8 +137,6 @@ pub(crate) fn select_response(
 fn select_json_path(root: &Value, path: &[JsonPathSegment]) -> SelectedValue {
     json::get(root, path).cloned().map_or(SelectedValue::Missing, SelectedValue::Present)
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -207,7 +205,6 @@ mod tests {
             JsonPathSegment::Key("id".into()),
         ]);
         let result = select_response(&selector, &obs);
-        // items is an object, not an array → Missing
         assert_eq!(result, SelectedValue::Missing);
     }
 
@@ -228,7 +225,6 @@ mod tests {
             JsonPathSegment::Key("value".into()),
         ]);
         let result = select_response(&selector, &obs);
-        // null is a present JSON value
         assert_eq!(result, SelectedValue::Present(serde_json::Value::Null));
     }
 

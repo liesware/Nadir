@@ -1,14 +1,6 @@
-//! LibAFL input wrapper: MultipartInput ↔ CasePlan conversion.
-//!
-//! Maps Nadir's typed case plans to LibAFL's `MultipartInput` format
-//! and back. Each mutable part becomes a named `BytesInput`.
-
 use crate::experiment::types::ReplacementValue;
 use crate::mutation::{CasePlan, PartDescriptor};
 
-/// Convert a `CasePlan` to a set of part values for LibAFL.
-///
-/// Returns a vector of `(part_name, value_bytes)` pairs in canonical order.
 pub fn case_plan_to_parts(plan: &CasePlan) -> Vec<(String, Vec<u8>)> {
     plan.descriptors
         .iter()
@@ -21,16 +13,13 @@ pub fn case_plan_to_parts(plan: &CasePlan) -> Vec<(String, Vec<u8>)> {
                     serde_json::to_vec(v).unwrap_or_default()
                 }
                 Some(ReplacementValue::Absent) => Vec::new(),
-                None => Vec::new(), // baseline value
+                None => Vec::new(),
             };
             (desc.canonical_selector.clone(), value)
         })
         .collect()
 }
 
-/// Convert LibAFL part values back to a `CasePlan`.
-///
-/// Uses the canonical descriptors to map part indices back to replacements.
 pub fn parts_to_case_plan(
     parts: &[(String, Vec<u8>)],
     descriptors: &[PartDescriptor],
@@ -76,7 +65,6 @@ pub fn parts_to_case_plan(
     })
 }
 
-/// Errors during input conversion.
 #[derive(Debug, thiserror::Error)]
 pub enum InputConversionError {
     #[error("part count mismatch: expected {expected}, got {got}")]
@@ -86,8 +74,6 @@ pub enum InputConversionError {
     #[error("invalid UTF-8 in JSON part: {0}")]
     InvalidUtf8(String),
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

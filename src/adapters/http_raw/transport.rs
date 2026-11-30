@@ -1,19 +1,4 @@
-//! A loopback-only TCP client that writes request bytes exactly as given and
-//! reads whatever comes back.
-//!
-//! # Design notes
-//!
-//! **Chosen:** the client first waits half the timeout for an answer with
-//! the connection open: servers such as hyper drop a pending response when
-//! the client half-closes. If nothing arrives by then, it shuts down its
-//! write side, so a server waiting for bytes a malformed request promised (a
-//! long `Content-Length`, a missing empty line) sees the end of the request
-//! and can answer or close. Only a server that does neither within the full
-//! timeout is reported as a timeout. The response reader tolerates anything: it
-//! skips `1xx` responses, reads the body by `Content-Length`, `chunked` or
-//! until the connection closes, and keeps at most `MAX_RESPONSE_BODY` bytes.
-
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -24,7 +9,6 @@ use crate::adapters::http::transport::{
     validate_loopback, FailurePhase, HttpObservation, TransportError, MAX_RESPONSE_BODY,
 };
 
-/// Most bytes read for the status line and headers.
 const MAX_HEAD: usize = 64 * 1024;
 
 pub struct RawClient {
@@ -35,7 +19,6 @@ pub struct RawClient {
 }
 
 impl RawClient {
-    /// A client for `base_url`, which must be a loopback IP literal.
     pub fn new(base_url: &Url, timeout: Duration) -> Result<Self, TransportError> {
         validate_loopback(base_url)?;
         let host = base_url.host_str().unwrap_or_default();
@@ -54,7 +37,6 @@ impl RawClient {
         Ok(Self { address: SocketAddr::new(ip, port), host, timeout, requests_sent: AtomicU32::new(0) })
     }
 
-    /// The `Host` header value for well-formed requests.
     pub fn host(&self) -> &str {
         &self.host
     }
@@ -63,30 +45,41 @@ impl RawClient {
         self.requests_sent.load(Ordering::Relaxed)
     }
 
-    /// Write `bytes`, end the request, and read the response.
     pub fn send(&self, bytes: &[u8]) -> Result<HttpObservation, TransportError> {
-        let deadline = Instant::now() + self.timeout;
-        let mut stream = TcpStream::connect_timeout(&self.address, self.timeout)
-            .map_err(|error| TransportError::ConnectionFailed(error.to_string(), FailurePhase::BeforeHeaders))?;
+        self.send_until(bytes, Instant::now() + self.timeout, false)
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub(crate) fn send_until(&self, bytes: &[u8], deadline: Instant, run_limited: bool)
+        -> Result<HttpObservation, TransportError>
+    {
+        use crate::execution::deadline::{time_left, write_until};
+        let timeout = time_left(deadline).map_err(|_| TransportError::Timeout(FailurePhase::BeforeHeaders))?;
         self.requests_sent.fetch_add(1, Ordering::Relaxed);
+        let mut stream = TcpStream::connect_timeout(&self.address, timeout)
+            .map_err(|error| {
+                if error.kind() == ErrorKind::TimedOut {
+                    TransportError::Timeout(FailurePhase::BeforeHeaders)
+                } else {
+                    TransportError::ConnectionFailed(error.to_string(), FailurePhase::BeforeHeaders)
+                }
+            })?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(self.timeout));
-        // A server may answer and close before reading everything (431 for
-        // huge headers): a failed write still leaves a response to read.
-        let _ = stream.write_all(bytes).and_then(|()| stream.flush());
+        let _ = write_until(&mut stream, bytes, deadline);
         let patience = Instant::now() + self.timeout / 2;
-        read_response(&mut stream, patience.min(deadline), deadline)
+        read_response(&mut stream, patience.min(deadline), deadline, run_limited)
     }
 }
 
-/// What reading produced before the connection ended or the deadline passed.
 enum Ended {
     Closed,
     Reset,
     Timeout,
 }
 
-/// Read into `buffer` until `done` says so, the connection ends, or the deadline.
 fn read_until(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
@@ -117,7 +110,6 @@ fn read_until(
     None
 }
 
-/// End of the header block (`\r\n\r\n`, or `\n\n` from a lenient server).
 fn head_end(bytes: &[u8]) -> Option<(usize, usize)> {
     let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|at| (at, at + 4));
     let lf = bytes.windows(2).position(|window| window == b"\n\n").map(|at| (at, at + 2));
@@ -127,12 +119,11 @@ fn head_end(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// Read the response. Until `patience` the request stays open; after it,
-/// the write side is shut down and reading continues until `deadline`.
 fn read_response(
     stream: &mut TcpStream,
     patience: Instant,
     deadline: Instant,
+    run_limited: bool,
 ) -> Result<HttpObservation, TransportError> {
     let mut buffer = Vec::new();
     let mut ended = read_until(stream, &mut buffer, patience, MAX_HEAD, |bytes| head_end(bytes).is_some());
@@ -176,7 +167,6 @@ fn read_response(
             })
             .collect();
         buffer.drain(..body_start);
-        // Interim responses (100 Continue) precede the real one.
         if (100..200).contains(&status) {
             ended = read_until(stream, &mut buffer, deadline, MAX_HEAD, |bytes| head_end(bytes).is_some());
             continue;
@@ -191,11 +181,11 @@ fn read_response(
         } else {
             read_until(stream, &mut buffer, deadline, MAX_RESPONSE_BODY, |_| false)
         };
-        if matches!(ended, Some(Ended::Timeout)) && !chunked && length.is_none_or(|length| buffer.len() < length) {
-            // Headers arrived but the body never finished.
-            if length.is_some() {
-                return Err(TransportError::Timeout(FailurePhase::DuringBodyRead));
-            }
+        if run_limited && matches!(ended, Some(Ended::Timeout)) {
+            return Err(TransportError::Timeout(FailurePhase::DuringBodyRead));
+        }
+        if matches!(ended, Some(Ended::Timeout)) && !chunked && length.is_some_and(|length| buffer.len() < length) {
+            return Err(TransportError::Timeout(FailurePhase::DuringBodyRead));
         }
         let mut body = if chunked { decode_chunked(&buffer).0 } else { buffer };
         if let Some(length) = length {
@@ -207,7 +197,6 @@ fn read_response(
     }
 }
 
-/// The data of a chunked body so far, and whether the last chunk arrived.
 fn decode_chunked(bytes: &[u8]) -> (Vec<u8>, bool) {
     let mut data = Vec::new();
     let mut at = 0;
@@ -238,11 +227,27 @@ fn excerpt(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use super::*;
     use std::net::TcpListener;
     use std::thread;
 
-    /// A one-connection server that reads the request to EOF, then runs `reply`.
+    #[test]
+    fn counts_refused_connections_but_skips_expired_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let client = RawClient::new(&url, Duration::from_millis(500)).unwrap();
+        let bytes = b"GET / HTTP/1.1\r\n\r\n";
+        assert!(matches!(
+            client.send_until(bytes, Instant::now(), true),
+            Err(TransportError::Timeout(FailurePhase::BeforeHeaders))
+        ));
+        assert_eq!(client.requests_sent(), 0);
+        assert!(matches!(client.send(bytes), Err(TransportError::ConnectionFailed(..))));
+        assert_eq!(client.requests_sent(), 1);
+    }
+
     fn serve(reply: impl FnOnce(&mut TcpStream, Vec<u8>) + Send + 'static) -> (RawClient, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -277,7 +282,6 @@ mod tests {
 
     #[test]
     fn waits_before_half_closing_like_servers_that_drop_responses_on_eof() {
-        // Like hyper: once the client half-closes, the pending answer is dropped.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let worker = thread::spawn(move || {
@@ -296,8 +300,6 @@ mod tests {
         assert_eq!(client.send(b"GET / HTTP/1.1\r\n\r\n").unwrap().status, 200);
         worker.join().unwrap();
 
-        // A server that waits for promised bytes gets the end of the request
-        // after half the timeout, and can still answer before the timeout.
         let (client, worker) = serve(|stream, request| {
             assert!(request.ends_with(b"\r\n\r\nshort"));
             stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -312,10 +314,10 @@ mod tests {
     #[test]
     fn closes_resets_and_silence_are_told_apart() {
         let (client, worker) = serve(|_, _| {});
-        assert!(matches!(client.send(b"GET / HTTP/1.1\r\n\r\n"), Err(TransportError::Closed(FailurePhase::BeforeHeaders))));
+        let result = client.send(b"GET / HTTP/1.1\r\n\r\n");
+        assert!(matches!(result, Err(TransportError::Closed(FailurePhase::BeforeHeaders))), "{result:?}");
         worker.join().unwrap();
 
-        // A server that never answers nor closes.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let worker = thread::spawn(move || {
@@ -329,7 +331,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(800));
         worker.join().unwrap();
 
-        // Unread request data makes the kernel answer the close with a reset.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let worker = thread::spawn(move || {

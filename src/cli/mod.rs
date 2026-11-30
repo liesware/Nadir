@@ -1,5 +1,3 @@
-//! CLI dispatch and regression output.
-
 mod args;
 mod debugger;
 mod incidents;
@@ -16,9 +14,11 @@ use clap::Parser;
 use crate::artifacts::regression_record;
 use crate::evaluation::case::RunStatus;
 use crate::execution::runner::StepOutcome;
+use crate::execution::deadline::Deadline;
 use crate::execution::WorkflowRunner;
 use crate::experiment::types::ExplorationStrategy;
 use crate::exploration::{self, RunBudget};
+use crate::target::launch::PreparedTarget;
 use crate::{config, replay, reporting, storage, target};
 
 pub enum Exit {
@@ -48,14 +48,7 @@ pub fn run() -> ExitCode {
     };
 
     let result = match command {
-        args::Command::Validate { experiment } => load_configuration(&experiment).map(|loaded| {
-            eprintln!(
-                "experiment '{}' is valid ({} steps)",
-                loaded.experiment.name,
-                loaded.experiment.steps.len()
-            );
-            Exit::Success
-        }),
+        args::Command::Validate { experiment, runtime } => cmd_validate(&experiment, runtime),
         args::Command::Run {
             corpus: Some(_), ..
         } => Err("--corpus is unavailable in this release".into()),
@@ -79,51 +72,43 @@ fn load_configuration(path: &Path) -> Result<config::ResolvedExperiment, String>
     Ok(configuration)
 }
 
-/// Prepare the runner. `target.coverage` is still rejected here, before any
-/// process starts.
-fn regression_runner(configuration: &config::ResolvedExperiment) -> Result<WorkflowRunner, String> {
+fn cmd_validate(path: &Path, runtime: bool) -> Result<Exit, String> {
+    let configuration = load_configuration(path)?;
+    if runtime {
+        prepare_runtime(&configuration)?;
+    } else {
+        WorkflowRunner::check_capabilities(&configuration.experiment)
+            .map_err(|error| error.to_string())?;
+    }
+    eprintln!(
+        "experiment '{}' is valid ({} steps)",
+        configuration.experiment.name,
+        configuration.experiment.steps.len()
+    );
+    Ok(Exit::Success)
+}
+
+fn prepare_runtime(
+    configuration: &config::ResolvedExperiment,
+) -> Result<(WorkflowRunner, Option<PreparedTarget>), String> {
     let runner = WorkflowRunner::from_resolved(configuration).map_err(|error| error.to_string())?;
+    let target = PreparedTarget::for_experiment(&configuration.experiment, &configuration.directory)
+        .map_err(|error| error.to_string())?;
     for name in runner.short_hidden() {
         eprintln!(
             "warning: hidden variable '{name}' has fewer than {} characters and is not hidden",
             crate::inspect::MIN_HIDDEN_LEN
         );
     }
-    Ok(runner)
+    Ok((runner, target))
 }
 
 fn cmd_run(path: &Path) -> Result<Exit, String> {
     let configuration = load_configuration(path)?;
-    let mut runner = regression_runner(&configuration)?;
-    let progress = Rc::new(RefCell::new(progress::ProgressDisplay::new()));
-    let target = start_target(&configuration, &mut runner)?;
+    let (mut runner, target) = prepare_runtime(&configuration)?;
+    target::process::enable_terminal_cleanup()?;
     let destination = storage::RunDirectory::reserve(&configuration.directory)
         .map_err(|error| error.to_string())?;
-    eprintln!("Endpoints: {}", runner.endpoint_count());
-    let templates = runner.request_templates();
-    if !templates.is_empty() {
-        let mut display = progress.borrow_mut();
-        if display.interactive() {
-            let width = display.size().0;
-            display.set_print(debugger::template_rows(&templates, width, runner.hidden_values()));
-        } else {
-            eprintln!("{}", debugger::template_rows(&templates, 100, runner.hidden_values()).join("\n"));
-        }
-    }
-    // Keys are read (raw mode) only while `debug` has something to show.
-    let mut keys = None;
-    if configuration.experiment.steps.iter().any(|step| step.debug.is_some()) {
-        keys = debugger::Keys::start(&progress.borrow());
-        let signals = keys.as_ref().map(debugger::Keys::signals);
-        runner.set_inspector(Some(Box::new(debugger::Debugger::new(progress.clone(), signals))));
-    }
-    let secrets = runner.hidden_values().to_vec();
-    let mut incidents = incidents::IncidentRecorder::default();
-    let mut on_case_evidence = |case: &crate::evaluation::case::EvaluatedCase, number, oracle_evidence| {
-        incidents.record_case(&configuration, case, number, &secrets, oracle_evidence, |kind, row| {
-            progress.borrow_mut().add_evidence(kind, row);
-        });
-    };
     let max_cases = configuration.experiment.max_cases.get();
     let mut budget = match configuration.experiment.exploration.strategy {
         ExplorationStrategy::Enumerate => RunBudget::new(max_cases, None, None),
@@ -137,7 +122,33 @@ fn cmd_run(path: &Path) -> Result<Exit, String> {
             Some(Duration::from_secs(u64::from(duration_s))),
         ),
     };
-    progress.borrow_mut().start_clock();
+    let target = start_target(target, &mut runner, budget.deadline())?;
+    let progress = Rc::new(RefCell::new(progress::ProgressDisplay::new()));
+    eprintln!("Endpoints: {}", runner.endpoint_count());
+    let templates = runner.request_templates();
+    if !templates.is_empty() {
+        let mut display = progress.borrow_mut();
+        if display.interactive() {
+            let width = display.size().0;
+            display.set_print(debugger::template_rows(&templates, width, runner.hidden_values()));
+        } else {
+            eprintln!("{}", debugger::template_rows(&templates, 100, runner.hidden_values()).join("\n"));
+        }
+    }
+    let mut keys = None;
+    if configuration.experiment.steps.iter().any(|step| step.debug.is_some()) {
+        keys = debugger::Keys::start(&progress.borrow());
+        let signals = keys.as_ref().map(debugger::Keys::signals);
+        runner.set_inspector(Some(Box::new(debugger::Debugger::new(progress.clone(), signals))));
+    }
+    let secrets = runner.hidden_values().to_vec();
+    let mut incidents = incidents::IncidentRecorder::default();
+    let mut on_case_evidence = |case: &crate::evaluation::case::EvaluatedCase, number, oracle_evidence| {
+        incidents.record_case(&configuration, case, number, &secrets, oracle_evidence, |kind, row| {
+            progress.borrow_mut().add_evidence(kind, row);
+        });
+    };
+    progress.borrow_mut().start_clock(budget.started_at());
     let result = exploration::enumerate::run_with_progress(
         &mut runner,
         &configuration.experiment,
@@ -145,10 +156,12 @@ fn cmd_run(path: &Path) -> Result<Exit, String> {
         &mut |snapshot| progress.borrow_mut().update(snapshot),
         &mut on_case_evidence,
     );
+    let elapsed = budget.elapsed();
     runner.set_inspector(None);
-    // Restore the terminal before anything else is printed.
     drop(keys);
     let mut progress = progress.borrow_mut();
+    progress.clear();
+    finish_target(target, Duration::ZERO, budget.deadline());
     let result = result.map_err(|error| match error {
         crate::execution::runner::RunError::StoppedByUser => {
             "stopped by the user before the baseline was sent; nothing was recorded".to_owned()
@@ -156,21 +169,18 @@ fn cmd_run(path: &Path) -> Result<Exit, String> {
         error => format!("could not execute the regression workflow: {error}"),
     })?;
     let written = destination
-        .write(&configuration, &result, runner.hidden_values(), incidents.transport_errors())
+        .write(&configuration, &result, runner.hidden_values(), incidents.transport_errors(), elapsed)
         .map_err(|error| error.to_string())?;
     let sections = progress.final_sections();
-    let duration = progress.final_duration();
-    progress.clear();
-    // The enumeration already waited for any exit in progress.
-    finish_target(target, Duration::ZERO);
+    let duration = progress::ProgressDisplay::final_duration(elapsed);
     reporting::print_regression_run(
-        path, &result, &written, &progress.cases_line(), duration.as_deref(), &sections,
+        path, &result, &written, &progress.cases_line(written.record.counters.cases_executed),
+        Some(&duration), &sections,
     );
     Ok(regression_exit(result.status()))
 }
 
 fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
-    // `startup:refuses · serve · VECTIS_MODE=other_word · started (ready)`.
     let envar = record.regression_plan.as_ref().and_then(|plan| plan.envar.as_ref());
     if let Some(crate::artifacts::EnvarRef { step_id, variable, case }) = envar {
         let change = match case {
@@ -189,7 +199,6 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
             return format!("{} · {step_id} · {change} · {observed}", check.oracle_id);
         }
     }
-    // `envfile:refuses · serve · .env:unknown_name · exited 0`.
     if let Some(envfile) = record.regression_plan.as_ref().and_then(|plan| plan.envfile.as_ref()) {
         let observed = record
             .step_results
@@ -201,6 +210,28 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
         if let Some(observed) = observed {
             return format!("envfile:refuses · {} · {} · {observed}", envfile.step_id, envfile.name);
         }
+    }
+    let file_rules = [
+        crate::evaluation::case::FILE_HANDLED_RULE,
+        crate::evaluation::case::FILE_REFUSES_RULE,
+        crate::evaluation::case::FILE_EXPECT_RULE,
+    ];
+    let file_failure = record.step_results.iter().find_map(|step| {
+        let check = step.oracle_verdicts.iter()
+            .find(|check| file_rules.contains(&check.oracle_id.as_str()) && check.verdict == "fail")?;
+        Some((step.step_id.as_str(), check.oracle_id.as_str(), check.observed.as_deref().unwrap_or("field absent").trim_matches('"').to_owned()))
+    });
+    if let (Some((step_id, rule, observed)), Some(plan)) = (file_failure, record.regression_plan.as_ref()) {
+        let change = match (&plan.variant, &plan.fuzz) {
+            (Some(variant), _) => format!(
+                "{}={}",
+                variant.selector.strip_prefix(crate::experiment::types::FILE_SELECTOR_PREFIX).unwrap_or(&variant.selector),
+                variant.name()
+            ),
+            (None, Some(fuzz)) => format!("random case (seed {}, iteration {})", fuzz.seed, fuzz.iteration),
+            (None, None) => "file changed".into(),
+        };
+        return format!("{rule} · {step_id} · {change} · {observed}");
     }
     let malform = record.regression_plan.as_ref().and_then(|plan| plan.malform.as_ref());
     if let Some(malform) = malform {
@@ -230,12 +261,15 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
 
 fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {
     let configuration = load_configuration(path)?;
-    let mut runner = regression_runner(&configuration)?;
+    let (mut runner, target) = prepare_runtime(&configuration)?;
     let replay_error = |error| format!("replay {}: {error}", record.display());
-    // Check the saved case before starting a target process for it.
     let prepared =
         replay::prepare_replay(record, &configuration, &runner).map_err(replay_error)?;
-    let target = start_target(&configuration, &mut runner)?;
+    if prepared.envfile_base_unverified() {
+        eprintln!("Original envfile base is unverified (version 7 record).");
+    }
+    target::process::enable_terminal_cleanup()?;
+    let target = start_target(target, &mut runner, Deadline::default())?;
     let result = replay::execute_replay(prepared, &mut runner).map_err(replay_error)?;
     let lost_connection = result
         .case
@@ -246,6 +280,7 @@ fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {
     let target_exited = finish_target(
         target,
         if lost_connection { TARGET_EXIT_GRACE } else { Duration::ZERO },
+        Deadline::default(),
     );
     match result.contract {
         replay::ReplayContract::Legacy => {
@@ -267,52 +302,37 @@ fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {
     );
     reporting::print_replayed_case(&result.case, &report);
     if target_exited {
-        // The saved case still brings the service down.
         return Ok(Exit::Fail);
     }
     Ok(regression_exit(RunStatus::for_case(&result.case)))
 }
 
-/// Start the experiment's `target.command`, if any, and let the runner watch it.
-///
-/// Called after the runner is prepared, so configuration errors never start
-/// a process. Dropping the returned target stops the process.
 fn start_target(
-    configuration: &config::ResolvedExperiment,
+    target: Option<PreparedTarget>,
     runner: &mut WorkflowRunner,
+    deadline: Deadline,
 ) -> Result<Option<target::RunningTarget>, String> {
-    let (Some(target_config), Some(http)) = (
-        configuration.experiment.target.as_ref(),
-        configuration.experiment.protocols.http.as_ref(),
-    ) else {
+    let Some(target) = target else {
         return Ok(None);
     };
-    let running = target::launch(
-        target_config,
-        &http.base_url,
-        &configuration.directory,
-        runner.hidden_values().to_vec(),
-    )
-    .map_err(|error| error.to_string())?;
+    let ready_url = target.ready_url();
+    let running = target.start(runner.hidden_values().to_vec(), deadline).map_err(|error| error.to_string())?;
     eprintln!(
-        "Target ready: pid {} at {}{}",
+        "Target ready: pid {} at {}",
         running.pid().unwrap_or_default(),
-        http.base_url.trim_end_matches('/'),
-        target_config.ready.path
+        ready_url
     );
     runner.set_monitor(Some(running.monitor()));
     Ok(Some(running))
 }
 
-/// How long replay waits for a target exit in progress after a lost connection.
 const TARGET_EXIT_GRACE: Duration = Duration::from_millis(500);
 
-/// Stop the target and report it if it exited on its own. Returns whether it did.
-fn finish_target(target: Option<target::RunningTarget>, grace: Duration) -> bool {
+fn finish_target(target: Option<target::RunningTarget>, grace: Duration, deadline: Deadline) -> bool {
     let Some(target) = target else {
         return false;
     };
-    let (report, stopped) = target.finish(grace);
+    let (report, stopped) = target.finish_before(grace, deadline);
     if let Err(error) = stopped {
         eprintln!("warning: could not stop the target process: {error}");
     }

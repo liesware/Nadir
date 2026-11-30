@@ -47,6 +47,10 @@ experiment:
 
 **`max_path_chars`** (solo `protocol: http`, de 1 a 65 534, por defecto 4096) limita el largo de los valores **aleatorios** de parámetros de ruta: las mutaciones que parten del catálogo o de tus `values` pueden crecer mucho, y codificadas con `%XX` armarían URLs más largas de lo que el cliente HTTP acepta (65 534 bytes). Con 4096 siempre caben; hasta 5461 también, porque un carácter ocupa como mucho 12 bytes codificado. Por encima, algunos casos pueden salir como `unsendable` (petición no enviable, no un fallo del servicio). Súbelo para apuntar al límite de URL del servicio (muchos responden `414` a partir de 8 KB). No afecta a los generadores (`alpha`, `raw`…, que usan su `length`), a los casos enumerados ni a `http_raw`, que escribe la petición byte a byte y no tiene ese límite.
 
+**Campos desconocidos.** Un campo que Nadir no conoce, o uno mal escrito, es un error al validar: nunca se ignora en silencio.
+
+**`base_url`.** Tiene que ser una IP literal de loopback (`127.0.0.0/8` o `[::1]`) con puerto explícito; un nombre, incluido `localhost`, se rechaza. Nadir no sigue redirecciones: un 3xx se registra como la respuesta de ese paso. El cuerpo de una respuesta se lee hasta 256 KiB y lo que pasa de ahí se corta.
+
 `protocol` selecciona cómo se comunica Nadir con el objetivo y `format` cómo procesa el contenido. Los nombres anteriores `adapters` y `adapter` siguen siendo válidos como alias de `protocols` y `protocol`. En cada nivel se escribe un solo nombre.
 
 Cada paso debe elegir un selector. `operation_path: "/sign/{kid}.post"` selecciona la operación `POST` de la plantilla exacta `/sign/{kid}`, aunque el OpenAPI omita `operationId`. El método admite mayúsculas y minúsculas. Los valores de parámetros como `kid` se siguen pasando con `bind`.
@@ -56,13 +60,15 @@ Cada paso debe elegir un selector. `operation_path: "/sign/{kid}.post"` seleccio
 ```yaml
 exploration:
   strategy: fuzz      # "enumerate" (por defecto) | "fuzz"
-  duration_s: 60      # obligatorio con fuzz: duración máxima de toda la ejecución, en segundos
+  duration_s: 60      # obligatorio con fuzz: plazo de ejecución activa, en segundos
   max_execs: 10000    # opcional (por defecto 10000): número máximo de casos aleatorios
   seed: 1             # opcional: semilla (distinta de 0); sin ella se elige una y se muestra
 ```
 
 - **`enumerate`**: ejecuta el caso base, cada variante de los catálogos y los `cases.examples`, y termina.
 - **`fuzz`**: hace lo mismo y después sigue con una **fase aleatoria** hasta que se agota `duration_s` (`Stop reason: DeadlineExpired`) o `max_execs` (`MaxExecsReached`). No hace falta el bloque `target`, pero con él Nadir también detecta si el servicio se cae.
+
+El plazo de `duration_s` empieza después de preparar la configuración y la salida. Incluye el arranque del target, el caso base y las dos fases de exploración. Cada operación conserva su timeout propio si es más corto. Si el plazo vence entre casos, se conservan los resultados de los casos completos. Si interrumpe un caso, el paso queda registrado como `deadline_expired` y se conservan los pasos ya observados. La corrida queda inconclusa salvo que haya un hallazgo confirmado. La limpieza y la escritura final pueden continuar después del plazo.
 
 **Cómo es un caso aleatorio.** Cada caso cambia partes de **un mismo paso** (una parte es un campo del cuerpo, una cabecera o un parámetro de ruta). Se arma en tres sorteos:
 
@@ -103,7 +109,7 @@ Los casos aleatorios no llevan la regla implícita `schema:rejects-invalid`, por
 
 ## `max_cases`: el presupuesto
 
-`max_cases` es el número máximo de ejecuciones del flujo, **contando el caso base**. Con `max_cases: 12` caben 1 caso base y 11 variantes o ejemplos. Con `strategy: fuzz`, `max_cases` solo limita la enumeración; la fase aleatoria tiene su propio presupuesto (`duration_s` y `max_execs`). Si se generan más casos enumerados que espacios disponibles, los que sobran no se ejecutan (en el orden de la enumeración, lo último es `malform` y `envar`; ver el [mapa de capacidades](capabilities.md#2-mutadores-por-protocolo)). No cuenta como error, pero Nadir lo avisa: el progreso muestra `Enumeration cases: 40/185 · max_cases runs 99` desde el principio, y el resumen dice `Enumeration cases: 99 of 185 (max_cases reached: 86 enumerated cases did not run; raise max_cases)`, aunque después siga la fase aleatoria y el motivo de parada final sea otro. El máximo permitido es 1000. Los casos se guardan como `cases/0000.json` … `cases/0999.json`.
+`max_cases` es el número máximo de ejecuciones del flujo, **contando el caso base**. Con `max_cases: 12` caben 1 caso base y 11 variantes o ejemplos. Con `strategy: fuzz`, `max_cases` solo limita la enumeración; `max_execs` limita la fase aleatoria y `duration_s` se comparte desde el arranque. Si se generan más casos enumerados que espacios disponibles, los que sobran no se ejecutan (en el orden de la enumeración, lo último es `malform` y `envar`; ver el [mapa de capacidades](capabilities.md#2-mutadores-por-protocolo)). No cuenta como error, pero Nadir lo avisa: el progreso muestra `Enumeration cases: 40/185 · max_cases runs 99` desde el principio, y el resumen dice `Enumeration cases: 99 of 185 (max_cases reached: 86 enumerated cases did not run; raise max_cases)`, aunque después siga la fase aleatoria y el motivo de parada final sea otro. El máximo permitido es 1000. Los casos se guardan como `cases/0000.json` … `cases/0999.json`.
 
 ## Referencias `${...}`
 
@@ -121,7 +127,9 @@ Puedes combinar texto y referencias: `"${case.id}-user"`.
 
 ## `target`: que Nadir arranque tu servicio
 
-Este bloque es opcional. Si lo defines, `nadir run` y `nadir replay` arrancan tu servicio antes del caso base, esperan a que esté listo y lo paran al terminar, también cuando hay un error.
+Este bloque es opcional y requiere `protocols.http`. Si lo defines, `nadir run` y `nadir replay` arrancan tu servicio antes del caso base, esperan a que esté listo y lo paran al terminar, también cuando hay un error.
+
+`nadir validate` comprueba la configuración y las capacidades disponibles sin necesitar las credenciales del experimento. `nadir validate --runtime experimento.yaml` comprueba además las variables requeridas, expande el comando y el entorno del target y verifica su directorio de trabajo. La validación no arranca procesos, contacta el servicio ni crea resultados.
 
 ```yaml
 target:
@@ -146,15 +154,15 @@ target:
 Cómo se comporta:
 
 - **Puerto ocupado.** Si ya hay algo escuchando en la dirección de `base_url`, Nadir se niega a arrancar y sale con `2`. Así nunca prueba por error un servicio viejo.
-- **El servicio no arranca.** Si el proceso termina o no responde a tiempo, el error incluye las últimas 20 líneas de su stderr. No se crea carpeta de resultados.
+- **El servicio no arranca.** Si el proceso termina o no responde a tiempo, el error incluye las últimas 20 líneas de su stderr. Nadir retira el directorio reservado para esa corrida si sigue vacío.
 - **El servicio se cae durante un caso.** Se registra un hallazgo `process_exit` con el código de salida o la señal y el paso en el que ocurrió, la ejecución se detiene (`Stop reason: ProcessExit`) y se muestran las últimas líneas de su stderr. El caso se puede repetir con `nadir replay`, que arranca un servicio nuevo y sale con `1` si se vuelve a caer.
-- **Al terminar.** Nadir envía SIGTERM y, si el proceso sigue vivo a los 2 segundos, SIGKILL.
+- **Al terminar.** Nadir envía SIGTERM al grupo del target y puede esperar hasta dos segundos antes de usar SIGKILL. Si ya venció `duration_s`, usa SIGKILL directamente.
 - **Secretos.** En los extractos de stderr, el valor de cada variable de [`hidden`](#hidden-qué-se-oculta) se reemplaza por `[hidden]`; el resto de la línea se conserva.
 - **Salida estándar.** stdout del proceso se descarta; solo se captura stderr (los últimos 64 KiB).
 
-Para que la parada funcione, `command` debe arrancar directamente el proceso que escucha en el puerto. Si necesitas una shell, usa `exec`: `["sh", "-c", "exec ./servidor --port ${target.port}"]`. Si un lanzador como `npm` crea procesos hijos, puede que estos no reciban la señal.
+Nadir inicia el target en su propio grupo de procesos. En Linux, limpia los procesos que quedan en ese grupo cuando termina el líder.
 
-> El bloque `coverage` dentro de `target` sigue sin estar disponible: si lo incluyes, `run` lo rechaza antes de arrancar nada.
+> `target.coverage` sigue sin estar disponible. `validate`, `run` y `replay` lo rechazan con código `2`.
 
 ## `bind`: entradas fijas
 

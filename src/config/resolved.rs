@@ -1,5 +1,3 @@
-//! Prepare static workflow configuration and provenance from the same files.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +9,6 @@ use super::{parse, ConfigError};
 use crate::adapters::http::contract::{self, ResolvedContract};
 use crate::experiment::{resolve_experiment, types::Experiment, ResolutionError};
 
-/// A validated experiment and the contracts needed to prepare its runner.
 pub struct ResolvedExperiment {
     pub experiment: Arc<Experiment>,
     pub contracts: Arc<HashMap<String, ResolvedContract>>,
@@ -37,7 +34,6 @@ pub enum LoadError {
     Resolution(#[from] ResolutionError),
 }
 
-/// Resolve static configuration without reading runtime credentials or contacting the service.
 pub fn load_resolved(path: &Path) -> Result<ResolvedExperiment, LoadError> {
     let configuration_error = |source| LoadError::Experiment {
         path: path.to_owned(),

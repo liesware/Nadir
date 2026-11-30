@@ -1,20 +1,8 @@
-//! `use: body`: random character edits on the serialized JSON body.
-//!
-//! Each random case makes one to `max` edits at random positions of the
-//! body the step would send: insert characters, delete a stretch, replace
-//! a character or duplicate a stretch. Inserted characters come from the
-//! mode's alphabet, mixed half and half with JSON's structural characters,
-//! which are the ones that break a parser. Positions are drawn before the
-//! body is known and reduced modulo its length when applied, so a case
-//! regenerates from its seed and iteration.
-
 use super::fuzz::Rng;
 use super::text::Alphabet;
 
-/// JSON's structural characters, and the escape.
 const STRUCTURAL: &[char] = &['{', '}', '[', ']', ':', ',', '"', '\\'];
 
-/// One edit; `at` is reduced modulo the body length when applied.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BodyEdit {
@@ -22,6 +10,13 @@ pub enum BodyEdit {
     Delete { at: u32, len: u8 },
     Replace { at: u32, with: char },
     Duplicate { at: u32, len: u8 },
+    Flip { at: u32, with: char, or: char },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditPlan {
+    Mixed { max: usize },
+    Flips(usize),
 }
 
 fn character(rng: &mut Rng, alphabet: Alphabet) -> char {
@@ -32,8 +27,11 @@ fn character(rng: &mut Rng, alphabet: Alphabet) -> char {
     }
 }
 
-/// One to `max_edits` random edits.
-pub(crate) fn generate(rng: &mut Rng, alphabet: Alphabet, max_edits: usize) -> Vec<BodyEdit> {
+pub(crate) fn generate(rng: &mut Rng, alphabet: Alphabet, plan: EditPlan) -> Vec<BodyEdit> {
+    let max_edits = match plan {
+        EditPlan::Mixed { max } => max,
+        EditPlan::Flips(count) => return flips(rng, alphabet, count),
+    };
     let count = 1 + rng.below(max_edits.max(1));
     (0..count)
         .map(|_| {
@@ -48,10 +46,20 @@ pub(crate) fn generate(rng: &mut Rng, alphabet: Alphabet, max_edits: usize) -> V
         .collect()
 }
 
-/// `text` with the edits applied in order (by characters, so the result
-/// stays valid UTF-8).
+fn flips(rng: &mut Rng, alphabet: Alphabet, count: usize) -> Vec<BodyEdit> {
+    (0..count)
+        .map(|_| {
+            let at = rng.below(1 << 30) as u32;
+            let with = alphabet.pick(rng);
+            let or = alphabet.replacement(rng, with);
+            BodyEdit::Flip { at, with, or }
+        })
+        .collect()
+}
+
 pub(crate) fn apply(text: &str, edits: &[BodyEdit]) -> String {
     let mut chars: Vec<char> = text.chars().collect();
+    let mut flipped = std::collections::HashSet::new();
     for edit in edits {
         let len = chars.len();
         match edit {
@@ -74,6 +82,14 @@ pub(crate) fn apply(text: &str, edits: &[BodyEdit]) -> String {
                 let piece: Vec<char> = chars[start..end].to_vec();
                 chars.splice(end..end, piece);
             }
+            BodyEdit::Flip { .. } if flipped.len() == len => {}
+            BodyEdit::Flip { at, with, or } => {
+                let mut position = *at as usize % len;
+                while !flipped.insert(position) {
+                    position = (position + 1) % len;
+                }
+                chars[position] = if chars[position] == *with { *or } else { *with };
+            }
         }
     }
     chars.into_iter().collect()
@@ -92,12 +108,11 @@ mod tests {
         assert_eq!(apply(body, &[BodyEdit::Duplicate { at: 5, len: 9 }]), r#"{"a":1}1}"#);
         assert_eq!(apply("", &[BodyEdit::Delete { at: 3, len: 2 }, BodyEdit::Insert { at: 9, text: "}".into() }]), "}");
 
-        let first = generate(&mut Rng::for_case(5, 2), Alphabet::Raw, 4);
-        assert_eq!(first, generate(&mut Rng::for_case(5, 2), Alphabet::Raw, 4));
+        let first = generate(&mut Rng::for_case(5, 2), Alphabet::Raw, EditPlan::Mixed { max: 4 });
+        assert_eq!(first, generate(&mut Rng::for_case(5, 2), Alphabet::Raw, EditPlan::Mixed { max: 4 }));
         assert!((1..=4).contains(&first.len()));
-        // Over many cases, structural characters are inserted.
         let inserted: String = (0..200)
-            .flat_map(|iteration| generate(&mut Rng::for_case(1, iteration), Alphabet::Alpha, 4))
+            .flat_map(|iteration| generate(&mut Rng::for_case(1, iteration), Alphabet::Alpha, EditPlan::Mixed { max: 4 }))
             .filter_map(|edit| match edit {
                 BodyEdit::Insert { text, .. } => Some(text),
                 BodyEdit::Replace { with, .. } => Some(with.to_string()),
@@ -105,5 +120,20 @@ mod tests {
             })
             .collect();
         assert!(inserted.contains('{') && inserted.contains('"') && inserted.chars().any(|c| c.is_ascii_alphabetic()));
+    }
+
+    #[test]
+    fn flips_replace_exactly_that_many_distinct_characters() {
+        let text = "0123456789abcdef";
+        for iteration in 0..200 {
+            let edits = generate(&mut Rng::for_case(3, iteration), Alphabet::Hex, EditPlan::Flips(3));
+            let flipped = apply(text, &edits);
+            assert_eq!(flipped.chars().count(), text.chars().count());
+            assert_eq!(flipped.chars().zip(text.chars()).filter(|(new, old)| new != old).count(), 3, "{flipped}");
+            assert!(flipped.chars().all(|character| Alphabet::Hex.contains(character)));
+        }
+        let all = generate(&mut Rng::for_case(1, 1), Alphabet::Num, EditPlan::Flips(9));
+        assert_eq!(apply("ab", &all).chars().filter(char::is_ascii_digit).count(), 2);
+        assert_eq!(apply("", &all), "");
     }
 }

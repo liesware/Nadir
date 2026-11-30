@@ -1,15 +1,4 @@
-//! YAML v1 deserialization, static validation, and file loading.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `load(path) -> Result<RawExperiment>` as the single entry point.
-//! Deserialization, unknown-field rejection, and static validation are composed
-//! inside this module. Callers never see `serde_yaml`.
-//!
-//! **Alternative considered:** exposing `RawExperiment` directly and requiring
-//! callers to validate afterwards. Rejected because it leaks the validation
-//! responsibility and risks callers forgetting to call `validate()`.
-
+pub(crate) mod modes;
 mod resolved;
 mod types;
 mod validate;
@@ -21,7 +10,6 @@ pub use validate::validate_raw_experiment;
 use std::fs;
 use std::path::Path;
 
-/// Errors that can occur when loading a configuration file.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read config file: {0}")]
@@ -38,12 +26,6 @@ impl From<serde_yaml::Error> for ConfigError {
     }
 }
 
-/// Load and statically validate a Nadir experiment YAML file.
-///
-/// This is the single entry point for configuration loading. It:
-/// 1. Reads the file
-/// 2. Deserializes YAML into `RawExperiment` (rejecting unknown fields)
-/// 3. Runs static validation
 pub fn load(path: &Path) -> Result<RawExperiment, ConfigError> {
     parse(&fs::read_to_string(path)?)
 }
@@ -55,7 +37,6 @@ pub(crate) fn parse(contents: &str) -> Result<RawExperiment, ConfigError> {
     Ok(raw)
 }
 
-/// Older names that still load: `use: envvar` is `use: envar`.
 fn normalize_aliases(raw: &mut RawExperiment) {
     for step in &mut raw.experiment.steps {
         for mutator in step.cases.iter_mut().flat_map(|cases| cases.mutators.iter_mut()) {

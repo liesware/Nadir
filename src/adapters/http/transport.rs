@@ -1,49 +1,24 @@
-//! HTTP client wrapper: loopback-only, no redirects, timeout, response
-//! normalization.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `ureq` 3.x as the blocking HTTP client. The `HttpClient` wraps
-//! an `ureq::Agent` and enforces four invariants:
-//! 1. Destination is loopback-only (`127.0.0.0/8` or `::1`)
-//! 2. Redirects are not followed (3xx returned as-is)
-//! 3. Every request has a timeout
-//! 4. Response bodies >256 KiB are truncated
-//!
-//! `ureq` types never appear outside this file.
-
 use std::io::Read;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use url::Url;
 
-// ── Public types ───────────────────────────────────────────────────
-
-/// Normalized HTTP observation from a single request.
 #[derive(Debug, Clone)]
 pub struct HttpObservation {
-    /// HTTP status code.
     pub status: u16,
-    /// Response headers (keys normalized to lower-case).
     pub headers: Vec<(String, String)>,
-    /// Response body (≤256 KiB).
     pub body: Vec<u8>,
-    /// Whether the body was truncated.
     pub truncated: bool,
 }
 
-/// The phase at which a transport failure was observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailurePhase {
-    /// Failure occurred before any response headers were received.
     #[serde(alias = "beforeheaders")]
     BeforeHeaders,
-    /// Failure occurred while reading the response body.
     #[serde(alias = "duringbodyread")]
     DuringBodyRead,
-    /// The phase could not be determined by the transport adapter.
     Unknown,
 }
 
@@ -57,8 +32,6 @@ pub enum TransportReason {
     BodyReadFailed,
     NonLoopback,
     InvalidUrl,
-    /// The client could not build the request (for example a URL longer
-    /// than it accepts): nothing reached the service.
     Unsendable,
 }
 
@@ -87,7 +60,6 @@ impl std::fmt::Display for FailurePhase {
     }
 }
 
-/// Errors that can occur during transport.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error("connection failed: {0}")]
@@ -109,7 +81,6 @@ pub enum TransportError {
 }
 
 impl TransportError {
-    /// The failure phase, if applicable.
     pub fn phase(&self) -> Option<FailurePhase> {
         match self {
             Self::ConnectionFailed(_, phase)
@@ -135,35 +106,27 @@ impl TransportError {
     }
 }
 
-/// Maximum response body size (256 KiB).
 pub const MAX_RESPONSE_BODY: usize = 256 * 1024;
-
-// ── HttpClient ─────────────────────────────────────────────────────
 
 use super::request::ResolvedStepInput;
 
-/// Wrapper around `ureq::Agent` with loopback enforcement and timeout.
 pub struct HttpClient {
     agent: ureq::Agent,
     base_url: Url,
-    _timeout: Duration,
+    timeout: Duration,
     requests_sent: std::sync::atomic::AtomicU32,
 }
 
 impl HttpClient {
-    /// Create a new HTTP client.
-    ///
-    /// Returns `TransportError::NonLoopback` if `base_url` does not resolve
-    /// to a loopback address.
     pub fn new(base_url: Url, timeout: Duration) -> Result<Self, TransportError> {
         validate_loopback(&base_url)?;
 
         let config = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
-            .max_redirects_will_error(false) // don't follow redirects, return the 3xx
+            .max_redirects_will_error(false)
             .timeout_global(Some(timeout))
-            .http_status_as_error(false) // treat all HTTP responses as Ok
+            .http_status_as_error(false)
             .build();
 
         let agent: ureq::Agent = config.into();
@@ -171,32 +134,35 @@ impl HttpClient {
         Ok(Self {
             agent,
             base_url,
-            _timeout: timeout,
+            timeout,
             requests_sent: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
-    /// Execute an HTTP request against the base URL.
-    ///
-    /// Returns `Ok(HttpObservation)` on any HTTP response (including 4xx, 5xx).
-    /// Returns `Err(TransportError)` on connection failure, reset, or timeout.
     pub fn execute(&self, request: &ResolvedStepInput) -> Result<HttpObservation, TransportError> {
+        self.execute_until(request, Instant::now() + self.timeout)
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub(crate) fn execute_until(
+        &self,
+        request: &ResolvedStepInput,
+        deadline: Instant,
+    ) -> Result<HttpObservation, TransportError> {
         let url = &request.url;
         if url.origin() != self.base_url.origin() {
             return Err(TransportError::NonLoopback(
                 "request left the configured origin".into(),
             ));
         }
-        self.requests_sent
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let result = dispatch_request(
-            &self.agent,
-            &request.method,
-            url.as_str(),
-            &request.headers,
-            request.body.as_deref(),
-            request.content_type.as_deref(),
-        );
+        let mut attempted = false;
+        let result = dispatch_request(&self.agent, request, deadline, &mut attempted);
+        if attempted && !matches!(&result, Err(ureq::Error::Http(_) | ureq::Error::BadUri(_))) {
+            self.requests_sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
         match result {
             Ok(resp) => {
@@ -225,62 +191,49 @@ impl HttpClient {
     }
 }
 
-// ── Request dispatch ───────────────────────────────────────────────
-
-/// Dispatch to the correct ureq agent method based on HTTP method and body.
-///
-/// Uses `send_bytes` for methods that support a body, `call` for body-less ones.
 fn dispatch_request(
     agent: &ureq::Agent,
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    content_type: Option<&str>,
+    request: &ResolvedStepInput,
+    deadline: Instant,
+    attempted: &mut bool,
 ) -> Result<http::Response<ureq::Body>, ureq::Error> {
-    match method.to_uppercase().as_str() {
+    let url = request.url.as_str();
+    match request.method.to_uppercase().as_str() {
         "GET" => {
-            let mut req = agent.get(url);
-            req = apply_headers(req, headers, content_type);
+            let req = prepare_request(agent.get(url), request, deadline, attempted)?;
             req.call()
         }
         "POST" => {
-            let mut req = agent.post(url);
-            req = apply_headers(req, headers, content_type);
-            match body {
+            let req = prepare_request(agent.post(url), request, deadline, attempted)?;
+            match request.body.as_deref() {
                 Some(b) => req.send(b),
                 None => req.send_empty(),
             }
         }
         "PUT" => {
-            let mut req = agent.put(url);
-            req = apply_headers(req, headers, content_type);
-            match body {
+            let req = prepare_request(agent.put(url), request, deadline, attempted)?;
+            match request.body.as_deref() {
                 Some(b) => req.send(b),
                 None => req.send_empty(),
             }
         }
         "DELETE" => {
-            let mut req = agent.delete(url);
-            req = apply_headers(req, headers, content_type);
+            let req = prepare_request(agent.delete(url), request, deadline, attempted)?;
             req.call()
         }
         "PATCH" => {
-            let mut req = agent.patch(url);
-            req = apply_headers(req, headers, content_type);
-            match body {
+            let req = prepare_request(agent.patch(url), request, deadline, attempted)?;
+            match request.body.as_deref() {
                 Some(b) => req.send(b),
                 None => req.send_empty(),
             }
         }
         "HEAD" => {
-            let mut req = agent.head(url);
-            req = apply_headers(req, headers, content_type);
+            let req = prepare_request(agent.head(url), request, deadline, attempted)?;
             req.call()
         }
         "OPTIONS" => {
-            let mut req = agent.options(url);
-            req = apply_headers(req, headers, content_type);
+            let req = prepare_request(agent.options(url), request, deadline, attempted)?;
             req.call()
         }
         other => Err(ureq::Error::BadUri(format!(
@@ -290,28 +243,26 @@ fn dispatch_request(
     }
 }
 
-/// Apply headers and content type to a request builder.
-fn apply_headers<B>(
+fn prepare_request<B>(
     mut builder: ureq::RequestBuilder<B>,
-    headers: &[(String, String)],
-    content_type: Option<&str>,
-) -> ureq::RequestBuilder<B> {
-    for (key, value) in headers {
+    request: &ResolvedStepInput,
+    deadline: Instant,
+    attempted: &mut bool,
+) -> Result<ureq::RequestBuilder<B>, ureq::Error> {
+    for (key, value) in &request.headers {
         builder = builder.header(key, value);
     }
-    // Headers are appended: add the content type only when it is not set yet,
-    // or the request carries it twice.
-    if let Some(ct) = content_type.filter(|_| !has_content_type(headers)) {
+    if let Some(ct) = request.content_type.as_deref().filter(|_| !has_content_type(&request.headers)) {
         builder = builder.header("Content-Type", ct);
     }
-    builder
+    let timeout = crate::execution::deadline::time_left(deadline)?;
+    *attempted = true;
+    Ok(builder.config().timeout_global(Some(timeout)).build())
 }
 
 pub(crate) fn has_content_type(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
 }
-
-// ── Response helpers ───────────────────────────────────────────────
 
 fn convert_ureq_error(error: ureq::Error) -> Result<HttpObservation, TransportError> {
     let phase = FailurePhase::BeforeHeaders;
@@ -324,8 +275,6 @@ fn convert_ureq_error(error: ureq::Error) -> Result<HttpObservation, TransportEr
         }),
         ureq::Error::Timeout(_) => Err(TransportError::Timeout(phase)),
         ureq::Error::Io(error) => Err(classify_io_error(error, phase)),
-        // The request could not be built (a URI too long, an invalid header):
-        // nothing reached the service, so it is not a connection failure.
         ureq::Error::Http(error) => Err(TransportError::Unsendable(error.to_string())),
         ureq::Error::BadUri(error) => Err(TransportError::Unsendable(error)),
         error => Err(TransportError::ConnectionFailed(error.to_string(), phase)),
@@ -353,7 +302,6 @@ fn classify_io_error(error: std::io::Error, phase: FailurePhase) -> TransportErr
     }
 }
 
-/// Normalize response headers from an `http::HeaderMap`.
 fn normalize_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -366,7 +314,6 @@ fn normalize_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Read a `ureq::Body` with truncation at MAX_RESPONSE_BODY.
 fn read_body_truncated(body: ureq::Body) -> std::io::Result<(Vec<u8>, bool)> {
     let mut limited = body.into_reader().take(MAX_RESPONSE_BODY as u64 + 1);
     let mut bytes = Vec::new();
@@ -376,18 +323,13 @@ fn read_body_truncated(body: ureq::Body) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((bytes, truncated))
 }
 
-// ── Loopback validation ────────────────────────────────────────────
-
-/// Validate that a URL resolves to a loopback address.
 pub(crate) fn validate_loopback(url: &Url) -> Result<(), TransportError> {
     let host = url
         .host_str()
         .ok_or_else(|| TransportError::NonLoopback("missing host".into()))?;
 
-    // Strip brackets from IPv6 addresses (URL crate returns them)
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
 
-    // Reject hostnames (including "localhost")
     let ip: IpAddr = match clean_host.parse() {
         Ok(ip) => ip,
         Err(_) => {
@@ -407,8 +349,6 @@ pub(crate) fn validate_loopback(url: &Url) -> Result<(), TransportError> {
         ))),
     }
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -477,6 +417,7 @@ mod tests {
         assert!(matches!(error, TransportError::Unsendable(_)), "{error:?}");
         assert_eq!(error.reason().to_string(), "unsendable");
         assert!(error.to_string().contains("cannot send this request"), "{error}");
+        assert_eq!(client.requests_sent(), 0);
     }
 
     #[test]
@@ -491,6 +432,7 @@ mod tests {
             content_type: None,
         });
         assert!(matches!(result, Err(TransportError::ConnectionFailed(..))));
+        assert_eq!(client.requests_sent(), 1);
     }
 
     #[test]

@@ -1,39 +1,21 @@
-//! The `malform` catalog: named, deterministic ways to break a well-formed
-//! HTTP/1.1 request at the byte level.
-//!
-//! # Design notes
-//!
-//! **Chosen:** each malformation starts from the same well-formed request and
-//! changes one thing, so a finding points at one parser rule. Names are
-//! stable: saved cases refer to them and `replay` rebuilds the bytes.
-
 use std::fmt::Write as _;
 
-/// A request as it is written on the wire, before any malformation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawRequest {
     pub method: String,
-    /// Path and query.
     pub target: String,
     pub version: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
-/// Default size of the long URI and header values.
 const HUGE: usize = 64 * 1024;
-/// Default header count for `many_headers`.
 const MANY_HEADERS: usize = 10_000;
 
-/// The sizes of `huge_uri`, `huge_header` and `many_headers` (`malform`
-/// `sizes`): aim them one byte past the server's documented limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MalformSizes {
-    /// Total bytes of the request target (path and query) of `huge_uri`.
     pub uri: usize,
-    /// Bytes of the `X-Nadir` value of `huge_header`.
     pub header: usize,
-    /// Headers `many_headers` adds.
     pub headers: usize,
 }
 
@@ -42,11 +24,9 @@ impl Default for MalformSizes {
         Self { uri: HUGE, header: HUGE, headers: MANY_HEADERS }
     }
 }
-/// Body used by body-framing malformations when the request has none.
 const FILLER_BODY: &[u8] = b"nadir-body";
 
 impl RawRequest {
-    /// The request with CRLF line endings, the empty line and the body.
     pub fn render(&self) -> Vec<u8> {
         self.render_with("\r\n", true)
     }
@@ -74,7 +54,6 @@ impl RawRequest {
         self.headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
     }
 
-    /// Replace the header's value, or add it at the end.
     fn set_header(&mut self, name: &str, value: impl Into<String>) {
         match self.header_index(name) {
             Some(index) => self.headers[index].1 = value.into(),
@@ -82,7 +61,6 @@ impl RawRequest {
         }
     }
 
-    /// Insert `text` at the end of the path, before any query.
     fn with_in_path(&self, text: &str) -> String {
         match self.target.split_once('?') {
             Some((path, query)) => format!("{path}{text}?{query}"),
@@ -90,7 +68,6 @@ impl RawRequest {
         }
     }
 
-    /// The body to frame, with a filler when the request has none.
     fn framed_body(&self) -> Vec<u8> {
         if self.body.is_empty() {
             FILLER_BODY.to_vec()
@@ -102,17 +79,14 @@ impl RawRequest {
 
 macro_rules! malformations {
     ($($variant:ident => $name:literal,)*) => {
-        /// One way to break a request. See [`Malformation::apply`].
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Malformation {
             $($variant,)*
         }
 
         impl Malformation {
-            /// Every malformation, in catalog order.
             pub const ALL: &'static [Malformation] = &[$(Self::$variant,)*];
 
-            /// The stable name used in experiments and saved cases.
             pub fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)*
@@ -161,12 +135,10 @@ malformations! {
 }
 
 impl Malformation {
-    /// The bytes of `request` with this one thing broken.
     pub fn apply(self, request: &RawRequest) -> Vec<u8> {
         self.apply_sized(request, &MalformSizes::default())
     }
 
-    /// The bytes of `request` with this one thing broken, at these sizes.
     pub fn apply_sized(self, request: &RawRequest, sizes: &MalformSizes) -> Vec<u8> {
         let mut broken = request.clone();
         match self {
@@ -188,14 +160,11 @@ impl Malformation {
             Self::DoubleSpace => broken.method.push(' '),
             Self::HugeUri => {
                 let separator = if broken.target.contains('?') { '&' } else { '?' };
-                // Padded so the whole target is `sizes.uri` bytes long.
                 let prefix = format!("{}{separator}nadir=", broken.target);
                 broken.target = format!("{prefix}{}", "A".repeat(sizes.uri.saturating_sub(prefix.len())));
             }
             Self::NulInPath => broken.target = broken.with_in_path("\0"),
             Self::CrInPath => broken.target = broken.with_in_path("\r"),
-            // A bare CR inside a value: the parser must reject it, not split
-            // the line into a second header.
             Self::CrlfInjection => broken.headers.push(("X-Nadir".into(), "nadir\rX-Injected: 1".into())),
             Self::BareLf => return broken.render_with("\n", true),
             Self::HeaderWithoutColon => {
@@ -210,7 +179,6 @@ impl Malformation {
                     header.0.push(' ');
                 }
             }
-            // obs-fold: a value continued on the next line.
             Self::FoldedHeader => broken.headers.push(("X-Nadir".into(), "first\r\n second".into())),
             Self::ManyHeaders => {
                 broken.headers.extend((0..sizes.headers).map(|index| (format!("X-Nadir-{index}"), "x".into())));

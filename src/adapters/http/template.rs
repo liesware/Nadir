@@ -1,6 +1,3 @@
-//! The request template shown by `print`: the step's request with each
-//! mutated part replaced by `{{mode}}` and each reference by `{{name}}`.
-
 use serde_json::Value;
 use url::Url;
 
@@ -8,12 +5,11 @@ use super::contract::ResolvedOperation;
 use super::request::{build_step_request_with_example, ResolvedStepInput};
 use crate::experiment::selectors::{InputSelector, Reference};
 use crate::experiment::types::{
-    Binding, BindingValue, CompositePart, ExampleAction, JsonExample, JsonMutatorMode,
+    Binding, BindingValue, CompositePart, ExampleAction, JsonExample, ValueMode,
     MutatorDecl, ReplacementValue, Step,
 };
 use crate::inspect::{percent_decode, RequestTemplate, RequestView};
 
-/// Build the template of `step`, or `None` when its request cannot be built.
 pub(crate) fn request_template(
     operation: &ResolvedOperation,
     step: &Step,
@@ -37,13 +33,11 @@ pub(crate) fn request_template(
     let mut replacements = Vec::new();
     for mutator in &step.mutators {
         match mutator {
-            // The template shows the well-formed request; notes list the catalog.
             MutatorDecl::Malform { .. } | MutatorDecl::EnvFile { .. } | MutatorDecl::Body { .. } => {}
             MutatorDecl::Envar { .. } => {}
             MutatorDecl::Json { fields, mode, .. } => {
                 for field in fields.iter().flatten() {
                     let selector = format!("body.{field}");
-                    // Several mutators on one field show as `{{raw|file|num}}`.
                     let shown = match replacements.iter().position(|(existing, _)| *existing == selector) {
                         Some(index) => match replacements.remove(index).1 {
                             ReplacementValue::JsonString(previous) => {
@@ -59,7 +53,6 @@ pub(crate) fn request_template(
             MutatorDecl::Http { fields, mode, .. } => {
                 for field in fields {
                     let selector = field.selector();
-                    // Several mutators on one part show as `{{raw|absent}}`.
                     let shown = match replacements.iter().position(|(existing, _)| *existing == selector) {
                         Some(index) => {
                             let (_, previous) = replacements.remove(index);
@@ -104,8 +97,6 @@ pub(crate) fn request_template(
     Some(RequestTemplate { step_id: step.id.clone(), request: view, notes: notes(step) })
 }
 
-/// The view of a request exactly as the transport sends it: the headers
-/// Nadir sets, then the content type the transport adds.
 pub(crate) fn request_view(request: &ResolvedStepInput) -> RequestView {
     let url = &request.url;
     let mut target = url.path().to_owned();
@@ -125,8 +116,6 @@ pub(crate) fn request_view(request: &ResolvedStepInput) -> RequestView {
     RequestView { method: request.method.clone(), target, host, headers, body: request.body.clone(), raw: None }
 }
 
-/// Rename each key a key mutator changes to `{{mode}}`. Several keys can
-/// share the marker, so unique names are replaced after serializing.
 fn rename_keys(step: &Step, body: Vec<u8>) -> Vec<u8> {
     if step.key_mutators.is_empty() {
         return body;
@@ -150,17 +139,21 @@ fn rename_keys(step: &Step, body: Vec<u8>) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// One line per mutator, corpus and example: what each placeholder becomes.
 fn notes(step: &Step) -> Vec<String> {
     let mut notes = Vec::new();
     for mutator in &step.mutators {
         match mutator {
             MutatorDecl::EnvFile { .. } => {}
-            MutatorDecl::Body { alphabet, max_edits } => {
-                notes.push(format!(
-                    "body: random edits ({}, 1 to {max_edits} per case: insert, delete, replace, duplicate)",
-                    alphabet.name()
-                ));
+            MutatorDecl::Body { alphabet, plan, .. } => {
+                notes.push(match plan {
+                    crate::mutation::body::EditPlan::Mixed { max } => format!(
+                        "body: random edits ({}, 1 to {max} per case: insert, delete, replace, duplicate)",
+                        alphabet.name()
+                    ),
+                    crate::mutation::body::EditPlan::Flips(count) => {
+                        format!("body: {} per case ({})", crate::mutation::text::flips_description(*count), alphabet.name())
+                    }
+                });
             }
             MutatorDecl::Malform { malformations, sizes } => {
                 let all = crate::adapters::http_raw::Malformation::ALL.len();
@@ -187,13 +180,11 @@ fn notes(step: &Step) -> Vec<String> {
                     continue;
                 }
                 let mut note = format!("{}: {}", fields.join(", "), mode_name(mode));
-                if let JsonMutatorMode::Text(generator) = mode {
-                    note.push_str(&format!(
-                        ", length 0-{} or {}-{}",
-                        generator.below.saturating_sub(1),
-                        generator.above + 1,
-                        generator.max,
-                    ));
+                if let Some((below, above, max)) = text_bounds(mode) {
+                    note.push_str(&format!(", length 0-{} or {}-{max}", below.saturating_sub(1), above + 1));
+                }
+                if let Some(count) = text_flips(mode) {
+                    note.push_str(&format!(", {} of the original", crate::mutation::text::flips_description(count)));
                 }
                 if let Some(lines) = lines {
                     note.push_str(&format!(", {} lines from {}", lines.lines.len(), lines.path));
@@ -206,20 +197,17 @@ fn notes(step: &Step) -> Vec<String> {
             MutatorDecl::Http { fields, mode, values, lines, .. } => {
                 let fields: Vec<String> = fields.iter().map(|field| field.selector()).collect();
                 let mut note = format!("{}: {}", fields.join(", "), mode_name(mode));
-                if let JsonMutatorMode::Text(generator) = mode {
-                    note.push_str(&format!(
-                        ", length 0-{} or {}-{}",
-                        generator.below.saturating_sub(1),
-                        generator.above + 1,
-                        generator.max,
-                    ));
+                if let Some((below, above, max)) = text_bounds(mode) {
+                    note.push_str(&format!(", length 0-{} or {}-{max}", below.saturating_sub(1), above + 1));
+                }
+                if let Some(count) = text_flips(mode) {
+                    note.push_str(&format!(", {} of the original", crate::mutation::text::flips_description(count)));
                 }
                 if let Some(lines) = lines {
-                    // Headers leave out lines with control characters.
                     note.push_str(&format!(", {} lines from {}", lines.lines.len(), lines.path));
                 }
                 if !values.is_empty() {
-                    let label = if *mode == JsonMutatorMode::Values { "" } else { "plus " };
+                    let label = if *mode == ValueMode::Values { "" } else { "plus " };
                     note.push_str(&format!(", {label}{} custom values", values.len()));
                 }
                 notes.push(note);
@@ -263,20 +251,29 @@ fn notes(step: &Step) -> Vec<String> {
     notes
 }
 
-fn mode_name(mode: &JsonMutatorMode) -> &'static str {
+pub(crate) fn mode_name(mode: &ValueMode) -> &'static str {
     match mode {
-        JsonMutatorMode::EdgeCases => "edge_cases",
-        JsonMutatorMode::Unconstrained => "unconstrained",
-        JsonMutatorMode::Schema => "schema",
-        JsonMutatorMode::Alphanumeric => "alphanum",
-        JsonMutatorMode::Text(generator) => generator.alphabet.name(),
-        JsonMutatorMode::Absent => "absent",
-        JsonMutatorMode::Values => "values",
-        JsonMutatorMode::Lines => "file",
-        JsonMutatorMode::Env(crate::experiment::types::EnvarMode::Alpha) => "alpha",
-        JsonMutatorMode::Env(crate::experiment::types::EnvarMode::Alphanum) => "alphanum",
-        JsonMutatorMode::Env(crate::experiment::types::EnvarMode::Num) => "num",
-        JsonMutatorMode::Env(crate::experiment::types::EnvarMode::Raw) => "raw",
+        ValueMode::EdgeCases => "edge_cases",
+        ValueMode::Unconstrained => "unconstrained",
+        ValueMode::Schema => "schema",
+        ValueMode::Text(generator) => generator.alphabet.name(),
+        ValueMode::Absent => "absent",
+        ValueMode::Values => "values",
+        ValueMode::Lines => "file",
+    }
+}
+
+pub(crate) fn text_flips(mode: &ValueMode) -> Option<usize> {
+    match mode {
+        ValueMode::Text(generator) => generator.flips(),
+        _ => None,
+    }
+}
+
+pub(crate) fn text_bounds(mode: &ValueMode) -> Option<(usize, usize, usize)> {
+    match mode {
+        ValueMode::Text(generator) => generator.bounds(),
+        _ => None,
     }
 }
 
@@ -284,7 +281,6 @@ fn marker(name: &str) -> String {
     format!("{{{{{name}}}}}")
 }
 
-/// `{{env.NAME}}`, `{{case.id}}`, … Defaults are not shown: they may be secrets.
 fn placeholder(reference: &Reference) -> String {
     match reference {
         Reference::Env { name, .. } => marker(&format!("env.{name}")),

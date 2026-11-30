@@ -5,7 +5,6 @@ use crate::exploration::RunProgress;
 use crate::storage::{CRASHES_DIR, TRANSPORT_ERRORS_DIR};
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
-/// Size used when the terminal does not report one.
 const DEFAULT_SIZE: (usize, usize) = (100, 40);
 
 #[derive(Clone, Copy)]
@@ -19,14 +18,10 @@ pub(super) struct ProgressDisplay {
     last_draw: Option<Instant>,
     rows: usize,
     latest: RunProgress,
-    /// `print` templates: drawn below the counters, unchanged during the run.
     print_rows: Vec<String>,
-    /// The `debug` panel: a request, its response, the keys.
     debug_rows: Vec<String>,
-    /// One row per crash file written, in order.
     crashes: Vec<String>,
     transport: Vec<String>,
-    /// When the cases started running.
     started: Option<Instant>,
 }
 
@@ -48,12 +43,10 @@ impl ProgressDisplay {
         }
     }
 
-    /// Whether the display redraws in place (stderr is a terminal).
     pub(super) fn interactive(&self) -> bool {
         self.interactive
     }
 
-    /// Columns and rows of the terminal.
     pub(super) fn size(&self) -> (usize, usize) {
         match crossterm::terminal::size() {
             Ok((columns, rows)) if columns > 0 && rows > 0 => (usize::from(columns), usize::from(rows)),
@@ -74,19 +67,16 @@ impl ProgressDisplay {
         self.debug_rows = rows;
     }
 
-    /// Start the `Duration:` clock: the cases begin now.
-    pub(super) fn start_clock(&mut self) {
-        self.started = Some(Instant::now());
+    pub(super) fn start_clock(&mut self, started: Instant) {
+        self.started = Some(started);
     }
 
-    /// `Duration: 23s` while running.
     fn duration_line(&self) -> Option<String> {
         self.started.map(|started| format!("Duration: {}s", started.elapsed().as_secs()))
     }
 
-    /// `Duration: 55.3s` for the final report.
-    pub(super) fn final_duration(&self) -> Option<String> {
-        self.started.map(|started| format!("Duration: {:.1}s", started.elapsed().as_secs_f64()))
+    pub(super) fn final_duration(elapsed: Duration) -> String {
+        format!("Duration: {:.1}s", elapsed.as_secs_f64())
     }
 
     pub(super) fn add_evidence(&mut self, kind: EvidenceKind, row: String) {
@@ -101,12 +91,10 @@ impl ProgressDisplay {
         self.draw(true);
     }
 
-    /// Draw now, without waiting for the refresh interval.
     pub(super) fn redraw(&mut self) {
         self.draw(true);
     }
 
-    /// `case 65/101`: the case the next request belongs to.
     pub(super) fn current_case(&self) -> String {
         let current = self.latest.completed() + 1;
         match self.latest.total_limit {
@@ -115,9 +103,6 @@ impl ProgressDisplay {
         }
     }
 
-    /// The `print`, `debug` and `crashes` sections for the final report.
-    /// The key help is dropped: the run is over. Without a terminal only
-    /// the crash list is repeated; the rest was already printed.
     pub(super) fn final_sections(&self) -> Vec<String> {
         let incidents = self.evidence_rows(FINAL_CRASH_ROWS);
         if !self.interactive {
@@ -154,7 +139,6 @@ impl ProgressDisplay {
         let mut enumeration = format!("Enumeration cases: {done}");
         if progress.enumeration_planned > 0 {
             enumeration.push_str(&format!("/{}", progress.enumeration_planned));
-            // Warn from the start when `max_cases` will cut it short.
             if progress.enumeration_planned > progress.enumeration_slots {
                 enumeration.push_str(&format!(" · max_cases runs {}", progress.enumeration_slots));
             }
@@ -166,7 +150,7 @@ impl ProgressDisplay {
                 random.executed, limit, random.kept, random.seed,
             ));
         }
-        lines.push(self.cases_line());
+        lines.push(self.cases_line(progress.completed()));
         lines.push(format!("Findings: {}", progress.findings));
         lines.extend(self.duration_line());
         let (_, height) = self.size();
@@ -178,12 +162,9 @@ impl ProgressDisplay {
             height,
         );
 
-        // `\r\n` keeps rows aligned while `debug` has the terminal in raw mode.
         let frame: String = lines.iter().map(|line| format!("{line}\r\n")).collect();
         let mut stderr = io::stderr().lock();
         let clear = self.clear_sequence();
-        // Disable wrapping for the frame so a narrow terminal still uses
-        // exactly one row per line. Restore wrapping before other output.
         if write!(stderr, "{clear}\x1b[?7l{frame}\x1b[?7h")
             .and_then(|()| stderr.flush())
             .is_ok()
@@ -195,8 +176,7 @@ impl ProgressDisplay {
         }
     }
 
-    pub(super) fn cases_line(&self) -> String {
-        let completed = self.latest.completed();
+    pub(super) fn cases_line(&self, completed: u64) -> String {
         match self.latest.total_limit {
             Some(limit) => format!("Cases: {completed}/{limit}"),
             None => format!("Cases: {completed}"),
@@ -220,7 +200,6 @@ impl ProgressDisplay {
     }
 }
 
-/// Crash rows shown while running and in the final report.
 const LIVE_CRASH_ROWS: usize = 5;
 const FINAL_CRASH_ROWS: usize = 20;
 
@@ -264,8 +243,6 @@ fn incident_rows(title: &str, directory: &str, incidents: &[String], limit: usiz
     rows
 }
 
-/// Fit the sections into `available` rows. The last two `debug` rows (the
-/// response and the keys) always stay; other rows are cut from the end.
 fn fit(print: &[String], debug: &[String], available: usize) -> Vec<String> {
     let total = print.len() + debug.len();
     if total <= available {

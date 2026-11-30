@@ -1,16 +1,8 @@
-//! CLI argument definitions using clap derive.
-//!
-//! # Design notes
-//!
-//! **Chosen:** clap 4.x with `derive` feature. The subcommands map 1:1 to
-//! the library's entry points. Exit codes are mapped in `cli/mod.rs`.
-
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-/// Nadir — regression testing for local HTTP workflows.
 #[derive(Parser, Debug)]
-#[command(name = "nadir", version = env!("CARGO_PKG_VERSION"))]
+#[command(name = "nadir", version = env!("CARGO_PKG_VERSION"), about = "Nadir — regression testing for local HTTP workflows")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -18,27 +10,27 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Validate an experiment YAML file (check schema and static rules).
+    #[command(about = "Validate an experiment YAML file (check schema and static rules)")]
     Validate {
-        /// Path to the experiment YAML file.
+        #[arg(help = "Path to the experiment YAML file")]
         experiment: PathBuf,
+        #[arg(long, help = "Check runtime inputs without starting the target")]
+        runtime: bool,
     },
 
-    /// Run an experiment: enumerated cases, plus random cases with strategy: fuzz.
+    #[command(about = "Run an experiment: enumerated cases, plus random cases with strategy: fuzz")]
     Run {
-        /// Path to the experiment YAML file.
+        #[arg(help = "Path to the experiment YAML file")]
         experiment: PathBuf,
-        /// Corpus import is currently unavailable.
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, help = "Corpus import is currently unavailable")]
         corpus: Option<PathBuf>,
     },
 
-    /// Repeat a saved regression case against the local service.
+    #[command(about = "Repeat a saved regression case against the local service")]
     Replay {
-        /// Path to the experiment YAML file.
+        #[arg(help = "Path to the experiment YAML file")]
         experiment: PathBuf,
-        /// Path to the saved case JSON file.
-        #[arg(long)]
+        #[arg(long, help = "Path to the saved case JSON file")]
         case: PathBuf,
     },
 }

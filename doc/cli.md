@@ -49,6 +49,7 @@ El bloque `protocols.cli` es opcional: sin él, los pasos CLI usan el timeout po
 |---|---|
 | `process.exit_code` | Código de salida del proceso (entero). `-1` cuando no hay código, por ejemplo si el proceso terminó por señal, venció el plazo o Nadir no pudo obtener su estado. |
 | `process.stdout` | Salida estándar completa (texto). |
+| `process.stdout_json.<ruta>` | Un campo de la salida estándar leída como JSON, con la misma ruta que `response.body` (`status.eddsa`, `items[0].id`). Si la salida no es JSON o no tiene el campo, el campo está ausente. |
 | `process.stderr` | Salida de error completa (texto). |
 | `process.timed_out` | `true` si se agotó `timeout_ms` (o `service.ready.timeout_ms`) y el proceso fue matado; `false` en caso contrario. |
 | `process.ready` | Solo con `service`: `true` si la URL de `ready` respondió 2xx. |
@@ -58,6 +59,7 @@ El bloque `protocols.cli` es opcional: sin él, los pasos CLI usan el timeout po
 - El comando se resuelve relativo al directorio del experimento. El proceso arranca en ese directorio, o en la carpeta de trabajo de `workdir`.
 - Cada caso copia el `env` base y reemplaza **una sola variable** con el valor de la variante.
 - Un código de salida distinto de cero es un resultado evaluable por los oráculos. Un fallo al lanzar el proceso o un timeout deja el caso inconcluso. Si un oráculo confirma un hallazgo, la ejecución se informa como fallida.
+- Nadir ejecuta cada comando en un grupo de procesos propio. En Linux, limpia los descendientes que siguen en ese grupo y limita la recolección final de salida a 100 ms compartidos entre ambos canales.
 - Si el proceso termina por una señal o falla la consulta de su estado, `debug` indica la causa y el JSON del caso la guarda en `process_diagnostic`. Un error de consulta antes de confirmar disponibilidad o de vencer el plazo deja el caso inconcluso.
 - Los valores marcados como `secret` en `outputs` o listados en [`hidden`](experiment.md#hidden-qué-se-oculta) se redactan de la salida.
 
@@ -77,7 +79,7 @@ El bloque `protocols.cli` es opcional: sin él, los pasos CLI usan el timeout po
 ```
 
 - **`env_file`:** un archivo `.env` (relativo al YAML) con el entorno base. Una asignación `NOMBRE=valor` por línea, LF o CRLF, líneas vacías y comentarios `#` de línea completa. Se quitan espacios y tabuladores alrededor de nombres y valores. Un valor que empieza con comilla termina en la misma comilla y conserva su contenido. Se acepta un `export ` inicial. No hay escapes ni interpolación: `${NOMBRE}` queda literal. Un nombre repetido o una línea inválida dan error con su número. **Prioridad:** `env_file` < `env` < el valor que pone `envar` en el caso. Los nombres del `env_file` se pueden listar en [`hidden`](experiment.md#hidden-qué-se-oculta).
-- **`workdir.copy`:** en cada caso se crea una carpeta temporal nueva, se copian ahí esos archivos (relativos al YAML) y el proceso arranca en ella. Al terminar el caso se borra. **No** se copia el `.env`: así un programa que también lee su `.env` solo ve lo que Nadir le pasa. Las rutas relativas del entorno apuntan a las copias, y los archivos que escriba el programa (bases de datos, logs) no ensucian la carpeta del experimento. Una entrada `{ from: origen, to: destino }` copia un archivo con otro nombre o en otra carpeta del directorio temporal, por ejemplo `{ from: vectis-dotenv.env, to: .env }` o `{ from: vectis.sqlite3, to: db/data.db }`; `to` tiene que ser una ruta relativa sin `..`.
+- **`workdir.copy`:** en cada caso se crea una carpeta temporal nueva, se copian ahí esos archivos (relativos al YAML) y el proceso arranca en ella. El destino (`to`) tiene que ser una ruta relativa sin `..`, para que la copia quede dentro de esa carpeta. Al terminar el caso se borra. **No** se copia el `.env`: así un programa que también lee su `.env` solo ve lo que Nadir le pasa. Las rutas relativas del entorno apuntan a las copias, y los archivos que escriba el programa (bases de datos, logs) no ensucian la carpeta del experimento. Una entrada `{ from: origen, to: destino }` copia un archivo con otro nombre o en otra carpeta del directorio temporal, por ejemplo `{ from: vectis-dotenv.env, to: .env }` o `{ from: vectis.sqlite3, to: db/data.db }`; `to` tiene que ser una ruta relativa sin `..`.
 - **`service.ready`:** en lugar de esperar a que el programa termine, Nadir sondea la URL (solo loopback) hasta que responde 2xx, el proceso termina o pasa `timeout_ms` (3000 por defecto). Si quedó listo, lo detiene con SIGTERM (SIGKILL a los 2 s) y guarda `process.stopped_code`. Si no quedó listo ni terminó a tiempo, lo mata y marca `process.timed_out`.
 - **`print`** muestra el comando y cada regla de `envar` en una línea: `VAR={{values}}   (8 cases)` si muta una variable, o un `for` si muta varias, sin listarlas:
 
@@ -120,9 +122,10 @@ cases:
 
 | Opción | Comportamiento |
 |---|---|
-| `mode: alpha` / `alphanum` / `num` / `raw` | Con `strategy: fuzz`, genera valores aleatorios: solo letras ASCII, letras y dígitos, solo dígitos o, con `raw`, **cualquier carácter salvo NUL** (puntuación, controles `0x01`-`0x1F` y DEL, saltos de línea, Unicode fuera de ASCII; el mismo conjunto que `raw` en `json`). Sin `length`, de 1 a 64 caracteres. La enumeración no produce casos. Solo en la forma de lista. |
+| `mode: alpha` / `alphanum` / `num` / `raw` / `hex` / `base64url` | Con `strategy: fuzz`, genera valores aleatorios: solo letras ASCII, letras y dígitos, solo dígitos, hexadecimal en minúscula, base64url o, con `raw`, **cualquier carácter salvo NUL** (puntuación, controles `0x01`-`0x1F` y DEL, saltos de línea, Unicode fuera de ASCII; el mismo conjunto que `raw` en `json`). Sin `length`, de 1 a 64 caracteres. La enumeración no produce casos. Solo en la forma de lista. |
 | `mode: absent` | Un caso enumerado por variable, **sin** la variable: el proceso arranca como si nunca se hubiera definido (distinto de `VAR=`, que la define vacía). No admite `length`. Solo en la forma de lista; `debug` lo muestra como `VAR unset   (was: "…")`. |
 | `mode: edge_cases` / `unconstrained` | Un caso enumerado por entrada del mismo catálogo que en `json` y `http`, con su nombre estable: `edge_cases` da `empty`, `long_lowercase`, `long_uppercase`, `unicode` y `reserved`; `unconstrained` da `empty`, `long_lowercase`, `huge_uppercase` (65 536 caracteres), `script_tag`, `sql_quote`, `template_syntax`, `null_string` y, solo en `envar`, `non_unicode` (bytes que no son UTF-8, que JSON y las cabeceras no pueden llevar). Se omite `nul_byte`, que una variable de entorno no puede llevar. No admite `length`. |
+| `flips: N` | Junto a `mode`: reemplaza exactamente N caracteres del valor de la variable (el de `env` o `env_file`) por otros del alfabeto, como en `json` ([`flips`](cases.md#flips-cambiar-n-caracteres-del-valor-original)). La variable necesita un valor literal: con una referencia `${…}` (por ejemplo un secreto con `hidden`) no hay original que cambiar, y la validación lo rechaza. No admite `length`. |
 | `length: {reference, max}` | Junto a `mode`: la misma política de longitud que en `json`, con longitudes entre 0 y `reference - 1` o entre `reference + 1` y `max` (256 por defecto, hasta 4096). `reference` es obligatorio, porque una variable de entorno no tiene esquema del que leer un rango. Las longitudes cuentan caracteres, no bytes. |
 | `value: "<cadena>"` | Un caso enumerado con ese valor fijo. Los números se tratan como texto para conservar ceros a la izquierda (`"001"`). |
 | `values: ["a", "b"]` | Un caso enumerado por cada valor de la lista, en orden. En la forma de lista, junto a `variables: [A, B]`, vale para todas las variables (un caso por variable y valor). |
@@ -154,6 +157,7 @@ cases:
 **Validación:**
 - La variable debe existir en el entorno base (`env_file` o `env`); las de `mode: spec` se inyectan.
 - Una misma variable no puede aparecer dos veces en el mismo mutador ni en varios mutadores del paso (dos reglas chocarían en `replay`). Usa otro paso con el mismo comando para combinar modos.
+- **Orden de los casos:** en la forma de mapa, los casos van ordenados por nombre de variable, porque un mapa YAML no tiene orden propio y `replay` necesita uno estable.
 - La forma de lista requiere exactamente uno de `mode`, `path` o `values`. La de mapa requiere exactamente uno de `value`, `values` o `path` en cada variable, y no admite `mode`, `length`, `path` ni `values` en el mutador.
 - `length` requiere `reference` y un modo que genere texto (`alpha`, `alphanum`, `num` o `raw`).
 - Los campos de otros mutadores (`fields`, `seed`, `repetitions`, `keys`, `rename_to`, `expect_status`) y `only` fuera de `mode: spec` dan error en lugar de ignorarse.
@@ -259,4 +263,84 @@ cases:
 - `Security` si la salida contiene el valor inyectado (cada uno lleva una marca `nadir-…` única);
 - `Assertion` si el error no dice dónde: `line N` para los casos de línea, o el nombre del archivo para los del archivo entero.
 
-Un crash aparece como `envfile:refuses · serve · unknown_name · exited 0`. Los casos se guardan por nombre (versión de registro 7) y `replay` reconstruye el archivo desde la copia.
+Un crash aparece como `envfile:refuses · serve · unknown_name · exited 0`. Cada registro de caso `envfile` de versión 8 guarda el paso, el nombre del caso, el archivo de destino de `workdir.copy` y el SHA-256 de los bytes base. Si cambia el archivo base, incluso en un comentario o salto de línea, `replay` sale con código `2` antes de arrancar el target o ejecutar un paso. Los registros de versión 7 pueden reproducirse con un aviso de base sin verificar. Si el nombre se repite, la versión 7 usa el primer archivo que lo declara.
+
+## `use: json` y `use: body` con `file`: mutar un archivo JSON
+
+Si el programa lee un archivo JSON (una petición con `--file`, una configuración), `use: json` cambia sus campos con **los mismos modos que en `http`**, y `use: body` rompe su texto con caracteres aleatorios. Solo cambia el destino: en vez de ir en el cuerpo de una petición, el JSON se escribe en el archivo de la carpeta de trabajo antes de ejecutar el comando. El archivo tiene que llegar por `workdir.copy`. Cada caso parte de esa copia limpia y el original junto al YAML nunca se toca.
+
+```yaml
+- id: sign-file
+  protocol: cli
+  command: ["./vectis", "sign", "<kid>", "--file", "request.json"]
+  workdir:
+    copy: [{ from: sign-request.json, to: request.json }]
+  cases:
+    mutators:
+      - use: json
+        file: request.json                 # el destino de workdir.copy
+        fields: [message_hash, message_hash.alg, message_hash.hex]
+        mode: schema                       # ausente, null y los demás tipos
+      - use: json
+        file: request.json
+        fields: [message_hash.hex]
+        path: ./vectis-payloads.txt        # un caso por línea
+      - use: body                          # strategy: fuzz
+        file: request.json
+        mode: raw
+        edits: { max: 4 }
+  oracles:
+    - { id: signs-or-refuses, use: assert, select: process.exit_code, expect: { one_of: [0, 1] } }
+```
+
+**`use: json` con `file`:**
+- **`fields`** es obligatorio. Son rutas con puntos, y un número indexa un arreglo (`routes.0.path`). Cada campo tiene que existir en el archivo: un nombre mal escrito da error al validar.
+- **Modos:** los de `http`: `edge_cases`, `unconstrained`, los generadores (`alpha`, `alphanum`, `num`, `raw`, `hex`, `base64url`) con `length` o con `flips`, `values` y `path`.
+- **`flips: N`:** reemplaza N caracteres del valor del campo en el archivo ([`flips`](cases.md#flips-cambiar-n-caracteres-del-valor-original)). Cada campo tiene que ser una cadena; uno que no lo es da error al validar.
+- **`mode: schema`:** un archivo no tiene esquema, así que el tipo de cada campo es el que tiene su valor en el archivo. Se envía ausente, `null`, con los demás tipos y, en números, `-1`, `1.5` y un entero desbordado. A diferencia de `http`, no se agrega `schema:rejects-invalid`: un tipo deducido de un ejemplo no obliga al programa a rechazar los demás, así que eso lo decide tu oráculo.
+- **Cada caso cambia un campo.** En la fase aleatoria un caso puede cambiar varios. Si cambia un campo y otro dentro de él, gana el de fuera.
+- **Reserialización:** el archivo cambiado se reescribe con sangría y con las claves en orden alfabético. Un archivo que el caso no cambia conserva sus bytes.
+
+**`use: body` con `file`:** las mismas ediciones aleatorias que en `http` (insertar, borrar, reemplazar, duplicar), sobre el **texto original** del archivo, que tiene que ser UTF-8. Hay a lo sumo uno por paso, y requiere `strategy: fuzz`. Con `flips: N` en lugar de `edits`, cada caso reemplaza exactamente N caracteres del texto, sin insertar ni borrar: `print` lo muestra como `config.json: {{body num}}   (replaces 1 character per case)`.
+
+**`file:handled`** es la regla implícita de cada caso que cambió un archivo. Exige que el programa termine limpio, acepte o rechace el archivo. Falla con:
+- `Crash` si es un *panic* (101) o una señal;
+- `Unresponsive` si no termina antes del timeout (con `service`, si no queda listo ni termina).
+
+Con `use: json`, tus oráculos del paso **también** juzgan cada caso, como las variantes de `http`: declara uno que valga para un archivo bueno y uno malo, por ejemplo `one_of: [0, 1]`. Con `use: body`, el texto suele dejar de ser JSON y tus oráculos solo juzgan el caso base.
+
+### `expect`: lo que debe pasar con un archivo alterado
+
+A veces el archivo bueno y el alterado deben dar resultados opuestos: la configuración firmada arranca, pero una cambiada no debe arrancar; la firma copiada se verifica, pero una alterada no debe verificarse. Un oráculo del paso no puede pedir las dos cosas. Para eso, el mutador declara `expect`, que **juzga solo los casos de ese mutador** (los campos que lista un `json`, las ediciones de un `body`) en lugar de tus oráculos. El caso base y los demás mutadores siguen con tus oráculos.
+
+```yaml
+- use: json
+  file: config.json
+  fields: [permissions.0.status, permissions.0.permissions.0.kid]
+  mode: schema
+  expect: refuses                     # file:refuses
+
+- use: body
+  file: signature.json
+  mode: alphanum
+  expect:                             # file:expect
+    when: { select: process.exit_code, equals: 0 }   # opcional
+    select: process.stdout_json.valid
+    equals: fail                      # o one_of, exists: true, absent: true
+    kind: security                    # opcional: el fallo es Security
+```
+
+- **`expect: refuses`** agrega la regla `file:refuses`: el programa tiene que negarse. Falla con:
+  - `AcceptedInvalidConfig` si queda listo o sale con 0;
+  - `Crash` con un *panic* o una señal;
+  - `Unresponsive` si se cuelga.
+
+  Reemplaza a `file:handled`.
+- **`expect` con `select`** agrega la regla `file:expect`: una aserción como las de `oracles`, sobre el proceso de este paso, con `when` opcional. Con `kind: security`, un fallo es `Security`; si no, `Assertion`. `file:handled` se sigue sumando.
+- **Un campo admite un solo `expect`.** El mismo `expect` puede repetirse en varios mutadores del campo (por ejemplo con un ancla YAML, `expect: &never_valid {…}` y luego `expect: *never_valid`), y juzga cada caso una vez. Dos distintos dan error al validar.
+- **Casos que no alteran nada:** en la fase aleatoria, Nadir vuelve a sortear el valor de un campo que salió igual al del archivo, o unas ediciones que dejaron el texto igual. Así un caso con `expect` siempre cambia el archivo.
+- **Equivalencias del programa:** el archivo cambia, pero el programa puede leerlo igual. Por ejemplo, Vectis firma el contenido de `config.json`, no sus bytes: reformatearlo o quitar una sección vacía (`"routes": []`) no lo altera. Excluye esos casos: con `values` en lugar de `mode: schema`, o sin `expect` en `body` cuando el texto tiene espacios que una edición puede mover.
+
+**`print`** muestra una línea por mutador: `request.json: {message_hash.alg, message_hash.hex}={{schema}}   (one field per case)`. **`debug`** muestra lo que cambió en cada caso: `request.json: message_hash.alg = 12345   (was: "SHA-256")`, o `request.json: 3 random edits`.
+
+**Un crash** aparece como `file:handled · sign-file · request.json:message_hash.alg=wrong_type_array · exited 101 (panic or signal)`, o `… · random case (seed S, iteration I) · …` en la fase aleatoria. Las variantes se guardan por nombre, con la huella del archivo de origen: si ese archivo cambió, `replay` se niega. Los casos aleatorios se repiten con su semilla.

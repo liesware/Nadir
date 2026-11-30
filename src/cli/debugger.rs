@@ -1,14 +1,3 @@
-//! The `debug` and `print` sections of the run display.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `debug` samples, it never waits. Cases run at full speed and
-//! the panel shows one request with its own response until the space key
-//! (or the `auto` interval) asks for the request in flight. Keys are read on
-//! a separate thread while the terminal is in raw mode for the whole run; a
-//! guard restores the terminal on every exit path. Ctrl+C arrives as a key
-//! and stops the run like `q`.
-
 use std::cell::RefCell;
 use std::io::{self, IsTerminal};
 use std::rc::Rc;
@@ -26,15 +15,10 @@ use crate::inspect::{
     RequestView, ResponseView,
 };
 
-/// How often the key thread checks whether the run is over.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Width used for plain-text output.
 const PLAIN_WIDTH: usize = 100;
-/// Body rows shown in a `print` template.
 const TEMPLATE_BODY_ROWS: usize = 10;
 
-/// Render the `print` templates as display rows.
-/// Values listed in `hidden` show as `[hidden]`, as in `debug`.
 pub(super) fn template_rows(templates: &[RequestTemplate], width: usize, secrets: &[String]) -> Vec<String> {
     let options = RenderOptions {
         secrets,
@@ -58,14 +42,12 @@ fn title(kind: &str, label: &str) -> String {
     format!("{text}{}", "─".repeat(fill))
 }
 
-/// Flags the key thread sets.
 #[derive(Clone, Default)]
 pub(super) struct Signals {
     refresh: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
 }
 
-/// Raw mode and the thread that reads keys, for as long as this lives.
 pub(super) struct Keys {
     signals: Signals,
     done: Arc<AtomicBool>,
@@ -74,7 +56,6 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    /// Start reading keys when both the display and the input are terminals.
     pub(super) fn start(display: &ProgressDisplay) -> Option<Self> {
         if !display.interactive() || !io::stdin().is_terminal() {
             return None;
@@ -96,7 +77,6 @@ impl Keys {
 
 impl Drop for Keys {
     fn drop(&mut self) {
-        // Stop the thread before raw mode is restored (field order).
         self.done.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -128,15 +108,12 @@ fn read_keys(signals: &Signals, done: &AtomicBool) {
     }
 }
 
-/// Decides which requests `debug` shows.
 #[derive(Debug, Default)]
 pub(super) struct Sampler {
     last_capture: Option<Instant>,
 }
 
 impl Sampler {
-    /// The first request is always shown; later ones after a refresh or,
-    /// in `auto`, once the interval has passed.
     pub(super) fn should_capture(&mut self, mode: DebugMode, now: Instant, refresh: bool) -> bool {
         let due = match (self.last_capture, mode) {
             (None, _) => true,
@@ -162,12 +139,9 @@ impl Sampler {
 
 pub(super) struct Debugger {
     display: Rc<RefCell<ProgressDisplay>>,
-    /// `None` without a terminal: nothing to read keys from.
     signals: Option<Signals>,
     sampler: Sampler,
-    /// The request being captured, with its case label, until its response.
     captured: Option<(String, RequestView)>,
-    /// The panel without its key help.
     panel: Vec<String>,
     footer: String,
 }
@@ -255,7 +229,6 @@ impl RequestInspector for Debugger {
     }
 }
 
-/// Raw mode for as long as the guard lives.
 struct RawMode;
 
 impl RawMode {

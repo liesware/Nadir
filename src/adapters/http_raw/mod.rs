@@ -1,7 +1,3 @@
-//! `protocol: http_raw`: the HTTP layer itself. Requests are built like
-//! `http` ones, written byte for byte to a loopback socket, and optionally
-//! broken by a `malform` mutator to test the server's HTTP parser.
-
 pub mod malform;
 pub mod transport;
 
@@ -23,7 +19,6 @@ use crate::experiment::types::{Experiment, ReplacementValue, Step};
 use crate::inspect::{Control, RequestTemplate, RequestView, ResponseView};
 use crate::observation::StepObservation;
 
-/// Response bytes passed to `debug`; the display shows one row anyway.
 const INSPECTED_BODY_BYTES: usize = 4096;
 
 pub(crate) struct HttpRawStepProtocol {
@@ -34,7 +29,6 @@ pub(crate) struct HttpRawStepProtocol {
 }
 
 impl HttpRawStepProtocol {
-    /// Uses the `protocols.http` configuration: same service, same contract.
     pub(crate) fn prepare(
         experiment: &Experiment,
         contracts: Arc<HashMap<String, ResolvedContract>>,
@@ -51,9 +45,6 @@ impl HttpRawStepProtocol {
     }
 }
 
-/// The well-formed request on the wire: `Host` first, the request's
-/// headers, `Content-Length` for a body, and `Connection: close` so the
-/// server ends the exchange.
 pub(crate) fn raw_request(request: &ResolvedStepInput, host: &str) -> RawRequest {
     let view = template::request_view(request);
     let mut headers = vec![("Host".to_string(), host.to_string())];
@@ -110,8 +101,15 @@ impl StepProtocol for HttpRawStepProtocol {
                 return Err(RunError::StoppedByUser);
             }
         }
+        let (deadline, run_limited) = input.deadline.limit(self.client.timeout());
+        if input.deadline.expired() {
+            return Ok(AdapterExecution::deadline_expired());
+        }
         let before = self.client.requests_sent();
-        let result = self.client.send(&bytes).map(StepObservation::Http).map_err(|error| {
+        let result = self.client.send_until(&bytes, deadline, run_limited).map(StepObservation::Http).map_err(|error| {
+            if run_limited && matches!(error, crate::adapters::http::transport::TransportError::Timeout(_)) {
+                return StepOutcome::DeadlineExpired;
+            }
             StepOutcome::TransportError {
                 error: error.to_string(),
                 transport_reason: Some(error.reason()),

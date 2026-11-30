@@ -1,5 +1,3 @@
-//! Bounded text generators and line-oriented validation corpora.
-
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -15,80 +13,90 @@ const MAX_CORPUS_BYTES: usize = 1024 * 1024;
 pub enum Alphabet {
     Alpha,
     Alphanum,
-    /// Any Unicode scalar value worth probing: printable ASCII with
-    /// punctuation, C0 controls and DEL, and a fixed set of non-ASCII
-    /// characters (accents, other scripts, emoji, invisible and
-    /// bidirectional marks, noncharacters).
     Raw,
-    /// `Raw` without the characters a header value cannot carry: printable
-    /// ASCII, tab, and the same non-ASCII set (sent as UTF-8 bytes).
     HeaderRaw,
-    /// ASCII digits (`envar` `mode: num`).
     Num,
-    /// `Raw` without NUL, the one character an environment value cannot
-    /// carry (`envar` `mode: raw`).
     EnvRaw,
+    Hex,
+    Base64Url,
 }
 
-// Order matters: replay regenerates values from the seed and these tables.
 const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const ALPHANUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGITS: &[u8] = b"0123456789";
+const HEX: &[u8] = b"0123456789abcdef";
+const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Non-ASCII characters that commonly break validation, normalization,
-/// storage or rendering.
 const RAW_UNICODE: &[char] = &[
-    '\u{00A0}', // no-break space
-    '\u{00E9}', // é
-    '\u{00F1}', // ñ
-    '\u{00DF}', // ß
-    '\u{0130}', // İ (case mapping changes length)
-    '\u{03A9}', // Ω
-    '\u{0416}', // Ж
-    '\u{05D0}', // א (right-to-left)
-    '\u{0627}', // ا (right-to-left)
-    '\u{0301}', // combining acute accent
-    '\u{200B}', // zero-width space
-    '\u{200D}', // zero-width joiner
-    '\u{202E}', // right-to-left override
-    '\u{2028}', // line separator
-    '\u{2029}', // paragraph separator
-    '\u{FEFF}', // byte order mark
-    '\u{FFFD}', // replacement character
-    '\u{FFFF}', // noncharacter
-    '\u{4E2D}', // 中
-    '\u{65E5}', // 日
-    '\u{D55C}', // 한
-    '\u{FF21}', // fullwidth A
-    '\u{1F600}', // 😀 (outside the BMP)
-    '\u{1F525}', // 🔥
-    '\u{1D400}', // mathematical bold A
-    '\u{10FFFF}', // last code point
+    '\u{00A0}',
+    '\u{00E9}',
+    '\u{00F1}',
+    '\u{00DF}',
+    '\u{0130}',
+    '\u{03A9}',
+    '\u{0416}',
+    '\u{05D0}',
+    '\u{0627}',
+    '\u{0301}',
+    '\u{200B}',
+    '\u{200D}',
+    '\u{202E}',
+    '\u{2028}',
+    '\u{2029}',
+    '\u{FEFF}',
+    '\u{FFFD}',
+    '\u{FFFF}',
+    '\u{4E2D}',
+    '\u{65E5}',
+    '\u{D55C}',
+    '\u{FF21}',
+    '\u{1F600}',
+    '\u{1F525}',
+    '\u{1D400}',
+    '\u{10FFFF}',
 ];
 
-/// Whether a header value can carry `character`: no controls (tab aside)
-/// and no DEL. Non-ASCII characters travel as UTF-8 bytes.
 pub(crate) fn header_safe(character: char) -> bool {
     character == '\t' || !character.is_control()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Text,
+    Header,
+    Env,
+}
+
 impl Alphabet {
-    /// The mode name used in experiments.
+    pub(crate) fn parse(name: &str, transport: Transport) -> Option<Self> {
+        Some(match (name, transport) {
+            ("alpha", _) => Self::Alpha,
+            ("alphanum" | "alphanumeric", _) => Self::Alphanum,
+            ("num", _) => Self::Num,
+            ("hex", _) => Self::Hex,
+            ("base64url", _) => Self::Base64Url,
+            ("raw", Transport::Text) => Self::Raw,
+            ("raw", Transport::Header) => Self::HeaderRaw,
+            ("raw", Transport::Env) => Self::EnvRaw,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Alpha => "alpha",
             Self::Alphanum => "alphanum",
             Self::Num => "num",
             Self::Raw | Self::HeaderRaw | Self::EnvRaw => "raw",
+            Self::Hex => "hex",
+            Self::Base64Url => "base64url",
         }
     }
 
-    /// One character drawn from the alphabet.
     pub(crate) fn pick(self, rng: &mut Rng) -> char {
         match self {
             Self::Alpha => char::from(ALPHA[rng.below(ALPHA.len())]),
             Self::Alphanum => char::from(ALPHANUM[rng.below(ALPHANUM.len())]),
-            // Half printable ASCII, a fifth controls, the rest non-ASCII.
             Self::Raw => match rng.below(10) {
                 0..=4 => char::from(0x20 + rng.below(0x5F) as u8),
                 5 | 6 => match rng.below(33) {
@@ -97,14 +105,14 @@ impl Alphabet {
                 },
                 _ => RAW_UNICODE[rng.below(RAW_UNICODE.len())],
             },
-            // Mostly printable ASCII; a tab now and then; the rest non-ASCII.
             Self::HeaderRaw => match rng.below(10) {
                 0..=5 => char::from(0x20 + rng.below(0x5F) as u8),
                 6 => '\t',
                 _ => RAW_UNICODE[rng.below(RAW_UNICODE.len())],
             },
             Self::Num => char::from(DIGITS[rng.below(DIGITS.len())]),
-            // As `Raw`, with controls 0x01-0x1F and DEL (never NUL).
+            Self::Hex => char::from(HEX[rng.below(HEX.len())]),
+            Self::Base64Url => char::from(BASE64URL[rng.below(BASE64URL.len())]),
             Self::EnvRaw => match rng.below(10) {
                 0..=4 => char::from(0x20 + rng.below(0x5F) as u8),
                 5 | 6 => match rng.below(32) {
@@ -124,27 +132,105 @@ impl Alphabet {
             Self::HeaderRaw => header_safe(character),
             Self::Num => character.is_ascii_digit(),
             Self::EnvRaw => character != '\0',
+            Self::Hex => character.is_ascii_digit() || ('a'..='f').contains(&character),
+            Self::Base64Url => character.is_ascii_alphanumeric() || character == '-' || character == '_',
+        }
+    }
+
+    pub(crate) fn equivalent(self, left: char, right: char) -> bool {
+        match self {
+            Self::Hex => left.eq_ignore_ascii_case(&right),
+            _ => left == right,
+        }
+    }
+
+    pub(crate) fn replacement(self, rng: &mut Rng, original: char) -> char {
+        loop {
+            let candidate = self.pick(rng);
+            if !self.equivalent(candidate, original) {
+                return candidate;
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TextGenerator {
-    pub(crate) alphabet: Alphabet,
-    pub(crate) below: usize,
-    pub(crate) above: usize,
-    pub(crate) max: usize,
+pub enum TextLength {
+    Bounds { below: usize, above: usize, max: usize },
+    NearBaseline,
+    Short,
+    Flips(usize),
 }
 
+pub(crate) fn flips_description(count: usize) -> String {
+    format!("replaces {count} character{}", if count == 1 { "" } else { "s" })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextGenerator {
+    pub(crate) alphabet: Alphabet,
+    pub(crate) length: TextLength,
+}
+
+const NEAR_BASELINE_MAX_CHARS: usize = 256;
+const SHORT_MAX_CHARS: usize = 64;
+
 impl TextGenerator {
-    pub(crate) fn generate(self, rng: &mut Rng, seed_text: &str) -> String {
-        // Each side has equal probability irrespective of its size.
-        let length = if rng.below(2) == 0 {
-            rng.below(self.below)
-        } else {
-            self.above + 1 + rng.below(self.max - self.above)
+    pub(crate) fn bounded(alphabet: Alphabet, below: usize, above: usize, max: usize) -> Self {
+        Self { alphabet, length: TextLength::Bounds { below, above, max } }
+    }
+
+    pub(crate) fn bounds(self) -> Option<(usize, usize, usize)> {
+        match self.length {
+            TextLength::Bounds { below, above, max } => Some((below, above, max)),
+            TextLength::NearBaseline | TextLength::Short | TextLength::Flips(_) => None,
+        }
+    }
+
+    pub(crate) fn generate(self, rng: &mut Rng, seed_text: &str, baseline: Option<&str>) -> String {
+        let length = match self.length {
+            TextLength::Bounds { below, above, max } => return self.extend(rng, seed_text, below, above, max),
+            TextLength::NearBaseline => {
+                let baseline_length = baseline.map_or(0, |text| text.len().min(NEAR_BASELINE_MAX_CHARS));
+                match rng.below(8) {
+                    0 => 0,
+                    1 => baseline_length.saturating_sub(1),
+                    2 => baseline_length,
+                    3 => (baseline_length + 1).min(NEAR_BASELINE_MAX_CHARS),
+                    4 => NEAR_BASELINE_MAX_CHARS,
+                    _ => rng.below(NEAR_BASELINE_MAX_CHARS + 1),
+                }
+            }
+            TextLength::Short => 1 + rng.below(SHORT_MAX_CHARS),
+            TextLength::Flips(count) => return self.flip(rng, baseline.unwrap_or_default(), count),
         };
-        // Lengths count characters (Unicode scalar values), not bytes.
+        (0..length).map(|_| self.alphabet.pick(rng)).collect()
+    }
+
+    pub(crate) fn flips(self) -> Option<usize> {
+        match self.length {
+            TextLength::Flips(count) => Some(count),
+            _ => None,
+        }
+    }
+
+    fn flip(self, rng: &mut Rng, original: &str, count: usize) -> String {
+        let mut chars: Vec<char> = original.chars().collect();
+        if chars.is_empty() {
+            return (0..count).map(|_| self.alphabet.pick(rng)).collect();
+        }
+        let mut positions: Vec<usize> = (0..chars.len()).collect();
+        for slot in 0..count.min(chars.len()) {
+            let pick = slot + rng.below(positions.len() - slot);
+            positions.swap(slot, pick);
+            let position = positions[slot];
+            chars[position] = self.alphabet.replacement(rng, chars[position]);
+        }
+        chars.into_iter().collect()
+    }
+
+    fn extend(self, rng: &mut Rng, seed_text: &str, below: usize, above: usize, max: usize) -> String {
+        let length = if rng.below(2) == 0 { rng.below(below) } else { above + 1 + rng.below(max - above) };
         let mut output: String = seed_text
             .chars()
             .filter(|character| self.alphabet.contains(*character))
@@ -231,7 +317,7 @@ impl Corpus {
         let line = &self.lines[index];
         let value = match self.generator {
             Some((generator, seed)) => {
-                generator.generate(&mut Rng::for_case(seed, u64::from(iteration)), line)
+                generator.generate(&mut Rng::for_case(seed, u64::from(iteration)), line, None)
             }
             None => line.clone(),
         };
@@ -261,10 +347,6 @@ impl Corpus {
     }
 }
 
-/// The lines of a value file (`path`) and its SHA-256: UTF-8, up to 1 MiB,
-/// at least one line, each up to 4096 characters. Blank lines are kept as
-/// empty values; `\r\n` endings are accepted. `allow_nul: false` (an
-/// environment value) rejects lines with NUL.
 pub(crate) fn load_value_lines(path: &Path, allow_nul: bool) -> io::Result<(Vec<String>, String)> {
     if !path.metadata()?.is_file() {
         return Err(invalid("value file must be a regular file"));
@@ -330,16 +412,11 @@ mod tests {
     #[test]
     fn seeded_text_has_equal_length_sides_and_the_selected_alphabet() {
         for alphabet in [Alphabet::Alpha, Alphabet::Alphanum] {
-            let generator = TextGenerator {
-                alphabet,
-                below: 4,
-                above: 8,
-                max: 20,
-            };
+            let generator = TextGenerator::bounded(alphabet, 4, 8, 20);
             let shorter = (0..1000)
                 .filter(|iteration| {
-                    let generated = generator.generate(&mut Rng::for_case(7, *iteration), "Seed99");
-                    let replay = generator.generate(&mut Rng::for_case(7, *iteration), "Seed99");
+                    let generated = generator.generate(&mut Rng::for_case(7, *iteration), "Seed99", None);
+                    let replay = generator.generate(&mut Rng::for_case(7, *iteration), "Seed99", None);
                     assert_eq!(generated, replay);
                     assert!(generated.chars().all(|character| alphabet.contains(character)));
                     assert!(generated.len() < 4 || (9..=20).contains(&generated.len()));
@@ -351,12 +428,36 @@ mod tests {
     }
 
     #[test]
+    fn flips_replace_that_many_characters_of_the_original_with_different_ones() {
+        let flip = |alphabet, count, original: &str, iteration| {
+            TextGenerator { alphabet, length: TextLength::Flips(count) }
+                .generate(&mut Rng::for_case(9, iteration), "", Some(original))
+        };
+        let changed = |left: &str, right: &str| left.chars().zip(right.chars()).filter(|(a, b)| a != b).count();
+        let original = "0123456789abcdef0123456789abcdef";
+        for iteration in 0..300 {
+            let flipped = flip(Alphabet::Hex, 3, original, iteration);
+            assert_eq!(flipped.len(), original.len());
+            assert_eq!(changed(&flipped, original), 3, "{flipped}");
+            assert!(flipped.chars().all(|character| Alphabet::Hex.contains(character)));
+            assert_eq!(flipped, flip(Alphabet::Hex, 3, original, iteration));
+            let upper = flip(Alphabet::Hex, 1, "ABCDEF", iteration);
+            let position = upper.chars().zip("ABCDEF".chars()).position(|(a, b)| a != b).unwrap();
+            assert!(!upper[position..=position].eq_ignore_ascii_case(&"ABCDEF"[position..=position]), "{upper}");
+            let encoded = flip(Alphabet::Base64Url, 2, "eyJhbGciOiJFZERTQSJ9", iteration);
+            assert!(encoded.chars().all(|character| Alphabet::Base64Url.contains(character)));
+        }
+        assert_eq!(changed(&flip(Alphabet::Num, 9, "abc", 1), "abc"), 3);
+        assert_eq!(flip(Alphabet::Num, 4, "", 1).chars().filter(char::is_ascii_digit).count(), 4);
+    }
+
+    #[test]
     fn raw_text_counts_characters_and_mixes_ascii_controls_and_unicode() {
-        let generator = TextGenerator { alphabet: Alphabet::Raw, below: 64, above: 64, max: 256 };
+        let generator = TextGenerator::bounded(Alphabet::Raw, 64, 64, 256);
         let (mut controls, mut non_ascii, mut punctuation) = (0, 0, 0);
         for iteration in 0..500 {
-            let generated = generator.generate(&mut Rng::for_case(1, iteration), "");
-            assert_eq!(generated, generator.generate(&mut Rng::for_case(1, iteration), ""));
+            let generated = generator.generate(&mut Rng::for_case(1, iteration), "", None);
+            assert_eq!(generated, generator.generate(&mut Rng::for_case(1, iteration), "", None));
             let length = generated.chars().count();
             assert!(length < 64 || (65..=256).contains(&length), "{length}");
             controls += generated.chars().filter(char::is_ascii_control).count();
@@ -364,17 +465,16 @@ mod tests {
             punctuation += generated.chars().filter(char::is_ascii_punctuation).count();
         }
         assert!(controls > 0 && non_ascii > 0 && punctuation > 0);
-        // Serialized as JSON, every generated value stays a valid string.
-        let value = serde_json::Value::String(generator.generate(&mut Rng::for_case(1, 3), ""));
+        let value = serde_json::Value::String(generator.generate(&mut Rng::for_case(1, 3), "", None));
         let encoded = serde_json::to_string(&value).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&encoded).unwrap(), value);
     }
 
     #[test]
     fn raw_keeps_the_whole_seed_prefix() {
-        let generator = TextGenerator { alphabet: Alphabet::Raw, below: 3, above: 3, max: 10 };
+        let generator = TextGenerator::bounded(Alphabet::Raw, 3, 3, 10);
         for iteration in 0..50 {
-            let generated = generator.generate(&mut Rng::for_case(2, iteration), "a-b!");
+            let generated = generator.generate(&mut Rng::for_case(2, iteration), "a-b!", None);
             let prefix: String = "a-b!".chars().take(generated.chars().count()).collect();
             assert!(generated.starts_with(&prefix), "{generated:?}");
         }
@@ -382,11 +482,11 @@ mod tests {
 
     #[test]
     fn header_raw_text_never_has_controls() {
-        let generator = TextGenerator { alphabet: Alphabet::HeaderRaw, below: 8, above: 8, max: 64 };
+        let generator = TextGenerator::bounded(Alphabet::HeaderRaw, 8, 8, 64);
         let mut non_ascii = 0;
         for iteration in 0..300 {
-            let generated = generator.generate(&mut Rng::for_case(4, iteration), "");
-            assert_eq!(generated, generator.generate(&mut Rng::for_case(4, iteration), ""));
+            let generated = generator.generate(&mut Rng::for_case(4, iteration), "", None);
+            assert_eq!(generated, generator.generate(&mut Rng::for_case(4, iteration), "", None));
             assert!(generated.chars().all(header_safe), "{generated:?}");
             assert!(http::HeaderValue::from_str(&generated).is_ok(), "{generated:?}");
             let length = generated.chars().count();

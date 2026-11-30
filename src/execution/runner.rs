@@ -1,12 +1,3 @@
-//! Workflow execution: step sequencing, outcome tracking, case context.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `WorkflowRunner` holds shared run-scope resources (protocols and
-//! process monitor). Each case execution creates a fresh
-//! `CaseContext` with its own case_id and scratch storage. Step outputs from
-//! one case never leak into another.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,8 +17,6 @@ use crate::experiment::types::{
 use crate::observation::StepObservation;
 use crate::target::ProcessMonitor;
 
-// ── Types ──────────────────────────────────────────────────────────
-
 struct CaseContext<'a> {
     case_id: String,
     runtime: &'a RuntimeInputs,
@@ -45,7 +34,6 @@ struct PublishedOutput {
 
 type StepOutputs = HashMap<String, HashMap<String, PublishedOutput>>;
 
-/// Result of executing one full case (all steps in declaration order).
 #[derive(Debug)]
 pub struct CaseResult {
     pub case_id: String,
@@ -54,7 +42,12 @@ pub struct CaseResult {
     pub requests_sent: u32,
 }
 
-/// Result of executing a single step.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecutionTotals {
+    pub cases_executed: u64,
+    pub requests_sent: u64,
+}
+
 #[derive(Debug)]
 pub struct StepResult {
     pub step_id: String,
@@ -62,34 +55,27 @@ pub struct StepResult {
     pub observation: Option<StepObservation>,
     pub request_diagnostic: Option<crate::execution::diagnostic::RequestDiagnostic>,
     pub extracted_outputs: HashMap<String, Value>,
-    /// Suppress response data in evidence when a binding was derived from a secret.
     pub sensitive_response: bool,
 }
 
-/// Outcome of a single step execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepOutcome {
-    /// Step completed normally.
+    DeadlineExpired,
     Completed,
-    /// Step was skipped because a required output was missing.
     Skipped { reason: String },
-    /// Step failed due to transport error.
     TransportError {
         error: String,
-        /// Classification: "timeout", "reset", "connection_failed", etc.
         transport_reason: Option<TransportReason>,
-        /// Stage reached before the transport failed.
         transport_phase: Option<FailurePhase>,
     },
-    /// Step failed due to input building error.
     InputError { error: String },
-    /// Step failed due to extraction error.
     ExtractionError { error: String },
 }
 
-/// Errors that abort the run (infrastructure).
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    #[error("DeadlineExpired before the baseline was sent")]
+    DeadlineExpired,
     #[error("transport error: {0}")]
     Transport(#[from] crate::adapters::http::transport::TransportError),
     #[error("input build error: {0}")]
@@ -98,21 +84,17 @@ pub enum RunError {
     MissingContract,
     #[error("infrastructure error: {0}")]
     Infrastructure(String),
-    /// The user stopped the run from the `debug` display.
     #[error("stopped by the user")]
     StoppedByUser,
 }
 
-// ── WorkflowRunner ─────────────────────────────────────────────────
-
-/// A workflow runner has already resolved its runtime configuration before contacting the target.
 pub struct WorkflowRunner {
+    deadline: super::deadline::Deadline,
+    totals: ExecutionTotals,
     experiment: Arc<Experiment>,
     protocols: HashMap<ProtocolKind, Box<dyn StepProtocol>>,
     runtime: RuntimeInputs,
-    /// Values of the `hidden` variables, shown as `[hidden]`.
     hidden_values: Vec<String>,
-    /// `hidden` variables too short to hide.
     short_hidden: Vec<String>,
     monitor: Option<Box<dyn ProcessMonitor>>,
     pub(crate) schema_cache: Arc<SchemaValidatorCache>,
@@ -141,7 +123,6 @@ pub enum PrepareError {
 }
 
 impl WorkflowRunner {
-    /// Prepare a reusable runner and capture the environment needed by its workflow.
     pub fn new(
         experiment: Arc<Experiment>,
         contracts: Arc<HashMap<String, ResolvedContract>>,
@@ -166,10 +147,7 @@ impl WorkflowRunner {
         contracts: Arc<HashMap<String, ResolvedContract>>,
         schema_cache: Arc<SchemaValidatorCache>,
     ) -> Result<Self, PrepareError> {
-        if experiment.target.as_ref().is_some_and(|target| target.coverage.is_some()) {
-            return Err(PrepareError::CoverageUnavailable);
-        }
-        // HTTP adapters need `protocols.http`; an experiment of cli steps has none.
+        Self::check_capabilities(&experiment)?;
         let mut protocols: HashMap<ProtocolKind, Box<dyn StepProtocol>> = HashMap::new();
         let mut target_port = None;
         let uses_http = experiment
@@ -183,7 +161,6 @@ impl WorkflowRunner {
             protocols.insert(ProtocolKind::Http, Box::new(http));
             protocols.insert(ProtocolKind::HttpRaw, Box::new(raw));
         }
-        // `protocols.cli` is optional: its timeout defaults to 5000 ms.
         if experiment.protocols.cli.is_some()
             || experiment.steps.iter().any(|step| step.protocol == ProtocolKind::Cli)
         {
@@ -193,6 +170,18 @@ impl WorkflowRunner {
             protocols.insert(ProtocolKind::Cli, Box::new(cli));
         }
         Self::with_protocols(experiment, protocols, target_port, schema_cache)
+    }
+
+    pub(crate) fn check_capabilities(experiment: &Experiment) -> Result<(), PrepareError> {
+        if let Some(target) = &experiment.target {
+            if target.coverage.is_some() {
+                return Err(PrepareError::CoverageUnavailable);
+            }
+            if experiment.protocols.http.is_none() {
+                return Err(PrepareError::NoHttpProtocol);
+            }
+        }
+        Ok(())
     }
 
     fn with_protocols(
@@ -212,13 +201,9 @@ impl WorkflowRunner {
                     .map(str::to_owned)
                     .ok_or_else(|| std::env::VarError::NotUnicode(value.clone()))
             })?;
-        // Only the variables listed in `hidden` are hidden, by their effective
-        // value: the one a step read, or for target-only variables the
-        // environment value or the reference's default.
         let references = experiment.env_references();
         let (mut hidden_values, mut short_hidden) = (Vec::new(), Vec::new());
         for name in &experiment.hidden {
-            // A cli step's own value (from `env_file` or a literal `env`).
             let cli_value = experiment
                 .steps
                 .iter()
@@ -248,6 +233,8 @@ impl WorkflowRunner {
             }
         }
         Ok(Self {
+            deadline: super::deadline::Deadline::default(),
+            totals: ExecutionTotals::default(),
             experiment,
             protocols,
             runtime,
@@ -263,12 +250,27 @@ impl WorkflowRunner {
         &self.experiment
     }
 
-    /// Install the hook called around each request of a step with `debug`.
+    pub(crate) fn with_run<T>(
+        &mut self,
+        deadline: super::deadline::Deadline,
+        execute: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = std::mem::replace(&mut self.deadline, deadline);
+        let previous_totals = std::mem::take(&mut self.totals);
+        let result = execute(self);
+        self.deadline = previous;
+        self.totals = previous_totals;
+        result
+    }
+
+    pub(crate) fn totals(&self) -> ExecutionTotals {
+        self.totals
+    }
+
     pub fn set_inspector(&mut self, inspector: Option<Box<dyn RequestInspector>>) {
         self.inspector = inspector;
     }
 
-    /// Request templates of the steps with `print`, in step order.
     pub fn request_templates(&self) -> Vec<RequestTemplate> {
         self.experiment
             .steps
@@ -301,8 +303,6 @@ impl WorkflowRunner {
         self.protocols.get(&step.protocol)?.contract_fingerprint()
     }
 
-    /// Distinct operations the experiment calls (an `http` and an
-    /// `http_raw` step on the same operation count once).
     pub(crate) fn endpoint_count(&self) -> usize {
         self.experiment
             .steps
@@ -313,22 +313,22 @@ impl WorkflowRunner {
             .len()
     }
 
-    /// Values shown as `[hidden]` in the display, records and reports.
     pub(crate) fn hidden_values(&self) -> &[String] {
         &self.hidden_values
     }
 
-    /// `hidden` variables whose value is too short (or empty) to hide.
     pub(crate) fn short_hidden(&self) -> &[String] {
         &self.short_hidden
     }
 
-    /// Execute the baseline case (no mutations applied).
     pub fn execute_baseline(&mut self) -> Result<CaseResult, RunError> {
         self.execute_with_scope(&[], None, None, None)
     }
 
-    /// Execute a case with a set of replacements.
+    pub(crate) fn execute_baseline_for_run(&mut self) -> Result<CaseResult, RunError> {
+        self.execute_steps(&[], None, None, None)
+    }
+
     pub fn execute_case(
         &mut self,
         plan: &[(String, ReplacementValue)],
@@ -336,7 +336,6 @@ impl WorkflowRunner {
         self.execute_with_scope(plan, None, None, None)
     }
 
-    /// Execute a case that replaces several fields of one step.
     pub(crate) fn execute_replacements(
         &mut self,
         step_id: &str,
@@ -378,7 +377,6 @@ impl WorkflowRunner {
         }
     }
 
-    /// Execute a case that breaks one `http_raw` step's request.
     pub(crate) fn execute_malform(
         &mut self,
         step_id: &str,
@@ -409,17 +407,42 @@ impl WorkflowRunner {
         json_example: Option<&JsonExample>,
         breakage: Option<crate::adapters::Breakage<'_>>,
     ) -> Result<CaseResult, RunError> {
+        let result = self.execute_steps(replacements, step_id, json_example, breakage)?;
+        if !result.was_executed {
+            return Err(RunError::StoppedByUser);
+        }
+        Ok(result)
+    }
+
+    fn execute_steps(
+        &mut self,
+        replacements: &[(String, ReplacementValue)],
+        step_id: Option<&str>,
+        json_example: Option<&JsonExample>,
+        breakage: Option<crate::adapters::Breakage<'_>>,
+    ) -> Result<CaseResult, RunError> {
         let ctx = CaseContext {
             case_id: Uuid::new_v4().to_string(),
             runtime: &self.runtime,
         };
         let variant_step = step_id;
         let mut requests_sent = 0u32;
+        let mut stopped_by_user = false;
         let mut step_results = Vec::new();
         let mut step_outputs = StepOutputs::new();
 
         for step in &self.experiment.steps {
-            // Check if required outputs from previous steps are available
+            if self.deadline.expired() {
+                step_results.push(StepResult {
+                    step_id: step.id.clone(),
+                    outcome: StepOutcome::DeadlineExpired,
+                    observation: None,
+                    request_diagnostic: None,
+                    extracted_outputs: HashMap::new(),
+                    sensitive_response: false,
+                });
+                break;
+            }
             if let Some(reason) = check_dependencies(step, &step_outputs) {
                 step_results.push(StepResult {
                     step_id: step.id.clone(),
@@ -451,8 +474,16 @@ impl WorkflowRunner {
                 json_example: step_example,
                 breakage: step_breakage,
             };
-            let execution = execute_step(step, adapter.as_mut(), &ctx, changes, &step_outputs, inspection)?;
-            requests_sent = requests_sent.wrapping_add(execution.requests_sent);
+            let execution = match execute_step(step, adapter.as_mut(), &ctx, changes, &step_outputs, inspection, self.deadline) {
+                Ok(execution) => execution,
+                Err(RunError::StoppedByUser) => {
+                    stopped_by_user = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            requests_sent = requests_sent.saturating_add(execution.requests_sent);
+            self.totals.requests_sent += u64::from(execution.requests_sent);
             match execution.result {
                 Ok(observation) => {
                     let outputs = extract_step_outputs(step, &observation);
@@ -482,6 +513,7 @@ impl WorkflowRunner {
                     });
                 }
                 Err(outcome) => {
+                    let interrupted = outcome == StepOutcome::DeadlineExpired;
                     step_results.push(StepResult {
                         step_id: step.id.clone(),
                         outcome,
@@ -490,26 +522,26 @@ impl WorkflowRunner {
                         extracted_outputs: HashMap::new(),
                         sensitive_response: false,
                     });
+                    if interrupted {
+                        break;
+                    }
                 }
             }
         }
 
+        if !stopped_by_user || requests_sent != 0 {
+            self.totals.cases_executed += 1;
+        }
         Ok(CaseResult {
             case_id: ctx.case_id,
             step_results,
-            was_executed: true,
+            was_executed: !stopped_by_user,
             requests_sent,
         })
     }
 }
 
-// ── Step execution ─────────────────────────────────────────────────
-
-/// Whether a step's request carries a secret output (`secret: true`, or
-/// one derived from it), so its response data is kept out of evidence.
-/// Environment values are hidden by value only, through `hidden`.
 fn uses_sensitive_binding(step: &Step, step_outputs: &StepOutputs) -> bool {
-    // Bearer authentication uses its own channel. Ordinary bindings can embed secret data in the request.
     step
         .bindings
         .iter()
@@ -526,8 +558,6 @@ fn uses_sensitive_binding(step: &Step, step_outputs: &StepOutputs) -> bool {
         })
 }
 
-/// Values `debug` redacts: the environment variables the experiment reads
-/// that `hidden` lists and the secret outputs published so far.
 fn inspection_secrets(hidden: &[String], step_outputs: &StepOutputs) -> Vec<String> {
     let outputs = step_outputs
         .values()
@@ -537,7 +567,6 @@ fn inspection_secrets(hidden: &[String], step_outputs: &StepOutputs) -> Vec<Stri
     hidden.iter().cloned().chain(outputs).collect()
 }
 
-/// What a case changes in the step it targets.
 struct StepChanges<'a> {
     replacements: &'a [(String, ReplacementValue)],
     json_example: Option<&'a JsonExample>,
@@ -551,6 +580,7 @@ fn execute_step(
     changes: StepChanges<'_>,
     step_outputs: &StepOutputs,
     inspection: Option<Inspection<'_>>,
+    deadline: super::deadline::Deadline,
 ) -> Result<AdapterExecution, RunError> {
     let bindings = match resolve_runtime_bindings(&step.bindings, ctx, step_outputs) {
         Ok(bindings) => bindings,
@@ -564,6 +594,7 @@ fn execute_step(
         Err(error) => return Ok(AdapterExecution::input_error(error)),
     };
     adapter.execute(step, StepInput {
+        deadline,
         bindings: &bindings,
         authorization,
         replacements: changes.replacements,
@@ -573,7 +604,6 @@ fn execute_step(
     })
 }
 
-/// Resolve runtime references in bindings (env, case_id, step outputs).
 fn resolve_runtime_bindings(
     bindings: &[Binding],
     ctx: &CaseContext<'_>,
@@ -640,9 +670,7 @@ fn resolve_reference(
     resolved.ok_or_else(|| format!("required field '{reference}' has no example, default, or binding"))
 }
 
-/// Check if a step's dependencies (outputs from earlier steps) are satisfied.
 fn check_dependencies(step: &Step, step_outputs: &StepOutputs) -> Option<String> {
-    // Check auth bearer reference
     if let Some(auth) = &step.auth {
         if let crate::experiment::selectors::Reference::StepOutput {
             step_id,
@@ -659,7 +687,6 @@ fn check_dependencies(step: &Step, step_outputs: &StepOutputs) -> Option<String>
         }
     }
 
-    // Check bindings
     for binding in &step.bindings {
         let refs = extract_references(&binding.value);
         for r in refs {
@@ -737,7 +764,6 @@ impl RuntimeInputs {
                     _ => {}
                 }
             }
-
         }
         Ok(Self {
             environment,
@@ -746,15 +772,13 @@ impl RuntimeInputs {
     }
 }
 
-/// Extract declared outputs from the adapter observation.
 fn extract_step_outputs(step: &Step, observation: &StepObservation) -> HashMap<String, Value> {
     let mut outputs = HashMap::new();
 
     for output_decl in &step.outputs {
-        // Check when_status
         if let Some(ref statuses) = output_decl.when_status {
             if !observation.http_status().is_some_and(|status| statuses.contains(&status)) {
-                continue; // status doesn't match — output is absent (not an error)
+                continue;
             }
         }
 
@@ -779,7 +803,7 @@ mod tests {
         use crate::evaluation::Verdict;
         use crate::experiment::selectors::{InputSelector, JsonPathSegment};
         use crate::experiment::types::{
-            ProtocolConfigs, ExpectCondition, ExplorationConfig, ExplorationStrategy, JsonMutatorMode,
+            ProtocolConfigs, ExpectCondition, ExplorationConfig, ExplorationStrategy, ValueMode,
             MaxCases, MutatorDecl, OracleDecl, OracleType, OutputDecl,
         };
         use crate::exploration::{run_enumeration, RunBudget};
@@ -883,10 +907,11 @@ mod tests {
             }],
             mutators: vec![MutatorDecl::Json {
                 fields: Some(vec!["variant".into()]),
-                mode: JsonMutatorMode::Alphanumeric,
+                mode: ValueMode::Text(crate::mutation::text::TextGenerator { alphabet: crate::mutation::text::Alphabet::Alphanum, length: crate::mutation::text::TextLength::NearBaseline }),
                 values: vec![json!("original"), json!("changed")],
                 field_schemas: HashMap::new(),
                 lines: None,
+                file: None,
             }],
             ..source.clone()
         };

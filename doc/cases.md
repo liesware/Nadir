@@ -11,7 +11,7 @@ cases:
   mutators:
     - use: json
       fields: [title, metadata.source]   # campos del body; los anidados con puntos
-      mode: schema                       # edge_cases (por defecto) | unconstrained | schema | alpha | alphanum | raw
+      mode: schema                       # edge_cases (por defecto) | unconstrained | schema | alpha | alphanum | num | raw | hex | base64url
       values: ["../../etc/passwd", 0, {"a": [1]}]   # opcional: tus propios valores, de cualquier tipo
 ```
 
@@ -22,9 +22,26 @@ cases:
 | `alpha` / `alphanum` | Con `strategy: fuzz`, genera letras ASCII o letras y dígitos ASCII, respectivamente. Con una política de longitud, el generador elige con igual probabilidad una longitud menor o mayor que la del campo. `alphanum` equivale a `alphanumeric`. | Sí |
 | `raw` | Con `strategy: fuzz`, genera cualquier carácter: la mitad ASCII imprimible (con signos de puntuación y espacio), una quinta parte controles (`\u0000`–`\u001F` y `\u007F`, incluidos tabulador y salto de línea) y el resto Unicode que suele romper validaciones: acentos, alfabetos de derecha a izquierda, CJK, emoji fuera del BMP, caracteres combinantes, espacios de ancho cero, `\u202E`, BOM, separadores de línea, no-caracteres (`\uFFFF`, `\u{10FFFF}`). Necesita una política de longitud, igual que `alpha`. | Sí |
 | `num` | Con `strategy: fuzz`, genera solo dígitos ASCII, con la misma política de longitud que `alpha` y `raw` (`length` o el `minLength`/`maxLength` del esquema). En `json` viaja como texto (`"98765"`): los tipos numéricos (`1.5`, desbordamientos) los cubre `mode: schema`. | Sí, desde la semilla |
+| `hex` / `base64url` | Con `strategy: fuzz`, genera dígitos hexadecimales en minúscula (`0-9a-f`) o el alfabeto de base64url (`A-Z a-z 0-9 - _`), con la misma política de longitud que `alpha`. Pensados para `flips` sobre hashes, claves y firmas. | Sí, desde la semilla |
 | `edge_cases` (por defecto) | `""` (vacío), `"a"×200`, `"A"×200`, `"测试"` (Unicode), `"RESERVED"` | Sí |
 | `unconstrained` | `""`, `"a"×200`, `"\u0000"`, `"A"×65536`, `"</script>"`, `"' OR '1'='1"`, `"${}"`, `"null"` | Sí. Cada valor tiene un nombre estable en el caso guardado: `empty`, `long_lowercase`, `nul_byte`, `huge_uppercase`, `script_tag`, `sql_quote`, `template_syntax`, `null_string` |
 | `schema_valid` | Alias antiguo de `edge_cases`. Muestra un aviso. | Sí |
+
+### `flips`: cambiar N caracteres del valor original
+
+Con un modo generador (`alpha`, `alphanum`, `num`, `raw`, `hex` o `base64url`), `flips: N` no genera un valor nuevo: toma el valor original del campo y reemplaza exactamente N caracteres, en posiciones distintas elegidas al azar, por caracteres del alfabeto del modo. La longitud no cambia, así que el valor sigue pareciéndose al válido y llega más lejos que uno inventado: una firma con 2 caracteres cambiados pasa los controles de formato y tiene que fallar en la verificación.
+
+```yaml
+    - use: json
+      fields: [signature]
+      mode: base64url      # el alfabeto de los caracteres nuevos
+      flips: 2             # exactamente 2 por caso, hasta 4096
+```
+
+- **Cada carácter nuevo es distinto del que reemplaza.** En `hex`, `a` y `A` cuentan como el mismo carácter, así que nunca se cambia uno por el otro.
+- **Un original más corto que N** se cambia entero. Si el campo no tiene un valor de texto conocido (en `http`, sin un `bind` literal ni un ejemplo), se generan N caracteres.
+- **No admite `length`**, porque conserva la del original. Es aleatorio: corre con `strategy: fuzz` y se repite desde la semilla.
+- **En `use: body`**, `flips: N` reemplaza N caracteres del texto completo, sin insertar ni borrar, en lugar de las ediciones de `edits`.
 
 Ningún modo comprueba antes de enviar si el valor cumple el esquema: los valores se envían tal cual, aunque violen `maxLength` u otras restricciones, y eso es intencional.
 
@@ -132,8 +149,8 @@ Los demás mutadores producen JSON válido (los caracteres raros van escapados d
 cases:
   mutators:
     - use: body
-      mode: raw            # alpha, alphanum, num o raw (por defecto raw)
-      edits: { max: 4 }    # por defecto 4, hasta 64
+      mode: raw            # alpha, alphanum, num, raw, hex o base64url (por defecto raw)
+      edits: { max: 4 }    # por defecto 4, hasta 64; o flips: N para solo reemplazos
 ```
 
 - **Cambios:** insertar de 1 a 4 caracteres, borrar un tramo de hasta 8, reemplazar un carácter o duplicar un tramo de hasta 16.
@@ -179,7 +196,7 @@ cases:
 
 ## Nombres de claves y sintaxis JSON
 
-`fields` selecciona valores y `keys` selecciona nombres de propiedades. Con `strategy: fuzz`, un mutador con `keys` y `mode: alpha`, `alphanum` o `raw` genera el nombre nuevo durante la ejecución. Cada caso de renombrado cambia una sola propiedad y conserva su valor. Los nombres generados tienen entre 4 y 24 caracteres (`length` no se aplica a los renombres) y evitan colisiones con las demás propiedades del objeto. `expect_status` añade una comprobación opcional por caso.
+`fields` selecciona valores y `keys` selecciona nombres de propiedades. Con `strategy: fuzz`, un mutador con `keys` y `mode: alpha`, `alphanum`, `num` o `raw` genera el nombre nuevo durante la ejecución. Cada caso de renombrado cambia una sola propiedad y conserva su valor. Los nombres generados tienen entre 4 y 24 caracteres (`length` no se aplica a los renombres) y evitan colisiones con las demás propiedades del objeto. `expect_status` añade una comprobación opcional por caso.
 
 ```yaml
 cases:

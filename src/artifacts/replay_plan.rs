@@ -21,7 +21,37 @@ pub(crate) enum SavedCase {
     Corpus(CorpusCaseRef),
     Malform(MalformRef),
     Envar(EnvarRef),
-    EnvFile(EnvFileRef),
+    EnvFile(SavedEnvFile),
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedEnvFile {
+    pub step_id: String,
+    pub name: String,
+    pub base: Option<SavedEnvFileBase>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedEnvFileBase {
+    pub file: String,
+    pub sha256: String,
+}
+
+impl SavedEnvFile {
+    fn decode(reference: EnvFileRef, version: u32) -> Result<Self, String> {
+        let EnvFileRef { step_id, name, file, base_sha256 } = reference;
+        let base = match (version, file, base_sha256) {
+            (CaseRecord::LEGACY_ENVFILE_VERSION, _, _) => None,
+            (CaseRecord::ENVFILE_VERSION, Some(file), Some(sha256))
+                if !file.is_empty() && sha256.len() == 64
+                    && sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+            {
+                Some(SavedEnvFileBase { file, sha256 })
+            }
+            _ => return Err("version 8 envfile record requires a file and a valid base_sha256".into()),
+        };
+        Ok(Self { step_id, name, base })
+    }
 }
 
 #[derive(Debug)]
@@ -63,6 +93,7 @@ impl CaseRecord {
                 | Self::JSON_EXAMPLE_VERSION
                 | Self::MALFORM_VERSION
                 | Self::ENVAR_VERSION
+                | Self::LEGACY_ENVFILE_VERSION
                 | Self::ENVFILE_VERSION
         ) {
             return Err(format!("unsupported case record version {version}"));
@@ -91,11 +122,6 @@ impl CaseRecord {
                 "invalid envar case record version",
             ),
             (
-                Self::ENVFILE_VERSION,
-                envfile.is_some(),
-                "invalid envfile case record version",
-            ),
-            (
                 Self::MALFORM_VERSION,
                 malform.is_some(),
                 "invalid malform case record version",
@@ -115,6 +141,10 @@ impl CaseRecord {
                 return Err(error.into());
             }
         }
+        if matches!(version, Self::LEGACY_ENVFILE_VERSION | Self::ENVFILE_VERSION) != envfile.is_some() {
+            return Err("invalid envfile case record version".into());
+        }
+        let envfile = envfile.map(|reference| SavedEnvFile::decode(reference, version)).transpose()?;
 
         let example = match (example_id, example_step_id, json_example) {
             (Some(id), Some(step_id), Some(action)) => Some(SavedExample::Json {
@@ -182,7 +212,7 @@ mod tests {
             .into_replay_plan()
     }
 
-    fn versioned_cases() -> [(u32, Value, &'static str, &'static str); 5] {
+    fn versioned_cases() -> [(u32, Value, &'static str, &'static str); 6] {
         [
             (
                 3,
@@ -217,6 +247,14 @@ mod tests {
             (
                 7,
                 json!({"envfile": {"step_id": "step", "name": "case"}}),
+                "envfile",
+                "invalid envfile case record version",
+            ),
+            (
+                8,
+                json!({"envfile": {
+                    "step_id": "step", "name": "case", "file": ".env", "base_sha256": "ab".repeat(32)
+                }}),
                 "envfile",
                 "invalid envfile case record version",
             ),
@@ -284,6 +322,24 @@ mod tests {
         for (version, fields, _, error) in versioned_cases() {
             assert_eq!(decode(version, json!({})).unwrap_err(), error);
             assert_eq!(decode(2, fields).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn version_eight_requires_a_file_and_well_formed_fingerprint() {
+        for fields in [
+            json!({"file": ".env"}),
+            json!({"base_sha256": "ab".repeat(32)}),
+            json!({"file": "", "base_sha256": "ab".repeat(32)}),
+            json!({"file": ".env", "base_sha256": "abcd"}),
+            json!({"file": ".env", "base_sha256": "xz".repeat(32)}),
+        ] {
+            let mut plan = json!({"envfile": {"step_id": "step", "name": "case"}});
+            plan["envfile"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            assert_eq!(
+                decode(8, plan).unwrap_err(),
+                "version 8 envfile record requires a file and a valid base_sha256",
+            );
         }
     }
 

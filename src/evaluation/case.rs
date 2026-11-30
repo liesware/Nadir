@@ -10,28 +10,21 @@ use crate::observation::{SelectedValue, StepObservation};
 
 use super::schema_validator::SchemaValidatorCache;
 
-/// Implicit rule added to `mode: schema` cases whose value the schema forbids.
 pub(crate) const SCHEMA_REJECTION_RULE: &str = "schema:rejects-invalid";
-/// The implicit rule of every `malform` case.
 pub(crate) const WIRE_HANDLED_RULE: &str = "wire:handled";
-/// The implicit rule of every `envar` `mode: spec` case.
 pub(crate) const STARTUP_REFUSES_RULE: &str = "startup:refuses";
-/// The implicit rule of the `unset` case of an optional `mode: spec` variable.
 pub(crate) const STARTUP_DEFAULTS_RULE: &str = "startup:defaults";
-/// The implicit rule of every `envfile` case.
 pub(crate) const ENVFILE_REFUSES_RULE: &str = "envfile:refuses";
-/// The implicit rule of every `use: body` case.
 pub(crate) const BODY_HANDLED_RULE: &str = "body:handled";
+pub(crate) const FILE_HANDLED_RULE: &str = "file:handled";
+pub(crate) const FILE_REFUSES_RULE: &str = "file:refuses";
+pub(crate) const FILE_EXPECT_RULE: &str = "file:expect";
 
-/// How a `mode: spec` case is judged.
 enum SpecJudgement<'a> {
-    /// `startup:refuses`, with the variable and the value sent (`""` when unset).
     Refuses(&'a str, &'a str),
-    /// `startup:defaults`: the variable was removed and has a default.
     Defaults(&'a str),
 }
 
-/// The `mode: spec` rule of `variable` in `step`, if it has one.
 fn spec_rule<'a>(step: &'a crate::experiment::types::Step, variable: &str) -> Option<&'a crate::adapters::cli::spec::SpecRule> {
     use crate::experiment::types::{EnvarVariableRule, MutatorDecl};
     step.mutators.iter().find_map(|mutator| match mutator {
@@ -48,7 +41,6 @@ pub struct EvaluatedCase {
     pub execution: CaseResult,
     pub plan: ExecutedPlan,
     pub(crate) checks: Vec<Vec<CaseCheck>>,
-    /// Set when the target process exited during this case.
     pub process_exit: Option<crate::artifacts::ProcessExitDiagnostic>,
 }
 
@@ -61,38 +53,32 @@ pub enum ExecutedPlan {
         replacement: ReplacementValue,
         replay: Option<RegressionVariant>,
     },
-    /// A random case from `strategy: fuzz`, reproducible from its seed and iteration.
     Fuzz {
         step_id: String,
         replacements: Vec<(String, ReplacementValue)>,
         seed: u64,
         iteration: u64,
-        /// `GeneratorVersion` number that built the case.
         generator: u32,
         max_fields: Option<u16>,
         key_expectation: Option<(String, u16)>,
-        /// `use: body`: the case broke the body text.
         body_edits: bool,
     },
-    /// An enumerated `envar` case: one variable of a cli step set to `value`.
     Envar {
         step_id: String,
         variable: String,
         case: crate::artifacts::EnvarCase,
-        /// `None`: the variable was removed.
         value: Option<String>,
     },
-    /// An `envfile` case: one cli step's `.env`-style file broken one way.
     EnvFile {
         step_id: String,
         name: String,
+        file: String,
+        base_sha256: String,
     },
-    /// A `malform` case: one `http_raw` step's request broken one way.
     Malform {
         step_id: String,
         malformation: crate::adapters::http_raw::Malformation,
     },
-    /// A case generated from a `cases.examples` entry.
     Example {
         example_id: String,
         step_id: String,
@@ -126,6 +112,8 @@ impl EvaluatedCase {
         let plan = ExecutedPlan::EnvFile {
             step_id: evidence.step_id.to_owned(),
             name: evidence.name.to_owned(),
+            file: evidence.file.to_owned(),
+            base_sha256: evidence.base_sha256.to_owned(),
         };
         Self::evaluate(experiment, execution, plan, schema_cache, Some(evidence))
     }
@@ -143,6 +131,9 @@ impl EvaluatedCase {
             .iter()
             .enumerate()
             .map(|(index, result)| {
+                if result.outcome == StepOutcome::DeadlineExpired {
+                    return Vec::new();
+                }
                 let step = experiment
                     .steps
                     .iter()
@@ -158,13 +149,16 @@ impl EvaluatedCase {
                     declared_statuses,
                     schema_cache,
                 };
-                // A malformed request is judged by `wire:handled` alone: the
-                // step's own oracles describe the well-formed baseline.
                 let malformed = matches!(&plan, ExecutedPlan::Malform { step_id, .. } if step_id == &result.step_id);
-                // A body with random edits is judged by `body:handled` alone.
-                let body_broken = matches!(&plan, ExecutedPlan::Fuzz { step_id, body_edits: true, .. } if step_id == &result.step_id);
+                let cli = step.is_some_and(|step| step.protocol == crate::experiment::types::ProtocolKind::Cli);
+                let edited = matches!(&plan, ExecutedPlan::Fuzz { step_id, body_edits: true, .. } if step_id == &result.step_id);
+                let body_broken = edited && !cli;
+                let (file_changed, expectations) = match (cli, step) {
+                    (true, Some(step)) => crate::adapters::cli::jsonfile::case_expectations(step, &result.step_id, &plan),
+                    _ => (false, Vec::new()),
+                };
+                let refuses = expectations.iter().any(|expect| matches!(expect, crate::experiment::types::FileExpect::Refuses));
                 let envfile = envfile_evidence.filter(|evidence| evidence.step_id == result.step_id);
-                // A spec case is judged by `startup:refuses` alone, like `malform`.
                 let spec_case = match &plan {
                     ExecutedPlan::Envar { step_id, variable, case, value } if step_id == &result.step_id => {
                         use crate::artifacts::EnvarCase;
@@ -184,7 +178,7 @@ impl EvaluatedCase {
                     .flat_map(|step| &step.oracles)
                     .map(|oracle| CaseCheck {
                         oracle: oracle.clone(),
-                        evaluation: if malformed || body_broken || spec_case.is_some() || envfile.is_some() {
+                        evaluation: if malformed || edited || spec_case.is_some() || envfile.is_some() || !expectations.is_empty() {
                             OracleEvaluation { verdict: Verdict::Skipped, observed: None, reason: None, schema_location: None }
                         } else {
                             evaluate_check(oracle, &context)
@@ -232,6 +226,47 @@ impl EvaluatedCase {
                         record_observation_on_pass: true,
                     });
                 }
+                if refuses {
+                    checks.push(CaseCheck {
+                        oracle: OracleDecl {
+                            id: FILE_REFUSES_RULE.into(),
+                            oracle_type: OracleType::Assert,
+                            kind: None,
+                            setup: false,
+                            select: Some(ObservationSelector::ProcessExitCode),
+                            when_condition: None,
+                            expect: Some(ExpectCondition::RefusesFile),
+                            record_reference: None,
+                        },
+                        evaluation: file_refuses(result),
+                        record_observation_on_pass: true,
+                    });
+                }
+                for expect in &expectations {
+                    if let crate::experiment::types::FileExpect::Assert(oracle) = expect {
+                        checks.push(CaseCheck {
+                            oracle: (**oracle).clone(),
+                            evaluation: evaluate_check(oracle, &context),
+                            record_observation_on_pass: true,
+                        });
+                    }
+                }
+                if file_changed && !refuses {
+                    checks.push(CaseCheck {
+                        oracle: OracleDecl {
+                            id: FILE_HANDLED_RULE.into(),
+                            oracle_type: OracleType::Assert,
+                            kind: None,
+                            setup: false,
+                            select: Some(ObservationSelector::ProcessExitCode),
+                            when_condition: None,
+                            expect: Some(ExpectCondition::EndsCleanly),
+                            record_reference: None,
+                        },
+                        evaluation: file_handled(result),
+                        record_observation_on_pass: true,
+                    });
+                }
                 if let Some(evidence) = envfile {
                     checks.push(CaseCheck {
                         oracle: OracleDecl {
@@ -264,14 +299,13 @@ impl EvaluatedCase {
                         record_observation_on_pass: true,
                     });
                 }
-                // A schema-invalid value must be rejected by the step that received it.
                 if let ExecutedPlan::Variant {
                     step_id,
                     replay: Some(variant),
                     ..
                 } = &plan
                 {
-                    if step_id == &result.step_id && variant.expects_rejection() {
+                    if step_id == &result.step_id && variant.expects_rejection() && !cli {
                         let oracle = OracleDecl {
                             id: SCHEMA_REJECTION_RULE.into(),
                             oracle_type: OracleType::Assert,
@@ -340,7 +374,6 @@ impl EvaluatedCase {
 
     pub(crate) fn is_incomplete(&self) -> bool {
         self.execution.step_results.iter().enumerate().any(|(index, step)| {
-            // A malformed request that ended in a close was judged, not lost.
             let judged = self.checks.get(index).is_some_and(|checks| {
                 checks.iter().any(|check| {
                     check.oracle.id == WIRE_HANDLED_RULE && check.evaluation.verdict != Verdict::Inconclusive
@@ -359,6 +392,11 @@ impl EvaluatedCase {
             .iter()
             .flatten()
             .any(|check| check.evaluation.verdict == Verdict::Inconclusive)
+    }
+
+    pub(crate) fn deadline_expired(&self) -> bool {
+        self.execution.step_results.last()
+            .is_some_and(|step| step.outcome == StepOutcome::DeadlineExpired)
     }
 
     pub(crate) fn failures(
@@ -405,8 +443,6 @@ impl RunStatus {
     }
 }
 
-/// Only values carrying this marker are searched for in the output: others
-/// (`0`, ` sqlite `) appear in normal messages by chance.
 const ECHO_MARKER: &str = "nadir";
 
 fn process_diagnostic_verdict(run: &CliObservation) -> Option<OracleEvaluation> {
@@ -433,9 +469,66 @@ fn process_diagnostic_verdict(run: &CliObservation) -> Option<OracleEvaluation> 
     })
 }
 
-/// `startup:refuses`: with one variable breaking its specification, the
-/// service must exit before ready with a non-zero code (not a panic, a
-/// signal or a timeout), name the variable, and not echo the value.
+fn file_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
+    use super::ViolationCategory::*;
+    let verdict = |verdict, observed: String| OracleEvaluation {
+        verdict,
+        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
+        reason: None,
+        schema_location: None,
+    };
+    let Some(StepObservation::Cli(run)) = &result.observation else {
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+    };
+    if let Some(evaluation) = process_diagnostic_verdict(run) {
+        return evaluation;
+    }
+    if run.ready == Some(true) {
+        return verdict(Verdict::Pass, "started (ready)".into());
+    }
+    if run.timed_out {
+        let observed = if run.ready.is_some() {
+            "neither ready nor exited before the timeout"
+        } else {
+            "did not exit before the timeout"
+        };
+        return verdict(Verdict::Fail { category: Unresponsive }, observed.into());
+    }
+    if run.exit_code == 101 || run.exit_code < 0 {
+        return verdict(Verdict::Fail { category: Crash }, format!("exited {} (panic or signal)", run.exit_code));
+    }
+    verdict(Verdict::Pass, format!("exited {}", run.exit_code))
+}
+
+fn file_refuses(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
+    use super::ViolationCategory::*;
+    let verdict = |verdict, observed: String| OracleEvaluation {
+        verdict,
+        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
+        reason: None,
+        schema_location: None,
+    };
+    let Some(StepObservation::Cli(run)) = &result.observation else {
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+    };
+    if let Some(evaluation) = process_diagnostic_verdict(run) {
+        return evaluation;
+    }
+    if run.ready == Some(true) {
+        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "started (ready)".into());
+    }
+    if run.timed_out {
+        return verdict(Verdict::Fail { category: Unresponsive }, "neither refused nor exited before the timeout".into());
+    }
+    if run.exit_code == 101 || run.exit_code < 0 {
+        return verdict(Verdict::Fail { category: Crash }, format!("exited {} (panic or signal)", run.exit_code));
+    }
+    if run.exit_code == 0 {
+        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "exited 0".into());
+    }
+    verdict(Verdict::Pass, format!("exited {}", run.exit_code))
+}
+
 fn startup_refuses(result: &crate::execution::runner::StepResult, variable: &str, value: &str) -> OracleEvaluation {
     use super::ViolationCategory::*;
     let verdict = |verdict, observed: String| OracleEvaluation {
@@ -463,7 +556,6 @@ fn startup_refuses(result: &crate::execution::runner::StepResult, variable: &str
     if run.exit_code == 0 {
         return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "exited 0".into());
     }
-    // A value that is not UTF-8 is looked for by its readable prefix.
     let token = crate::adapters::cli::osvalue::echo_token(value);
     if token.contains(ECHO_MARKER) && output.contains(&token) {
         return verdict(Verdict::Fail { category: Security }, format!("exited {}, echoing the value", run.exit_code));
@@ -474,9 +566,6 @@ fn startup_refuses(result: &crate::execution::runner::StepResult, variable: &str
     verdict(Verdict::Pass, format!("exited {}, naming {variable}", run.exit_code))
 }
 
-/// `envfile:refuses`: with its file broken, the program must refuse (not
-/// ready, non-zero exit, no panic, signal or hang), say where (`line N`, or
-/// the file name for a file-level problem) and not print the injected value.
 fn envfile_refuses(
     result: &crate::execution::runner::StepResult,
     evidence: EnvFileEvidence<'_>,
@@ -523,8 +612,6 @@ fn envfile_refuses(
     verdict(Verdict::Pass, format!("exited {}, naming {expected}", run.exit_code))
 }
 
-/// `startup:defaults`: without an optional variable the program must start
-/// with its documented default: ready with `service`, exit 0 without it.
 fn startup_defaults(result: &crate::execution::runner::StepResult, variable: &str) -> OracleEvaluation {
     use super::ViolationCategory::*;
     let verdict = |verdict, observed: String| OracleEvaluation {
@@ -539,7 +626,6 @@ fn startup_defaults(result: &crate::execution::runner::StepResult, variable: &st
     if let Some(evaluation) = process_diagnostic_verdict(run) {
         return evaluation;
     }
-    // The error is usually the last line of stderr; stdout only without one.
     let last = |text: &str| text.lines().rfind(|line| !line.trim().is_empty()).map(str::to_owned);
     let last_line = last(&run.stderr).or_else(|| last(&run.stdout)).unwrap_or_default();
     match (run.ready, run.timed_out, run.exit_code) {
@@ -556,9 +642,6 @@ fn startup_defaults(result: &crate::execution::runner::StepResult, variable: &st
     }
 }
 
-/// `body:handled`: a well-framed request with a broken JSON body must get an
-/// answer without a 5xx before the timeout. Unlike `wire:handled`, closing
-/// the connection without an answer fails: the HTTP message itself is valid.
 fn body_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
     use crate::adapters::http::transport::TransportReason;
     use crate::observation::SelectedValue;
@@ -587,9 +670,6 @@ fn body_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluati
     }
 }
 
-/// `wire:handled`: a malformed request must get an answer without a 5xx, or
-/// a closed connection, before the timeout. Accepting it (2xx/3xx) is
-/// tolerated: HTTP/1.1 allows recipients to accept some forms.
 fn wire_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
     use crate::adapters::http::transport::TransportReason;
     use crate::observation::SelectedValue;
@@ -655,6 +735,7 @@ mod tests {
             step_id: "app",
             file: ".env",
             name: "case",
+            base_sha256: "",
             location: Location::File,
             token: None,
         };
@@ -789,7 +870,6 @@ experiment:
         assert_eq!(verdict(run(0, "MODE bad", false, false)), Verdict::Fail { category: AcceptedInvalidConfig });
         assert_eq!(verdict(run(1, "bad MODE nadir-invalid", false, false)), Verdict::Fail { category: Security });
         assert_eq!(verdict(run(1, "something failed", false, false)), Verdict::Fail { category: Assertion });
-        // Values without the marker are not searched for: they appear by chance.
         let plain = startup_refuses(&run(1, "MODE must be dev or prod", false, false), "MODE", " dev ");
         assert_eq!(plain.verdict, Verdict::Pass);
     }

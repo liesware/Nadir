@@ -9,7 +9,7 @@ Cada paso tiene una lista de reglas que se evalúan en **todos** los casos (el b
 | `assert` | Una condición sobre un valor de la respuesta | La condición `expect` no se cumple. |
 | `record_absent` | Que un recurso **no** exista (útil en seguridad) | El status es 200 y `record_reference` tiene un valor no nulo. Con 404 pasa; con cualquier otro status es `inconclusive`. |
 
-Cada regla necesita un `id` único dentro de su paso, porque ese `id` nombra el hallazgo. La única excepción es `openapi`, cuyo `id` por defecto es `openapi`. `nadir validate` rechaza una regla sin `id`, un `id` repetido y un `kind` distinto de `security` o `check`.
+Cada regla necesita un `id` único dentro de su paso, porque ese `id` nombra el hallazgo. La única excepción es `openapi`, cuyo `id` por defecto es `openapi`. `nadir validate` rechaza una regla sin `id`, un `id` repetido y un `kind` distinto de `security` o `check`. Una regla `assert` con `kind: security` que falla es un hallazgo `Security`; sin `kind`, o con `check`, es `Assertion`.
 
 Campos comunes:
 
@@ -67,3 +67,5 @@ Nadir comprueba los selectores contra el protocolo del paso observado. Los pasos
 | `response.header.Content-Type` | Cabecera de respuesta |
 | `response.body.items[0].id` | Ruta JSON: puntos para claves y `[n]` para índices |
 | `steps.<id>.response.<...>` | Lo mismo, pero de un paso **anterior** (solo en oráculos) |
+
+Los pasos `cli` exponen `process.*`, entre ellos `process.stdout_json.<ruta>`: un campo de la salida estándar leída como JSON. Están en [`protocol: cli`](cli.md).

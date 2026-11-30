@@ -1,14 +1,3 @@
-//! `use: envfile`: one case per way to break a `.env`-style file that a cli
-//! step copies into its working directory (`workdir.copy`).
-//!
-//! Each case starts from the file as copied and breaks it one way. Name
-//! cases append a line; value cases change the value of the last
-//! assignment; file cases change the whole file. The program must refuse
-//! (`envfile:refuses`), say where (the line, or the file for file-level
-//! problems) and never print the value: every injected value carries a
-//! distinct `nadir-…` token to look for.
-
-/// What a case does to the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     DuplicateSame,
@@ -31,18 +20,13 @@ enum Kind {
     Directory,
 }
 
-/// One named case of the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvFileCase {
-    /// Stable name, saved in case records (`prohibited:NAME` for each
-    /// prohibited variable).
     pub name: String,
     kind: Kind,
-    /// The variable of `prohibited`, or the limit of a size case.
     arg: Option<String>,
 }
 
-/// Documented size limits, in bytes. Each one adds its case.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
     pub file_bytes: Option<usize>,
@@ -50,16 +34,12 @@ pub struct Limits {
     pub name_bytes: Option<usize>,
 }
 
-/// The broken file as the working directory gets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
-    /// These bytes; `unreadable` also removes every permission.
     Bytes { bytes: Vec<u8>, unreadable: bool },
-    /// A directory where the file was.
     Directory,
 }
 
-/// Where the program's error should point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
     Line(usize),
@@ -70,7 +50,6 @@ pub enum Location {
 pub struct Applied {
     pub content: Content,
     pub location: Location,
-    /// The token the output must not contain, when a value was injected.
     pub token: Option<&'static str>,
 }
 
@@ -79,6 +58,7 @@ pub(crate) struct DeclaredCase<'a> {
     step_id: &'a str,
     file: &'a str,
     base: &'a [u8],
+    base_sha256: &'a str,
     case: &'a EnvFileCase,
 }
 
@@ -87,6 +67,7 @@ pub(crate) struct CaseEvidence<'a> {
     pub step_id: &'a str,
     pub name: &'a str,
     pub file: &'a str,
+    pub base_sha256: &'a str,
     pub location: Location,
     pub token: Option<&'static str>,
 }
@@ -97,6 +78,10 @@ pub(crate) struct PreparedCase<'a> {
 }
 
 impl<'a> DeclaredCase<'a> {
+    pub(crate) fn base_sha256(self) -> &'a str {
+        self.base_sha256
+    }
+
     pub(crate) fn prepare(self) -> PreparedCase<'a> {
         PreparedCase {
             declaration: self,
@@ -111,6 +96,7 @@ impl<'a> PreparedCase<'a> {
             step_id: self.declaration.step_id,
             name: &self.declaration.case.name,
             file: self.declaration.file,
+            base_sha256: self.declaration.base_sha256,
             location: self.applied.location,
             token: self.applied.token,
         }
@@ -128,15 +114,15 @@ fn selected_cases(step: &crate::experiment::types::Step) -> impl Iterator<Item =
     step.mutators
         .iter()
         .filter_map(|mutator| match mutator {
-            MutatorDecl::EnvFile { file, base, cases } => Some((file, base, cases)),
+            MutatorDecl::EnvFile { file, base, base_sha256, cases } => Some((file, base, base_sha256, cases)),
             _ => None,
         })
-        .flat_map(|(file, base, cases)| {
-            cases.iter().map(|case| DeclaredCase { step_id: &step.id, file, base, case })
+        .flat_map(|(file, base, base_sha256, cases)| {
+            cases.iter().map(|case| DeclaredCase { step_id: &step.id, file, base, base_sha256, case })
         })
         .map(move |declaration| {
             *first_declarations
-                .entry(declaration.case.name.as_str())
+                .entry((declaration.file, declaration.case.name.as_str()))
                 .or_insert(declaration)
         })
 }
@@ -144,10 +130,13 @@ fn selected_cases(step: &crate::experiment::types::Step) -> impl Iterator<Item =
 pub(crate) fn find_case<'a>(
     experiment: &'a crate::experiment::types::Experiment,
     step_id: &str,
+    file: Option<&str>,
     name: &str,
 ) -> Option<DeclaredCase<'a>> {
     let step = experiment.steps.iter().find(|step| step.id == step_id)?;
-    selected_cases(step).find(|declaration| declaration.case.name == name)
+    selected_cases(step).find(|declaration| {
+        declaration.case.name == name && file.is_none_or(|file| declaration.file == file)
+    })
 }
 
 pub(crate) fn enumerate_cases(
@@ -173,8 +162,6 @@ const NAMES: &[(&str, Kind)] = &[
     ("directory", Kind::Directory),
 ];
 
-/// The catalog in order: the fixed cases, one `prohibited:NAME` per
-/// prohibited variable, and one case per documented limit.
 pub fn catalog(limits: Limits, prohibited: &[String]) -> Vec<EnvFileCase> {
     let mut cases: Vec<EnvFileCase> = NAMES
         .iter()
@@ -197,12 +184,10 @@ pub fn catalog(limits: Limits, prohibited: &[String]) -> Vec<EnvFileCase> {
     cases
 }
 
-/// The names `only` may list (prohibited and size cases included).
 pub fn known_names(cases: &[EnvFileCase]) -> Vec<&str> {
     cases.iter().map(|case| case.name.as_str()).collect()
 }
 
-/// The assignments of the file: (line index, name, start of the value).
 fn assignments(lines: &[Vec<u8>]) -> Vec<(usize, Vec<u8>, usize)> {
     lines
         .iter()
@@ -219,7 +204,6 @@ fn assignments(lines: &[Vec<u8>]) -> Vec<(usize, Vec<u8>, usize)> {
         .collect()
 }
 
-/// Whether the file has an assignment to break; checked when resolving.
 pub fn has_assignment(base: &[u8]) -> bool {
     !assignments(&split(base)).is_empty()
 }
@@ -241,13 +225,11 @@ fn join(lines: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Break `base` the way `case` says. `base` must have an assignment.
 pub fn apply(base: &[u8], case: &EnvFileCase) -> Applied {
     let mut lines = split(base);
     let found = assignments(&lines);
     let (first_index, first_name, _) = found.first().cloned().unwrap_or_default();
     let (last_index, _, last_value) = found.last().cloned().unwrap_or_default();
-    // The program's own prefix (`VECTIS_`), so unknown names look like its own.
     let prefix: Vec<u8> = first_name
         .iter()
         .position(|byte| *byte == b'_')
@@ -288,7 +270,6 @@ pub fn apply(base: &[u8], case: &EnvFileCase) -> Applied {
                 Kind::LoneCr => (b"nadir-cr\rvalue".to_vec(), "nadir-cr", Location::Line(last_index + 1)),
                 Kind::UnclosedQuote => (b"\"nadir-unclosed-value".to_vec(), "nadir-unclosed-value", Location::Line(last_index + 1)),
                 Kind::TextAfterQuote => (b"\"nadir-quoted\" nadir-after".to_vec(), "nadir-after", Location::Line(last_index + 1)),
-                // Invalid UTF-8 makes the whole file unreadable as text.
                 Kind::InvalidUtf8 => (b"nadir-utf8\xff\xfe".to_vec(), "nadir-utf8", Location::File),
                 _ => {
                     let mut value = b"nadir-long".to_vec();
@@ -316,7 +297,6 @@ pub fn apply(base: &[u8], case: &EnvFileCase) -> Applied {
     }
 }
 
-/// Write the broken file at `path` (replacing the copied one).
 pub fn write(path: &std::path::Path, applied: &Applied) -> std::io::Result<()> {
     if path.is_dir() {
         std::fs::remove_dir_all(path)?;
@@ -375,7 +355,6 @@ mod tests {
         assert_eq!(text(&applied), "# comment\nAPP_MODE=dev\n\nAPP_LEVEL=nadir-cr\rvalue\n");
         assert_eq!(applied.location, Location::Line(4));
         assert_eq!(apply(BASE, &case("invalid_utf8", &cases)).location, Location::File);
-        // Sizes go one byte past the limit.
         assert!(text(&apply(BASE, &case("value_too_long", &cases))).ends_with("APP_LEVEL=nadir-long\n"));
         assert!(text(&apply(BASE, &case("name_too_long", &cases))).contains("APP_NNNNNNNNN=nadir-long-name"));
         let large = apply(BASE, &case("file_too_large", &cases));

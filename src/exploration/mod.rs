@@ -1,5 +1,3 @@
-//! Exploration strategies: enumeration engine, campaign orchestration.
-
 pub mod budget;
 pub mod campaign;
 pub mod enumerate;
@@ -16,9 +14,7 @@ pub use enumerate::{run_enumeration, DiscardReason, DiscardRecord, EnumerationRe
 pub(crate) struct RunProgress {
     pub deterministic_completed: u32,
     pub total_limit: Option<u64>,
-    /// Enumerated cases the experiment declares (without the baseline).
     pub enumeration_planned: usize,
-    /// How many of them `max_cases` lets run.
     pub enumeration_slots: usize,
     pub random_limit: Option<u32>,
     pub random: Option<fuzz::FuzzSummary>,

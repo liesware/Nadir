@@ -12,7 +12,7 @@ steps:
     # debug: {auto: 10}  # o cambia sola cada 10 segundos
 ```
 
-**`print: true`** muestra la petición en formato HTTP. Cada parte que se muta aparece como `{{modo}}` (`{{raw}}`, `{{alphanum}}`, `{{schema}}`, `{{headers}}`, `{{file}}`…). Las referencias aparecen con su nombre (`{{env.API_KEY}}`, `{{case.id}}`, `{{steps.login.outputs.token}}`), y el largo como `{{len}}`. Debajo hay una línea por mutador y por ejemplo que explica cada marcador:
+**`print: true`** muestra la petición en formato HTTP. Cada parte que se muta aparece como `{{modo}}` (`{{raw}}`, `{{alphanum}}`, `{{schema}}`, `{{headers}}`, `{{file}}`…). Las referencias aparecen con su nombre (`{{env.API_KEY}}`, `{{case.id}}`, `{{steps.login.outputs.token}}`), sin el valor por defecto de `${env.NOMBRE:-valor}`, que puede ser un secreto, y el largo como `{{len}}`. Debajo hay una línea por mutador y por ejemplo que explica cada marcador:
 
 ```
 ── print: sign ──────────────────────────────────
@@ -70,6 +70,8 @@ Cada `nadir run` crea una carpeta junto al YAML del experimento:
     └── ...
 ```
 
+Cada registro lleva `artifact_version`. `replay` acepta las versiones que conoce (los registros viejos se siguen leyendo) y rechaza una desconocida con `unsupported case record version N`.
+
 Cada `cases/NNNN.json` contiene, por paso, el status, el resultado (`completed` o un error de transporte) y el veredicto de cada oráculo. Si una regla falla, también incluye `expected` y `observed`. Al final está el `regression_plan`, que identifica la variante (paso, selector y qué valor del catálogo) sin copiar el valor enviado:
 
 ```json
@@ -84,7 +86,11 @@ Cada `cases/NNNN.json` contiene, por paso, el status, el resultado (`completed` 
 }
 ```
 
-**`Duration:`** es el tiempo de la ejecución de los casos, desde que el servicio está listo hasta que termina. Mientras corre aparece debajo de `Findings:` en segundos enteros y se actualiza con cada caso (si una petición se queda esperando su timeout, el contador avanza al terminar esa petición). Al final queda con un decimal, por ejemplo `Duration: 55.3s`.
+En `run.json`, `counters.cases_executed` incluye el caso base, los casos inconclusos y los casos aleatorios cuyo registro se descartó. Si detienes la corrida desde `debug`, el caso interrumpido cuenta si ya se intentó alguna operación. `counters.requests_sent` cuenta un intento por petición HTTP o `http_raw` y por lanzamiento CLI, incluidos los fallos de conexión o lanzamiento. Los rechazos previos al envío, los pasos omitidos y las sondas de disponibilidad quedan fuera.
+
+`counters.cases_saved` cuenta los archivos escritos en `cases/`, incluido el caso base si se guardó. El resumen muestra `Cases saved:` cuando ese número difiere de `Cases:`. Si detienes el caso base después del primer intento, queda una corrida inconclusa con contadores y sin registros de caso. La ausencia de `cases_saved` identifica registros históricos cuyos totales se calcularon a partir de los casos guardados.
+
+**`Duration:`** mide la ejecución activa desde el inicio del arranque del target, o desde el inicio de la corrida si no se declara un target. Mientras corre aparece debajo de `Findings:` en segundos enteros y se actualiza con cada caso. Al final queda con un decimal, por ejemplo `Duration: 55.3s`.
 
 **Motivos de parada** (`Stop reason`): `EnumerationComplete` (todo ejecutado), `MaxCasesReached` (se acabó `max_cases`), `DeadlineExpired` y `MaxExecsReached` (con `fuzz`: se acabó `duration_s` o `max_execs`; ninguno de los dos cuenta como error), `SetupCheckFailed` (falló una regla `setup` en el caso base), `BaselineIncomplete` (el caso base no obtuvo respuesta en algún paso) `ProcessExit` (el servicio arrancado con `target` se cayó; queda un hallazgo con `"kind": "process_exit"`, `exit_code` y `signal` en `run.json`) y `StoppedByUser` (se presionó `q` en `debug`; no cuenta como error y lo ya ejecutado se guarda).
 
@@ -111,6 +117,8 @@ process_exit · sign → ./artifacts/crashes/27-11-2026-184530-0b7e44.json
 ### Diagnósticos fuera de los oráculos
 
 Una salida confirmada del objetivo genera un YAML de solo lectura en `artifacts/crashes/`. Los errores de transporte se guardan en `artifacts/transport-errors/`. El YAML comparte nombre base y `case_id` con su registro JSON de diagnóstico. Incluye el paso, el método, la plantilla de ruta y los metadatos disponibles del cuerpo. Omite valores de encabezados, rutas resueltas y contenido del cuerpo.
+
+Antes de arrancar el target, `run` comprueba la escritura en los directorios de resultados e incidentes. Los directorios de incidentes pueden quedar vacíos. El YAML confirma que su par JSON/YAML se publicó completo. Si se interrumpe una publicación, la siguiente corrida elimina el par parcial y conserva los pares completos y los hallazgos que solo tienen JSON.
 
 Nadir guarda las salidas confirmadas como `process_exit`. Si el proceso sigue activo o no se puede confirmar su salida, el evento se registra como `transport_error`. Nadir guarda la primera captura por paso, motivo y fase de transporte por ejecución. La consola muestra estos eventos en `transport errors`. `Transport errors` cuenta todas las ocurrencias por separado de `Findings`. Un cierre antes de los encabezados que el propio caso acepta permanece en el registro del caso, fuera del contador y de las alertas de transporte. Una salida confirmada conserva su diagnóstico.
 

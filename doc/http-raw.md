@@ -40,6 +40,10 @@ steps:
 
 Las malformaciones del cuerpo usan un cuerpo de relleno si la petición no tiene uno.
 
+**Cómo espera la respuesta.** La petición bien formada lleva `Host` primero, sus cabeceras, `Content-Length` si tiene cuerpo y `Connection: close`. El cliente escribe los bytes tal cual a un socket de loopback y espera la respuesta con la conexión abierta durante la mitad de `timeout_ms`, porque algunos servidores (hyper, por ejemplo) descartan una respuesta pendiente si el cliente cierra su lado de escritura. Si en ese tiempo no llega nada, cierra su lado de escritura: un servidor que esperaba bytes prometidos por la malformación (un `Content-Length` largo, una línea vacía que falta) ve el final de la petición y puede responder o cerrar. Solo un servidor que no hace ninguna de las dos cosas antes del `timeout_ms` completo cuenta como `Unresponsive`. Si el servidor responde y cierra antes de leerlo todo (un 431 por cabeceras enormes), la escritura falla pero la respuesta se lee igual.
+
+El lector de respuestas tolera cualquier cosa: salta las respuestas `1xx`, acepta `\n\n` como fin de las cabeceras, lee el cuerpo por `Content-Length`, por `chunked` o hasta que se cierra la conexión, y guarda como máximo 64 KiB de cabeceras y 256 KiB de cuerpo.
+
 **`wire:handled`** es la regla implícita de cada caso mal formado. Tus oráculos del paso se evalúan solo en el caso base (en los casos mal formados quedan `skipped`):
 
 | El servidor… | Veredicto |

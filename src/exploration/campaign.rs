@@ -1,5 +1,3 @@
-//! Compatibility API for the legacy campaign result.
-
 use std::path::Path;
 
 use crate::execution::runner::{CaseResult, RunError, WorkflowRunner};
@@ -8,7 +6,6 @@ use crate::exploration::budget::{RunBudget, RunStopReason};
 use crate::exploration::enumerate;
 use crate::finding::DedupMap;
 
-/// Legacy result returned by `run_campaign`.
 pub struct CampaignResult {
     pub baseline: Option<CaseResult>,
     pub enumeration_cases: Vec<CaseResult>,
@@ -34,12 +31,6 @@ pub struct CampaignPhases {
     pub campaign_completed: bool,
 }
 
-/// Run an experiment and project its results into the legacy campaign format.
-///
-/// `_corpus_import` is ignored. [`CampaignResult`] has no separate result for
-/// the random phase. Use [`crate::exploration::run_enumeration`] with a
-/// mutable reference to [`RunBudget`] to get an
-/// [`EnumerationResult`](crate::exploration::EnumerationResult).
 #[deprecated(note = "use nadir::exploration::run_enumeration with a mutable RunBudget")]
 pub fn run_campaign(
     runner: &mut WorkflowRunner,
@@ -47,7 +38,6 @@ pub fn run_campaign(
     mut budget: RunBudget,
     _corpus_import: Option<&Path>,
 ) -> Result<CampaignResult, RunError> {
-    // Phase 1: Enumeration
     let enum_result = enumerate::run_enumeration(runner, experiment, &mut budget)?;
 
     let findings = enum_result.findings;
@@ -56,15 +46,12 @@ pub fn run_campaign(
     let campaign_cases = Vec::new();
     let mut campaign_execs: u32 = 0;
 
-    // Phase 2: Fuzz campaign (only if strategy is Fuzz)
     let campaign_started = matches!(
         experiment.exploration.strategy,
         crate::experiment::types::ExplorationStrategy::Fuzz { .. }
     );
 
     if campaign_started && budget.can_start_case() {
-        // In full Phase 5e: run the LibAFL fuzz loop
-        // For now: just note that campaign would run here
         campaign_execs = 0;
     }
 

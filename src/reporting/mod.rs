@@ -1,10 +1,5 @@
-//! Human-readable run summary rendering.
-//!
-//! Renders a campaign result as text for the CLI.
-
 use crate::exploration::campaign::CampaignResult;
 
-/// Render a human-readable summary of a campaign.
 pub fn render_summary(result: &CampaignResult) -> String {
     let mut s = String::new();
 
@@ -121,13 +116,9 @@ pub(crate) fn print_regression_run(
         .baseline_case
         .iter()
         .chain(&written.record.cases);
-    for (evaluated, case) in std::iter::once(&result.baseline_case)
-        .chain(&result.cases)
-        .zip(cases.clone())
-    {
+    for (evaluated, case) in result.saved_cases().zip(cases.clone()) {
         print_case_diagnostics(evaluated, case, false);
     }
-    // Group findings by case so each case's record and replay lines print once.
     let mut case_ids: Vec<&str> = Vec::new();
     for finding in &written.record.findings {
         if !case_ids.contains(&finding.case_id.as_str()) {
@@ -198,7 +189,6 @@ pub(crate) fn print_regression_run(
     let kept = result.fuzz.as_ref().map_or(0, |fuzz| fuzz.kept);
     let enumerated = written.record.cases.len() - kept;
     if result.capped_by_max_cases && result.planned_cases > enumerated {
-        // The random phase may have run after it: say it here, not only in Stop reason.
         eprintln!(
             "Enumeration cases: {enumerated} of {} (max_cases reached: {} enumerated cases did not run; raise max_cases)",
             result.planned_cases,
@@ -214,12 +204,17 @@ pub(crate) fn print_regression_run(
         );
         if fuzz.incomplete > 0 {
             eprintln!(
-                "  {} random cases got no usable response (timeouts or dropped connections)",
+                "  {} random cases did not complete with a usable response",
                 fuzz.incomplete
             );
         }
     }
     eprintln!("{cases_line}");
+    if let Some(saved) = written.record.counters.cases_saved {
+        if saved != written.record.counters.cases_executed {
+            eprintln!("Cases saved: {saved}");
+        }
+    }
     eprintln!("Findings: {}", written.record.counters.findings_count);
     if written.record.counters.transport_errors > 0 {
         eprintln!("Transport errors: {}", written.record.counters.transport_errors);
@@ -227,7 +222,6 @@ pub(crate) fn print_regression_run(
     if let Some(duration) = duration {
         eprintln!("{duration}");
     }
-    // The `print` and `debug` sections stay between the counters and the end.
     if !sections.is_empty() {
         eprintln!("\n{}", sections.join("\n"));
     }
@@ -238,7 +232,6 @@ pub(crate) fn print_regression_run(
     );
 }
 
-/// `0004.json (null_value)`: a case file and the variant it sent.
 fn case_label(case: &CaseRecord) -> String {
     let variant = case
         .regression_plan

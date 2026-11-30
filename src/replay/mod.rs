@@ -1,12 +1,3 @@
-//! Replay engine: load a saved case or finding, execute through the
-//! workflow runner, and compare results.
-//!
-//! # Design notes
-//!
-//! **Chosen:** replay reuses `WorkflowRunner` — no duplicated step-execution
-//! logic. Dynamic outputs and secrets are re-acquired at runtime rather than
-//! replayed from saved values.
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +10,6 @@ use crate::experiment::types::{ExampleCase, Experiment, ReplacementValue};
 use crate::mutation::RegressionVariant;
 use crate::storage;
 
-/// Errors during replay.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     #[error("I/O error: {0}")]
@@ -36,20 +26,15 @@ pub enum ReplayError {
     Storage(#[from] crate::storage::StorageError),
 }
 
-/// Result of replaying a case.
 pub struct ReplayResult {
     pub case_result: CaseResult,
     pub comparison: ReplayComparison,
     pub contract_changes: Vec<PathBuf>,
 }
 
-/// Comparison between the saved and replayed results.
 pub enum ReplayComparison {
-    /// Results match (equivalent signatures).
     Match,
-    /// Results differ.
     Mismatch { differences: Vec<String> },
-    /// The OpenAPI contract has changed since the original run.
     ChangedContract,
 }
 
@@ -64,10 +49,15 @@ pub(crate) enum ReplayContract {
     Changed(Vec<String>),
 }
 
-/// A saved case that has been checked against the experiment and is ready to run.
 pub(crate) struct PreparedReplay<'a> {
     pending: PendingCase<'a>,
     contract: ReplayContract,
+}
+
+impl PreparedReplay<'_> {
+    pub(crate) fn envfile_base_unverified(&self) -> bool {
+        matches!(self.pending, PendingCase::EnvFile { legacy: true, .. })
+    }
 }
 
 enum PendingCase<'a> {
@@ -92,13 +82,10 @@ enum PendingCase<'a> {
         reference: crate::artifacts::EnvarRef,
         value: Option<String>,
     },
-    EnvFile(envbreak::DeclaredCase<'a>),
+    EnvFile { declaration: envbreak::DeclaredCase<'a>, legacy: bool },
     Baseline,
 }
 
-/// Load a saved case and check it against the experiment without sending
-/// any request, so a record that cannot be replayed fails before a target
-/// process is started.
 pub(crate) fn prepare_replay<'a>(
     record_path: &Path,
     configuration: &'a ResolvedExperiment,
@@ -121,8 +108,6 @@ pub(crate) fn prepare_replay<'a>(
     let contract = if version == 1 {
         ReplayContract::Legacy
     } else {
-        // An experiment without OpenAPI (only cli steps) records no
-        // fingerprints; one that declares OpenAPI always records them.
         if openapi_fingerprints.is_empty() && !fingerprints.is_empty() {
             return Err(ReplayError::InputError(
                 "version 2 record has no OpenAPI fingerprints".into(),
@@ -160,14 +145,29 @@ pub(crate) fn prepare_replay<'a>(
             PendingCase::Envar { reference, value }
         }
         SavedCase::EnvFile(reference) => {
-            let declaration = envbreak::find_case(&configuration.experiment, &reference.step_id, &reference.name)
-                .ok_or_else(|| ReplayError::InputError(format!(
-                    "step '{}' no longer runs envfile case '{}'",
-                    reference.step_id, reference.name
-                )))?;
-            PendingCase::EnvFile(declaration)
+            let base = reference.base.as_ref();
+            let file = base.map(|base| base.file.as_str());
+            let declaration = envbreak::find_case(
+                &configuration.experiment, &reference.step_id, file, &reference.name,
+            ).ok_or_else(|| {
+                let mut message = format!(
+                    "step '{}' no longer runs envfile case '{}'", reference.step_id, reference.name,
+                );
+                if let Some(file) = file {
+                    message.push_str(&format!(" for file '{file}'"));
+                }
+                ReplayError::InputError(message)
+            })?;
+            if let Some(base) = base {
+                if declaration.base_sha256() != base.sha256 {
+                    return Err(ReplayError::InputError(format!(
+                        "envfile base for file '{}' in step '{}' changed since the case was saved",
+                        base.file, reference.step_id,
+                    )));
+                }
+            }
+            PendingCase::EnvFile { declaration, legacy: base.is_none() }
         }
-        // A malform case is rebuilt from its name; the step must still run it.
         SavedCase::Malform(reference) => {
             let malformation = crate::adapters::http_raw::Malformation::from_name(&reference.name)
                 .ok_or_else(|| ReplayError::InputError(format!("unknown malformation '{}'", reference.name)))?;
@@ -205,9 +205,7 @@ pub(crate) fn prepare_replay<'a>(
             }
             PendingCase::Corpus { reference, value }
         }
-        // A random case is regenerated from its seed and iteration.
         SavedCase::Fuzz(reference) => {
-            // Regenerate with the rule and limit the case was saved with.
             let version = crate::mutation::fuzz::GeneratorVersion::from_number(reference.generator)
                 .ok_or_else(|| {
                     ReplayError::InputError(format!(
@@ -240,6 +238,19 @@ pub(crate) fn prepare_replay<'a>(
                         None => "saved variant is incompatible with the experiment".into(),
                     })
                 })?;
+            if let Some(saved) = &variant.file_sha256 {
+                let current = runner.experiment().steps.iter()
+                    .find(|step| step.id == variant.step_id)
+                    .and_then(|step| crate::mutation::file_sha256(step, &variant.selector));
+                if current.as_ref() != Some(saved) {
+                    let file = crate::experiment::types::parse_file_selector(&variant.selector)
+                        .map_or(variant.selector.as_str(), |(file, _)| file);
+                    return Err(ReplayError::InputError(format!(
+                        "the source of {file} in step '{}' changed since the case was saved",
+                        variant.step_id
+                    )));
+                }
+            }
             if matches!(contract, ReplayContract::Changed(_))
                 && !selector_in_contract(&variant, &value, runner)
             {
@@ -287,7 +298,6 @@ pub(crate) fn prepare_replay<'a>(
     Ok(PreparedReplay { pending, contract })
 }
 
-/// Execute a prepared case against the running service.
 pub(crate) fn execute_replay(
     prepared: PreparedReplay<'_>,
     runner: &mut WorkflowRunner,
@@ -350,7 +360,7 @@ pub(crate) fn execute_replay(
             };
             (execution, plan)
         }
-        PendingCase::EnvFile(declaration) => {
+        PendingCase::EnvFile { declaration, .. } => {
             let (execution, evidence) = runner.execute_envfile(declaration)?;
             let case = EvaluatedCase::new_envfile(
                 runner.experiment(), execution, evidence, &runner.schema_cache,
@@ -385,10 +395,6 @@ fn selector_in_contract(
     step.is_some_and(|step| runner.accepts_variant(step, &variant.selector, value))
 }
 
-/// Load a saved finding and report that finding replay is unavailable.
-///
-/// To reproduce the finding, pass its associated case record to
-/// `nadir replay <experiment> --case <case.json>`.
 #[deprecated(note = "use nadir replay <experiment> --case <case.json> with the associated case record")]
 pub fn replay_finding(
     _experiment: &Experiment,

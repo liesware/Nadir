@@ -1,14 +1,6 @@
-//! Raw YAML v1 types matching the experiment schema.
-//!
-//! Every struct uses `#[serde(deny_unknown_fields)]` so that typos and
-//! misplaced fields are caught at parse time. These types represent the
-//! surface syntax only — resolution into validated `Experiment` types
-//! happens in `src/experiment/`.
-
 use serde::Deserialize;
 use std::collections::HashMap;
 
-/// Top-level YAML document.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExperiment {
@@ -16,7 +8,6 @@ pub struct RawExperiment {
     pub experiment: RawExperimentBlock,
 }
 
-/// The `experiment` block.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExperimentBlock {
@@ -29,12 +20,10 @@ pub struct RawExperimentBlock {
     #[serde(alias = "adapters")]
     pub protocols: RawProtocols,
     pub steps: Vec<RawStep>,
-    /// Environment variables whose values are shown as `[hidden]`.
     #[serde(default)]
     pub hidden: Option<Vec<String>>,
 }
 
-/// Exploration strategy declaration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExploration {
@@ -45,12 +34,10 @@ pub struct RawExploration {
     pub duration_s: Option<u32>,
     #[serde(default)]
     pub seed: Option<u64>,
-    /// Most distinct parts one random case changes (default: all).
     #[serde(default)]
     pub max_fields: Option<u16>,
 }
 
-/// Target process configuration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawTarget {
@@ -65,7 +52,6 @@ pub struct RawTarget {
     pub env: Option<HashMap<String, String>>,
 }
 
-/// Readiness check configuration.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawReady {
@@ -83,7 +69,6 @@ fn default_ready_timeout_ms() -> u64 {
     10000
 }
 
-/// Coverage transport configuration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawCoverage {
@@ -96,7 +81,6 @@ fn default_map_size() -> usize {
     65536
 }
 
-/// Adapter declarations keyed by name.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawProtocols {
@@ -106,7 +90,6 @@ pub struct RawProtocols {
     pub cli: Option<RawCliProtocol>,
 }
 
-/// HTTP protocol configuration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawHttpProtocol {
@@ -114,12 +97,10 @@ pub struct RawHttpProtocol {
     pub openapi: String,
     #[serde(default = "default_http_timeout_ms")]
     pub timeout_ms: u64,
-    /// Longest random path parameter value, in characters (default 4096).
     #[serde(default)]
     pub max_path_chars: Option<usize>,
 }
 
-/// CLI protocol configuration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawCliProtocol {
@@ -135,7 +116,6 @@ fn default_cli_timeout_ms() -> u64 {
     5000
 }
 
-/// A single workflow step.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawStep {
@@ -156,27 +136,18 @@ pub struct RawStep {
     pub cases: Option<RawStepCases>,
     #[serde(default)]
     pub oracles: Vec<RawOracle>,
-    /// Show the request template of this step in the run display.
     #[serde(default)]
     pub print: Option<bool>,
-    /// Show each request of this step before sending it.
     #[serde(default)]
     pub debug: Option<RawDebug>,
-    /// CLI steps: the command and its arguments.
     #[serde(default)]
     pub command: Option<Vec<String>>,
-    /// CLI steps: base environment variables.
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
-    /// CLI steps: a `.env` file with the base environment (relative to the
-    /// experiment file). `env` entries override it.
     #[serde(default)]
     pub env_file: Option<String>,
-    /// CLI steps: run each case in a fresh temporary directory with copies
-    /// of these files.
     #[serde(default)]
     pub workdir: Option<RawWorkdir>,
-    /// CLI steps: the command is a service; wait until it is ready, then stop it.
     #[serde(default)]
     pub service: Option<RawService>,
 }
@@ -188,8 +159,6 @@ pub struct RawWorkdir {
     pub copy: Vec<RawCopy>,
 }
 
-/// One `workdir.copy` entry: a path kept as is, or `{from, to}` to copy a
-/// file under another name (for example a prepared file as `.env`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum RawCopy {
@@ -215,7 +184,6 @@ fn default_service_ready_ms() -> u64 {
     3000
 }
 
-/// `debug: true` waits for a key; `debug: {auto: N}` advances every N seconds.
 #[derive(Debug)]
 pub enum RawDebug {
     Enabled(bool),
@@ -247,14 +215,12 @@ impl<'de> Deserialize<'de> for RawDebug {
     }
 }
 
-/// Authentication declaration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawAuth {
     pub bearer: String,
 }
 
-/// A step output declaration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawOutput {
@@ -265,7 +231,6 @@ pub struct RawOutput {
     pub secret: bool,
 }
 
-/// Case mutation configuration for a step.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawStepCases {
@@ -275,29 +240,23 @@ pub struct RawStepCases {
     pub examples: Vec<RawExample>,
 }
 
-/// A single example declaration for structured case testing.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExample {
     pub id: String,
-    /// Dot-separated body field selector (e.g., "title").
     pub field: Option<String>,
-    /// The value to substitute for this field.
     #[serde(default, deserialize_with = "present_value")]
     pub value: Option<serde_json::Value>,
     pub syntax: Option<String>,
-    /// Expected HTTP status code for this example case.
     pub expect_status: u16,
 }
 
-/// A single mutator declaration.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawMutator {
     pub r#use: String,
     #[serde(default)]
     pub fields: Option<Vec<String>>,
-    /// Header values (strings) or extra JSON values (any JSON).
     #[serde(default)]
     pub values: Option<Vec<serde_json::Value>>,
     #[serde(default)]
@@ -309,36 +268,52 @@ pub struct RawMutator {
     pub keys: Option<Vec<String>>,
     pub rename_to: Option<Vec<String>>,
     pub expect_status: Option<u16>,
-    /// `use: malform`: the catalog entries to run (default: all).
     #[serde(default)]
     pub only: Option<Vec<String>>,
-    /// `use: envar`: variables to vary. Accepts a list of names (all share
-    /// the same `mode`) or a map from name to `{value, values}`.
     #[serde(default, deserialize_with = "deserialize_envar_variables")]
     pub variables: Option<EnvarVariables>,
-    /// `use: envar`, `mode: spec`: the specification file (relative to the
-    /// experiment file).
     #[serde(default)]
     pub spec: Option<String>,
-    /// `use: envfile`: the file to break, as `workdir.copy` names it in the
-    /// working directory (for example `.env`).
     #[serde(default)]
     pub file: Option<String>,
-    /// `use: envfile`: documented size limits; each adds its case.
     #[serde(default)]
     pub limits: Option<RawEnvLimits>,
-    /// `use: envfile`: variables the file must not set (one case each).
     #[serde(default)]
     pub prohibited: Option<Vec<String>>,
-    /// `use: body`: how many edits a case makes at most.
     #[serde(default)]
     pub edits: Option<RawEdits>,
-    /// `use: malform`: sizes of `huge_uri`, `huge_header`, `many_headers`.
+    pub flips: Option<u16>,
     #[serde(default)]
     pub sizes: Option<RawMalformSizes>,
+    #[serde(default)]
+    pub expect: Option<RawMutatorExpect>,
 }
 
-/// `use: malform` `sizes`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RawMutatorExpect {
+    Keyword(String),
+    Assert(RawMutatorAssert),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawMutatorAssert {
+    #[serde(rename = "when", default)]
+    pub r#when: Option<RawWhenBlock>,
+    pub select: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub equals: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub one_of: Option<Vec<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub exists: Option<bool>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub absent: Option<bool>,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawMalformSizes {
@@ -347,14 +322,12 @@ pub struct RawMalformSizes {
     pub headers: Option<usize>,
 }
 
-/// `use: body` `edits`.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawEdits {
     pub max: usize,
 }
 
-/// `use: envfile` `limits`, in bytes.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawEnvLimits {
@@ -363,22 +336,14 @@ pub struct RawEnvLimits {
     pub name_bytes: Option<usize>,
 }
 
-/// The `variables` field of an `envar` mutator, supporting two YAML shapes.
 #[derive(Debug, Clone)]
 pub enum EnvarVariables {
-    /// List form: `variables: [APP_LABEL, APP_PROFILE]`
     List(Vec<String>),
-    /// Map form: `variables: { APP_OUTPUT_FORMAT: {values: ["json","text"]} }`
     Map(HashMap<String, EnvarRule>),
-    /// `variables: all`: every variable of the base environment that no
-    /// other `envar` mutator of the step varies.
     All,
-    /// `variables: spec`: every variable of the `spec` file (that its
-    /// `used_when` allows) that no other `envar` mutator of the step varies.
     Spec,
 }
 
-/// A single variable rule in the map form.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvarRule {
@@ -386,7 +351,6 @@ pub struct EnvarRule {
     pub value: Option<serde_json::Value>,
     #[serde(default)]
     pub values: Option<Vec<serde_json::Value>>,
-    /// A file with one value per line (relative to the experiment file).
     #[serde(default)]
     pub path: Option<String>,
 }
@@ -465,7 +429,6 @@ pub struct RawLength {
     pub max: Option<usize>,
 }
 
-/// A single oracle declaration within a step.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawOracle {
@@ -487,7 +450,6 @@ pub struct RawOracle {
     pub record_reference: Option<String>,
 }
 
-/// A `when` condition on an oracle.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawWhenBlock {
@@ -495,7 +457,6 @@ pub struct RawWhenBlock {
     pub equals: serde_json::Value,
 }
 
-/// An `expect` block for an assert oracle.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExpectBlock {

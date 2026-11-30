@@ -1,14 +1,7 @@
-//! Managed target process supervision, readiness polling, and lifecycle.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `ManagedTarget` encapsulates all process management: spawn,
-//! readiness polling, stderr capture, and SIGTERM/SIGKILL shutdown. The
-//! `ProcessMonitor` trait allows library callers to supply custom monitors.
-
 pub mod launch;
 pub mod monitor;
 pub mod supervisor;
+pub(crate) mod process;
 
 pub use launch::{launch, LaunchError, RunningTarget};
 pub use monitor::ProcessMonitor;

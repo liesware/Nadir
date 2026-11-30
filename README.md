@@ -134,6 +134,7 @@ Compila con `cargo build` y usa `target/debug/nadir`, o sustituye `nadir` por `c
 | Comando | Qué hace |
 |---|---|
 | `nadir validate experiment.yaml` | Valida el YAML y lo resuelve contra el OpenAPI. No hace peticiones de red. |
+| `nadir validate --runtime experiment.yaml` | Comprueba también las variables requeridas y la configuración de arranque en el entorno actual. |
 | `nadir run experiment.yaml` | Ejecuta el caso base y todas las variantes. Usa un servicio que ya esté corriendo o, si hay bloque `target`, lo arranca y lo para Nadir. |
 | `nadir replay experiment.yaml --case case.json` | Repite un caso guardado contra el servicio actual, con un `case.id` nuevo. Con bloque `target`, arranca un servicio nuevo para la repetición. |
 

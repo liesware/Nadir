@@ -1,7 +1,3 @@
-//! LibAFL composition: input, executor, observers, feedbacks, objectives,
-//! mutators, scheduler, stages, and monitor.
-//! LibAFL types never cross this module's boundary.
-
 pub mod executor;
 pub mod feedback;
 pub mod input;

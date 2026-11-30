@@ -1,9 +1,3 @@
-//! Convert `RawExperiment` into validated `Experiment`.
-//!
-//! Resolves every reference statically (except `${env.*}`), validates
-//! step ordering, checks that every input selector exists in the OpenAPI
-//! contract, and computes canonical descriptor ordering.
-
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -11,6 +5,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::adapters::http::contract::{self, ResolvedContract, ResolvedOperation};
+use crate::config::modes::ModeOwner;
 use crate::config::{RawExpectBlock, RawExperiment, RawExperimentBlock, RawStep, RawStepCases};
 use crate::experiment::cli_command::CliCommand;
 use crate::experiment::selectors::{
@@ -18,18 +13,18 @@ use crate::experiment::selectors::{
 };
 use crate::experiment::step_references::{StepReferenceError, StepReferences};
 use crate::experiment::types::{
-    ProtocolConfigs, CliProtocolConfig, DebugMode, EnvarMode, EnvarVariable, EnvarVariableRule,
+    ProtocolConfigs, CliProtocolConfig, DebugMode, EnvarVariable, EnvarVariableRule,
     HttpField, MAX_DEBUG_AUTO_S, ProtocolKind, AuthConfig, Binding, BindingValue, CompositePart,
     CoverageConfig, CoverageTransport, ExpectCondition, ExplorationConfig,
-    ExplorationStrategy, Experiment, FieldSchema, HttpProtocolConfig, JsonMutatorMode,
+    ExplorationStrategy, Experiment, FieldSchema, HttpProtocolConfig, ValueMode,
     MaxCases, MutatorDecl, OracleDecl, OracleKind, OracleType, OutputDecl,
     ReadyConfig, Step, TargetConfig, WhenCondition,
 };
 
-// ── Errors ─────────────────────────────────────────────────────────
-
 #[derive(Debug, thiserror::Error)]
 pub enum ResolutionError {
+    #[error("target requires protocols.http")]
+    TargetWithoutHttp,
     #[error("target.{field}: {detail}")]
     InvalidTargetReference { field: String, detail: String },
     #[error("unknown protocol name: '{0}'")]
@@ -69,18 +64,14 @@ pub enum ResolutionError {
     UnsupportedConstruct { step_id: String, detail: String },
     #[error("contract error: {0}")]
     Contract(#[from] contract::ContractError),
-    #[error("step '{step_id}': unknown mutator mode '{mode}' (expected edge_cases, unconstrained, schema, alpha, alphanum or raw; use: http also takes values and absent)")]
-    InvalidMutatorMode { step_id: String, mode: String },
+    #[error("step '{step_id}': unknown mutator mode '{mode}' (expected one of: {expected})")]
+    InvalidMutatorMode { step_id: String, mode: String, expected: String },
     #[error("step '{step_id}': mutator type (use) missing")]
     MissingMutatorType { step_id: String },
     #[error("{0}")]
     InvalidHidden(String),
 }
 
-// ── Main entry point ───────────────────────────────────────────────
-
-/// Convert a `RawExperiment` into a validated `Experiment`, resolving
-/// references against OpenAPI contracts.
 pub fn resolve_experiment(
     raw: RawExperiment,
     contracts: &HashMap<String, ResolvedContract>,
@@ -88,16 +79,14 @@ pub fn resolve_experiment(
 ) -> Result<Experiment, ResolutionError> {
     let block = raw.experiment;
 
-    // Resolve exploration
     let exploration = resolve_exploration(&block)?;
 
-    // Resolve target
-    let target = resolve_target(&block)?;
-
-    // Resolve protocols
     let protocols = resolve_protocols(&block, experiment_dir)?;
+    let target = resolve_target(&block)?;
+    if target.is_some() && protocols.http.is_none() {
+        return Err(ResolutionError::TargetWithoutHttp);
+    }
 
-    // Resolve steps (ordered, with contract-aware checks)
     let steps = resolve_steps(&block.steps, &protocols, contracts, experiment_dir)?;
     if matches!(exploration.strategy, ExplorationStrategy::Enumerate) {
         if let Some(step) = steps.iter().find(|step| !step.key_mutators.is_empty()) {
@@ -127,10 +116,8 @@ pub fn resolve_experiment(
     Ok(experiment)
 }
 
-/// Each `hidden` name must be read by some `${env.NAME}`, once.
 fn resolve_hidden(experiment: &Experiment) -> Result<(), ResolutionError> {
     let mut used = experiment.env_references();
-    // A cli step's `env_file`/`env` names count too.
     for step in &experiment.steps {
         for name in step.env_config.iter().flat_map(|env| env.keys()) {
             used.push((name.clone(), None));
@@ -149,8 +136,6 @@ fn resolve_hidden(experiment: &Experiment) -> Result<(), ResolutionError> {
     }
     Ok(())
 }
-
-// ── Exploration ─────────────────────────────────────────────────────
 
 fn resolve_exploration(
     block: &RawExperimentBlock,
@@ -183,8 +168,6 @@ fn resolve_exploration(
     Ok(ExplorationConfig { strategy })
 }
 
-// ── Target ──────────────────────────────────────────────────────────
-
 fn resolve_target(
     block: &RawExperimentBlock,
 ) -> Result<Option<TargetConfig>, ResolutionError> {
@@ -193,7 +176,6 @@ fn resolve_target(
         None => return Ok(None),
     };
 
-    // Only ${target.port} and ${env.NAME[:-default]} expand in the target block.
     let values = raw_target
         .command
         .iter()
@@ -252,8 +234,6 @@ fn resolve_target(
     }))
 }
 
-// ── Adapters ────────────────────────────────────────────────────────
-
 fn resolve_protocols(
     block: &RawExperimentBlock,
     _experiment_dir: &Path,
@@ -287,8 +267,6 @@ fn resolve_protocols(
     Ok(ProtocolConfigs { http, cli })
 }
 
-// ── Steps ───────────────────────────────────────────────────────────
-
 fn resolve_steps(
     raw_steps: &[RawStep],
     protocols: &ProtocolConfigs,
@@ -299,7 +277,6 @@ fn resolve_steps(
     let references = StepReferences::new(raw_steps);
 
     for (position, raw_step) in raw_steps.iter().enumerate() {
-        // Resolve protocol kind
         let protocol_kind = match raw_step.protocol.as_str() {
             "http" => ProtocolKind::Http,
             "http_raw" => ProtocolKind::HttpRaw,
@@ -309,7 +286,6 @@ fn resolve_steps(
             }
         };
 
-        // CLI steps do not need an OpenAPI contract.
         if protocol_kind == ProtocolKind::Cli {
             resolve_cli_step(
                 raw_step, protocol_kind, &mut resolved_steps, &references, position, experiment_dir,
@@ -317,9 +293,7 @@ fn resolve_steps(
             continue;
         }
 
-        // Look up the contract and operation
         let contract = match protocol_kind {
-            // `http_raw` builds its requests from the same contract.
             ProtocolKind::Http | ProtocolKind::HttpRaw => protocols.http.as_ref().and_then(|http_cfg| {
                 contracts.get(http_cfg.openapi_path.as_str())
             }),
@@ -363,7 +337,6 @@ fn resolve_steps(
 
         check_layer(raw_step, protocol_kind).map_err(invalid)?;
 
-        // Check auth on unsecured op
         if raw_step.auth.is_some() {
             let has_bearer = operation.security.iter().any(|s| s.scheme_name == "bearerAuth");
             if !has_bearer {
@@ -391,13 +364,11 @@ fn resolve_steps(
         let outputs = resolve_outputs(raw_step)?;
         let oracles = resolve_oracles(raw_step, &references, position)?;
 
-        // Resolve mutators
         let (mutators, corpora) = resolve_mutators(raw_step, operation, experiment_dir)?;
 
         let mut declared_statuses: Vec<u16> = operation.responses.keys().copied().collect();
         declared_statuses.sort_unstable();
 
-        // Resolve examples
         let (examples, key_mutators) = resolve_examples(raw_step, operation, &bindings)?;
 
         let debug = resolve_debug(raw_step)?;
@@ -428,8 +399,6 @@ fn resolve_steps(
     Ok(resolved_steps)
 }
 
-/// Each step tests one layer: `http_raw` steps take only `malform`, and
-/// `malform` only runs on `http_raw` steps.
 fn check_layer(raw_step: &RawStep, protocol: ProtocolKind) -> Result<(), String> {
     let mutators = raw_step.cases.as_ref().map(|cases| cases.mutators.as_slice()).unwrap_or_default();
     if protocol == ProtocolKind::HttpRaw {
@@ -448,7 +417,6 @@ fn check_layer(raw_step: &RawStep, protocol: ProtocolKind) -> Result<(), String>
     Ok(())
 }
 
-/// `debug: true | false | {auto: N}` of any step.
 fn resolve_debug(raw_step: &RawStep) -> Result<Option<DebugMode>, ResolutionError> {
     Ok(match &raw_step.debug {
             None | Some(crate::config::RawDebug::Enabled(false)) => None,
@@ -465,8 +433,6 @@ fn resolve_debug(raw_step: &RawStep) -> Result<Option<DebugMode>, ResolutionErro
         })
 }
 
-// ── Bindings ────────────────────────────────────────────────────────
-
 fn resolve_bindings(
     raw_step: &RawStep,
     references: &StepReferences<'_>,
@@ -480,7 +446,6 @@ fn resolve_bindings(
     };
 
     for (key, value) in bind_map {
-        // Parse the key as an input selector
         let selector = selectors::parse_input_selector(key).map_err(|e| {
             ResolutionError::UnknownSelector {
                 step_id: raw_step.id.clone(),
@@ -506,8 +471,6 @@ fn resolve_bindings(
 
     Ok(bindings)
 }
-
-// ── Auth ────────────────────────────────────────────────────────────
 
 fn resolve_auth(
     raw_step: &RawStep,
@@ -541,8 +504,6 @@ fn resolve_auth(
     }
 }
 
-// ── Outputs ─────────────────────────────────────────────────────────
-
 fn resolve_outputs(
     raw_step: &RawStep,
 ) -> Result<Vec<OutputDecl>, ResolutionError> {
@@ -559,7 +520,6 @@ fn resolve_outputs(
                 detail: format!("outputs.{name}.from: {error}"),
             })?;
 
-        // Parse when_status
         let when_status = raw_output.when_status.as_ref().map(|v| match v {
             Value::Number(n) => n.as_u64().map(|n| vec![n as u16]).unwrap_or_default(),
             Value::Array(arr) => arr
@@ -580,8 +540,6 @@ fn resolve_outputs(
     Ok(outputs)
 }
 
-// ── Oracles ─────────────────────────────────────────────────────────
-
 fn check_observation_protocol(
     step: &RawStep,
     selector: &ObservationSelector,
@@ -593,6 +551,7 @@ fn check_observation_protocol(
         }
         ObservationSelector::ProcessExitCode
         | ObservationSelector::ProcessStdout
+        | ObservationSelector::ProcessStdoutJson(_)
         | ObservationSelector::ProcessStderr
         | ObservationSelector::ProcessTimedOut
         | ObservationSelector::ProcessReady
@@ -649,7 +608,6 @@ fn resolve_oracles(
             }
         };
 
-        // Static validation requires an id on every oracle except `openapi`.
         let id = match (&raw_oracle.id, &oracle_type) {
             (Some(id), _) => id.clone(),
             (None, OracleType::OpenApi) => "openapi".into(),
@@ -740,16 +698,88 @@ fn resolve_oracles(
     Ok(oracles)
 }
 
-// ── Mutators ────────────────────────────────────────────────────────
+#[derive(Clone, Copy)]
+enum ModeSite<'a> {
+    Body(&'a ResolvedOperation),
+    Http(&'a ResolvedOperation),
+    File,
+    Envar,
+}
 
-const JSON_MUTATOR_MODES: &[&str] = &[
-    "edge_cases", "schema_valid", "unconstrained", "schema", "alpha", "alphanum", "alphanumeric", "raw", "num",
-];
-/// `use: http` adds `values` (only the listed values) and `absent`.
-const HTTP_MUTATOR_MODES: &[&str] = &[
-    "edge_cases", "schema_valid", "unconstrained", "schema", "alpha", "alphanum", "alphanumeric", "raw", "num",
-    "values", "absent",
-];
+impl ModeSite<'_> {
+    fn owner(self) -> ModeOwner {
+        match self {
+            Self::Body(_) | Self::File => ModeOwner::Json,
+            Self::Http(_) => ModeOwner::Http,
+            Self::Envar => ModeOwner::Envar,
+        }
+    }
+}
+
+fn value_mode(raw: &crate::config::RawMutator, site: ModeSite, default: &str) -> Result<ValueMode, String> {
+    let owner = site.owner();
+    let name = match raw.mode.as_deref() {
+        Some(name) if owner.accepts(name) => name,
+        Some(name) => {
+            return Err(format!("unknown {} mode '{name}' (expected one of: {})", owner.name(), owner.modes().join(", ")));
+        }
+        None => default,
+    };
+    Ok(match name {
+        "file" => ValueMode::Lines,
+        "edge_cases" | "schema_valid" => ValueMode::EdgeCases,
+        "unconstrained" => ValueMode::Unconstrained,
+        "schema" => ValueMode::Schema,
+        "values" => ValueMode::Values,
+        "absent" => ValueMode::Absent,
+        generator => ValueMode::Text(text_mode(raw, site, generator)?),
+    })
+}
+
+fn text_mode(
+    raw: &crate::config::RawMutator,
+    site: ModeSite,
+    name: &str,
+) -> Result<crate::mutation::text::TextGenerator, String> {
+    use crate::mutation::text::{Alphabet, TextGenerator, TextLength, Transport, MAX_TEXT_CHARS};
+    let unknown = || format!("unknown {} mode '{name}'", site.owner().name());
+    if let ModeSite::Envar = site {
+        let alphabet = Alphabet::parse(name, Transport::Env).ok_or_else(unknown)?;
+        if let Some(count) = raw.flips {
+            return Ok(TextGenerator { alphabet, length: TextLength::Flips(usize::from(count)) });
+        }
+        let Some(length) = raw.length.as_ref() else {
+            return Ok(TextGenerator { alphabet, length: TextLength::Short });
+        };
+        let reference = length.reference.ok_or("envar length requires 'reference'")?;
+        let max = length.max.unwrap_or(256);
+        if reference == 0 || reference >= max || max > MAX_TEXT_CHARS {
+            return Err(format!("envar length requires 0 < reference < max <= {MAX_TEXT_CHARS}"));
+        }
+        return Ok(TextGenerator::bounded(alphabet, reference, reference, max));
+    }
+    if let Some(count) = raw.flips {
+        let transport = match site {
+            ModeSite::Http(_)
+                if raw.fields.iter().flatten().any(|field| HttpField::parse(field).is_some_and(|field| field.is_header())) =>
+            {
+                Transport::Header
+            }
+            _ => Transport::Text,
+        };
+        let alphabet = Alphabet::parse(name, transport).ok_or_else(unknown)?;
+        return Ok(TextGenerator { alphabet, length: TextLength::Flips(usize::from(count)) });
+    }
+    if raw.length.is_none() && Alphabet::parse(name, Transport::Text) == Some(Alphabet::Alphanum) {
+        return Ok(TextGenerator { alphabet: Alphabet::Alphanum, length: TextLength::NearBaseline });
+    }
+    match site {
+        ModeSite::Body(operation) | ModeSite::Http(operation) => resolve_text_generator(raw, operation),
+        ModeSite::File | ModeSite::Envar => {
+            text_generator(raw, Alphabet::parse(name, Transport::Text).ok_or_else(unknown)?, None)
+        }
+    }
+}
 
 fn resolve_mutators(
     raw_step: &RawStep,
@@ -770,7 +800,7 @@ fn resolve_mutators(
     for raw in cases {
         let mutator = raw.r#use.as_str();
         if raw.keys.is_some() || raw.rename_to.is_some() {
-            continue; // Deterministic key renames are resolved alongside the examples.
+            continue;
         }
         if raw.expect_status.is_some() {
             return Err(invalid("mutator expect_status requires keys and rename_to".into()));
@@ -781,17 +811,11 @@ fn resolve_mutators(
             continue;
         }
         if mutator == "body" {
-            use crate::mutation::text::Alphabet;
             if !operation.request_body.as_ref().is_some_and(|body| body.content_type == "application/json") {
                 return Err(invalid("use: body requires an application/json request body".into()));
             }
-            let alphabet = match raw.mode.as_deref().unwrap_or("raw") {
-                "alpha" => Alphabet::Alpha,
-                "alphanum" => Alphabet::Alphanum,
-                "num" => Alphabet::Num,
-                _ => Alphabet::Raw,
-            };
-            result.push(MutatorDecl::Body { alphabet, max_edits: raw.edits.map_or(4, |edits| edits.max) });
+            let alphabet = body_alphabet(raw).map_err(invalid)?;
+            result.push(MutatorDecl::Body { alphabet, plan: body_plan(raw), file: None });
             continue;
         }
         if raw.repetitions.is_some() || raw.seed.is_some() {
@@ -803,8 +827,6 @@ fn resolve_mutators(
         if raw.path.is_some() && (raw.mode.is_some() || raw.length.is_some()) {
             return Err(invalid("path takes no mode or length: each line of the file is a value".into()));
         }
-        // `path`: one case per line, any UTF-8 (NUL included: JSON escapes it,
-        // a path segment encodes it, a header leaves out what it cannot carry).
         let lines = match raw.path.as_deref() {
             None => None,
             Some("") => return Err(invalid("path must not be empty".into())),
@@ -814,16 +836,17 @@ fn resolve_mutators(
                 Some(crate::experiment::types::ValueLines { path: path.to_owned(), sha256, lines })
             }
         };
-        let known_modes = match mutator {
-            "json" => Some(JSON_MUTATOR_MODES),
-            "http" => Some(HTTP_MUTATOR_MODES),
+        let owner = match mutator {
+            "json" => Some(ModeOwner::Json),
+            "http" => Some(ModeOwner::Http),
             _ => None,
         };
-        if let (Some(modes), Some(other)) = (known_modes, raw.mode.as_deref()) {
-            if !modes.contains(&other) {
+        if let (Some(owner), Some(other)) = (owner, raw.mode.as_deref()) {
+            if !owner.accepts(other) {
                 return Err(ResolutionError::InvalidMutatorMode {
                     step_id: raw_step.id.clone(),
                     mode: other.into(),
+                    expected: owner.modes().join(", "),
                 });
             }
         }
@@ -833,36 +856,21 @@ fn resolve_mutators(
             ));
         }
         if raw.length.is_some()
-            && (!matches!(mutator, "json" | "http")
-                || !matches!(raw.mode.as_deref(), Some("alpha" | "alphanum" | "alphanumeric" | "raw" | "num")))
+            && (!matches!(mutator, "json" | "http") || !raw.mode.as_deref().is_some_and(crate::config::modes::is_generator))
         {
             let found = match raw.mode.as_deref() {
                 Some(mode) => format!("use: {mutator}, mode: {mode}"),
                 None => format!("use: {mutator} without mode"),
             };
             return Err(invalid(format!(
-                "length requires use: json or http with mode: alpha, alphanum, num or raw (found {found})"
+                "length requires use: json or http with mode: {} (found {found})",
+                crate::config::modes::generator_list()
             )));
         }
         let decl = match raw.r#use.as_str() {
             "json" => {
                 let default = if lines.is_some() { "file" } else { "edge_cases" };
-                let mode = match raw.mode.as_deref().unwrap_or(default) {
-                    "file" => JsonMutatorMode::Lines,
-                    "edge_cases" | "schema_valid" => JsonMutatorMode::EdgeCases,
-                    "unconstrained" => JsonMutatorMode::Unconstrained,
-                    "schema" => JsonMutatorMode::Schema,
-                    "alphanum" | "alphanumeric" if raw.length.is_none() => JsonMutatorMode::Alphanumeric,
-                    "alpha" | "alphanum" | "alphanumeric" | "raw" | "num" => {
-                        JsonMutatorMode::Text(resolve_text_generator(raw, operation).map_err(invalid)?)
-                    }
-                    other => {
-                        return Err(ResolutionError::InvalidMutatorMode {
-                            step_id: raw_step.id.clone(),
-                            mode: other.into(),
-                        });
-                    }
-                };
+                let mode = value_mode(raw, ModeSite::Body(operation), default).map_err(invalid)?;
                 let fields = raw.fields.clone().unwrap_or_default();
                 let body_schema = operation.request_body.as_ref().map(|body| &body.schema.0);
                 let mut field_schemas = HashMap::new();
@@ -871,7 +879,7 @@ fn resolve_mutators(
                         Some(found) => {
                             field_schemas.insert(field.clone(), found);
                         }
-                        None if mode == JsonMutatorMode::Schema => {
+                        None if mode == ValueMode::Schema => {
                             return Err(invalid(format!(
                                 "mode: schema needs field '{field}' in the request schema of '{}'",
                                 operation.label()
@@ -886,6 +894,7 @@ fn resolve_mutators(
                     values: raw.values.clone().unwrap_or_default(),
                     field_schemas,
                     lines,
+                    file: None,
                 }
             }
             "http" | "headers" => resolve_http_mutator(raw, operation, lines).map_err(invalid)?,
@@ -902,7 +911,6 @@ fn resolve_mutators(
     Ok((result, corpora))
 }
 
-/// `use: http`, or its alias `use: headers` (header names, `values` only).
 fn resolve_http_mutator(
     raw: &crate::config::RawMutator,
     operation: &ResolvedOperation,
@@ -943,23 +951,14 @@ fn resolve_http_mutator(
         (false, Some(_)) => "file",
         (false, None) => "edge_cases",
     };
-    let mode = match raw.mode.as_deref().unwrap_or(default) {
-        "file" => JsonMutatorMode::Lines,
-        "edge_cases" | "schema_valid" => JsonMutatorMode::EdgeCases,
-        "unconstrained" => JsonMutatorMode::Unconstrained,
-        "schema" => JsonMutatorMode::Schema,
-        "values" => JsonMutatorMode::Values,
-        "absent" => JsonMutatorMode::Absent,
-        "alphanum" | "alphanumeric" if raw.length.is_none() => JsonMutatorMode::Alphanumeric,
-        _ => JsonMutatorMode::Text(resolve_text_generator(raw, operation)?),
-    };
+    let mode = value_mode(raw, ModeSite::Http(operation), default)?;
     let mut field_schemas = HashMap::new();
     for field in &fields {
         match parameter_schema(operation, field) {
             Some(schema) => {
                 field_schemas.insert(field.selector(), schema);
             }
-            None if mode == JsonMutatorMode::Schema => {
+            None if mode == ValueMode::Schema => {
                 return Err(format!(
                     "mode: schema needs '{}' declared as a parameter of '{}'",
                     field.selector(),
@@ -981,7 +980,6 @@ fn resolve_http_mutator(
     Ok(MutatorDecl::Http { fields, mode, values, field_schemas, lines })
 }
 
-/// `use: malform`: `mode: catalog` (the default) with an optional `only`.
 fn resolve_malform(raw: &crate::config::RawMutator) -> Result<MutatorDecl, String> {
     use crate::adapters::http_raw::Malformation;
     match raw.mode.as_deref().unwrap_or("catalog") {
@@ -1005,7 +1003,6 @@ fn resolve_malform(raw: &crate::config::RawMutator) -> Result<MutatorDecl, Strin
             })
             .collect::<Result<_, _>>()?,
     };
-    // Up to 16 MiB: past the limits of any server, short of exhausting memory.
     const MAX_SIZE: usize = 16 * 1024 * 1024;
     let mut sizes = crate::adapters::http_raw::MalformSizes::default();
     if let Some(raw_sizes) = raw.sizes {
@@ -1025,7 +1022,6 @@ fn resolve_malform(raw: &crate::config::RawMutator) -> Result<MutatorDecl, Strin
     Ok(MutatorDecl::Malform { malformations, sizes })
 }
 
-/// The OpenAPI schema of a header or path parameter.
 fn parameter_schema(operation: &ResolvedOperation, field: &HttpField) -> Option<FieldSchema> {
     let param = match field {
         HttpField::Header(name) => operation
@@ -1034,7 +1030,6 @@ fn parameter_schema(operation: &ResolvedOperation, field: &HttpField) -> Option<
             .find(|param| param.name.eq_ignore_ascii_case(name)),
         HttpField::Path(name) => operation.path_params.iter().find(|param| &param.name == name),
     }?;
-    // A template-only path parameter has no schema to derive cases from.
     let declared = param.schema_json.as_object().is_some_and(|schema| !schema.is_empty());
     declared.then(|| FieldSchema { schema: param.schema_json.clone(), required: param.required })
 }
@@ -1050,26 +1045,30 @@ fn resolve_text_generator(
     raw: &crate::config::RawMutator,
     operation: &ResolvedOperation,
 ) -> Result<crate::mutation::text::TextGenerator, String> {
-    use crate::mutation::text::{Alphabet, TextGenerator, MAX_TEXT_CHARS};
+    use crate::mutation::text::{Alphabet, Transport};
     let field = text_field(raw)?;
     let http_field = (raw.r#use == "http").then(|| HttpField::parse(field)).flatten();
-    let alphabet = match raw.mode.as_deref() {
-        Some("alpha") => Alphabet::Alpha,
-        None | Some("alphanum" | "alphanumeric") => Alphabet::Alphanum,
-        // Headers cannot carry control characters.
-        Some("raw") if http_field.as_ref().is_some_and(HttpField::is_header) => Alphabet::HeaderRaw,
-        Some("raw") => Alphabet::Raw,
-        Some("num") => Alphabet::Num,
-        Some(_) => return Err("text corpus mode must be alpha, alphanum, num or raw".into()),
+    let schema = match &http_field {
+        Some(http_field) => parameter_schema(operation, http_field),
+        None => operation.request_body.as_ref().and_then(|body| field_schema(&body.schema.0, field)),
     };
+    let transport = if http_field.as_ref().is_some_and(HttpField::is_header) { Transport::Header } else { Transport::Text };
+    let alphabet = Alphabet::parse(raw.mode.as_deref().unwrap_or("alphanum"), transport)
+        .ok_or_else(|| format!("text corpus mode must be {}", crate::config::modes::generator_list()))?;
+    text_generator(raw, alphabet, schema)
+}
+
+fn text_generator(
+    raw: &crate::config::RawMutator,
+    alphabet: crate::mutation::text::Alphabet,
+    schema: Option<FieldSchema>,
+) -> Result<crate::mutation::text::TextGenerator, String> {
+    use crate::mutation::text::{TextGenerator, MAX_TEXT_CHARS};
+    let field = text_field(raw)?;
     let max = raw.length.as_ref().and_then(|length| length.max).unwrap_or(256);
     let (below, above) = if let Some(reference) = raw.length.as_ref().and_then(|length| length.reference) {
         (reference, reference)
     } else {
-        let schema = match &http_field {
-            Some(http_field) => parameter_schema(operation, http_field),
-            None => operation.request_body.as_ref().and_then(|body| field_schema(&body.schema.0, field)),
-        };
         let bound = |key| {
             schema.as_ref()?.schema.get(key)?.as_u64().and_then(|value| usize::try_from(value).ok())
         };
@@ -1083,7 +1082,7 @@ fn resolve_text_generator(
     if below == 0 || below > above || above >= max || max > MAX_TEXT_CHARS {
         return Err(format!("field '{field}' requires 0 < lower bound <= upper bound < length.max <= {MAX_TEXT_CHARS}"));
     }
-    Ok(TextGenerator { alphabet, below, above, max })
+    Ok(TextGenerator::bounded(alphabet, below, above, max))
 }
 
 fn resolve_corpus(
@@ -1115,8 +1114,6 @@ fn resolve_corpus(
         .map_err(|error| format!("corpus '{path}': {error}"))
 }
 
-/// Find a dotted field (`metadata.source`) in a resolved request schema by
-/// following `properties`, and record whether its parent requires it.
 fn field_schema(body_schema: &Value, path: &str) -> Option<FieldSchema> {
     let keys: Vec<&str> = path.split('.').collect();
     let (last, parents) = keys.split_last()?;
@@ -1130,8 +1127,6 @@ fn field_schema(body_schema: &Value, path: &str) -> Option<FieldSchema> {
         .is_some_and(|required| required.iter().any(|name| name.as_str() == Some(*last)));
     Some(FieldSchema { schema, required })
 }
-
-// ── Examples ────────────────────────────────────────────────────────
 
 use crate::experiment::types::{ExampleAction, ExampleCase, JsonExample, JsonSyntaxFixture};
 
@@ -1236,17 +1231,15 @@ fn resolve_examples(
                 return Err(invalid(format!("cannot rename '{key}': source key is missing")));
             }
             let Some(destinations) = &raw.rename_to else {
-                use crate::mutation::text::Alphabet;
+                use crate::mutation::text::{Alphabet, Transport};
+                let generators = crate::config::modes::generator_list();
                 let alphabet = match raw.mode.as_deref() {
-                    Some("alpha") => Alphabet::Alpha,
-                    Some("alphanum" | "alphanumeric") => Alphabet::Alphanum,
-                    Some("raw") => Alphabet::Raw,
-                    Some(other) => return Err(invalid(format!(
-                        "generated key renames require mode: alpha, alphanum or raw (found mode: {other})"
+                    Some(name) => Alphabet::parse(name, Transport::Text).ok_or_else(|| invalid(format!(
+                        "generated key renames require mode: {generators} (found mode: {name})"
+                    )))?,
+                    None => return Err(invalid(format!(
+                        "key renames need mode: {generators}, or rename_to with expect_status"
                     ))),
-                    None => return Err(invalid(
-                        "key renames need mode: alpha, alphanum or raw, or rename_to with expect_status".into(),
-                    )),
                 };
                 key_mutators.push(crate::mutation::fuzz::KeyMutator {
                     key: key.clone(),
@@ -1293,8 +1286,6 @@ fn resolve_examples(
     Ok((examples, key_mutators))
 }
 
-// ── Reference validation ────────────────────────────────────────────
-
 fn reference_error(error: StepReferenceError, step: &str, referenced: &str) -> ResolutionError {
     let step_id = step.to_owned();
     let referenced_step = referenced.to_owned();
@@ -1339,11 +1330,7 @@ fn resolve_cli_step(
     };
 
     CliCommand::parse(raw_step.command.as_deref()).map_err(|error| invalid(error.to_string()))?;
-    // Only the YAML `env` may hold references; `env_file` values are literal.
     let env_config = raw_step.env.clone();
-    // `env` values with `${env.NAME}`, `${case.id}` or `${target.port}` become
-    // bindings: read from Nadir's environment once, resolved for each case,
-    // and covered by `hidden` like any other reference.
     let mut bindings = Vec::new();
     let mut names: Vec<&String> = env_config.iter().flatten().map(|(name, _)| name).collect();
     names.sort();
@@ -1367,9 +1354,8 @@ fn resolve_cli_step(
         bindings.push(Binding { selector: selectors::InputSelector::EnvVar(name.clone()), value });
     }
 
-    let format = crate::formats::PayloadFormat::Json; // not used by CLI
+    let format = crate::formats::PayloadFormat::Json;
 
-    // The base environment: `env_file`, then the YAML `env` on top.
     let yaml_env = raw_step.env.clone().unwrap_or_default();
     let mut merged: HashMap<String, String> = HashMap::new();
     let mut from_env_file = Vec::new();
@@ -1394,7 +1380,6 @@ fn resolve_cli_step(
                 if !experiment_dir.join(&from).is_file() {
                     return Err(invalid(format!("workdir.copy: '{from}' is not a file next to the experiment")));
                 }
-                // The destination stays inside the temporary directory.
                 let inside = !to.is_empty()
                     && Path::new(&to).components().all(|part| matches!(part, std::path::Component::Normal(_)));
                 if !inside {
@@ -1425,7 +1410,6 @@ fn resolve_cli_step(
     let outputs = resolve_outputs(raw_step)?;
     let oracles = resolve_oracles(raw_step, references, position)?;
 
-    // Resolve mutators
     let (mutators, corpora) = resolve_mutators_cli(raw_step, experiment_dir, &merged)?;
 
     resolved_steps.push(Step {
@@ -1471,8 +1455,6 @@ fn resolve_mutators_cli(
     let Some(cases) = &raw_step.cases else {
         return Ok((Vec::new(), Vec::new()));
     };
-    // `variables: all` / `spec` take what the other mutators leave, so they
-    // are expanded after the explicit ones.
     let mut mutators: Vec<Option<MutatorDecl>> = Vec::new();
     let mut deferred = Vec::new();
     for raw in &cases.mutators {
@@ -1482,6 +1464,15 @@ fn resolve_mutators_cli(
             }
             "envfile" => {
                 mutators.push(Some(resolve_envfile(raw_step, raw, experiment_dir).map_err(&invalid)?));
+            }
+            "json" => {
+                mutators.push(Some(resolve_cli_json(raw_step, raw, experiment_dir).map_err(&invalid)?));
+            }
+            "body" => {
+                if mutators.iter().flatten().any(|mutator| matches!(mutator, MutatorDecl::Body { .. })) {
+                    return Err(invalid("a cli step takes at most one 'use: body'".into()));
+                }
+                mutators.push(Some(resolve_cli_body(raw_step, raw, experiment_dir).map_err(&invalid)?));
             }
             "envar" if matches!(
                 raw.variables,
@@ -1495,7 +1486,6 @@ fn resolve_mutators_cli(
                     invalid("'use: envar' requires 'variables'".into())
                 })?;
                 let resolved = resolve_envar_variables(variables, raw, experiment_dir, &[]).map_err(&invalid)?;
-                // With `env_file`, the variables are only known now.
                 if raw_step.env_file.is_some() {
                     if let Some(missing) = resolved.iter().find(|variable| !base_env.contains_key(&variable.name)) {
                         return Err(invalid(format!(
@@ -1511,7 +1501,20 @@ fn resolve_mutators_cli(
             }
         }
     }
-    // A variable takes one rule per step: two would collide in replay.
+    let mut expected_fields: HashMap<String, &crate::experiment::types::FileExpect> = HashMap::new();
+    for mutator in mutators.iter().flatten() {
+        if let MutatorDecl::Json { fields, file: Some(file), .. } = mutator {
+            let Some(expect) = file.expect.as_ref() else { continue };
+            for field in fields.iter().flatten() {
+                let selector = crate::experiment::types::file_selector(&file.file, field);
+                if expected_fields.insert(selector, expect).is_some_and(|earlier| earlier != expect) {
+                    return Err(invalid(format!(
+                        "field '{field}' of {} has a different 'expect' in more than one mutator", file.file
+                    )));
+                }
+            }
+        }
+    }
     let mut claimed = HashSet::new();
     for mutator in mutators.iter().flatten() {
         if let MutatorDecl::Envar { variables, .. } = mutator {
@@ -1548,24 +1551,184 @@ fn resolve_mutators_cli(
         let resolved = resolve_envar_variables(variables, raw, experiment_dir, &names).map_err(&invalid)?;
         mutators[index] = Some(MutatorDecl::Envar { variables: resolved, skipped });
     }
+    for mutator in mutators.iter().flatten() {
+        let MutatorDecl::Envar { variables, .. } = mutator else { continue };
+        for variable in variables {
+            let EnvarVariableRule::Text(generator) = &variable.rule else { continue };
+            if generator.flips().is_some() && !base_env.get(&variable.name).is_some_and(|value| !value.contains("${")) {
+                return Err(invalid(format!(
+                    "flips needs the literal value of '{}' in env or env_file to change (a ${{...}} reference has none)",
+                    variable.name
+                )));
+            }
+        }
+    }
     Ok((mutators.into_iter().flatten().collect(), Vec::new()))
 }
 
-/// `use: envfile`: the file comes from a `workdir.copy` entry; the catalog
-/// takes `limits`, `prohibited` and `only`.
-fn resolve_envfile(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
-    use crate::adapters::cli::envbreak;
-    let file = raw.file.clone().ok_or("use: envfile requires 'file'")?;
-    let source = raw_step
+fn workdir_source(raw_step: &RawStep, mutator: &str, file: &str) -> Result<String, String> {
+    raw_step
         .workdir
         .iter()
         .flat_map(|workdir| &workdir.copy)
         .find_map(|entry| match entry {
-            crate::config::RawCopy::Same(path) if *path == file => Some(path.clone()),
-            crate::config::RawCopy::Renamed { from, to } if *to == file => Some(from.clone()),
+            crate::config::RawCopy::Same(path) if path == file => Some(path.clone()),
+            crate::config::RawCopy::Renamed { from, to } if to == file => Some(from.clone()),
             _ => None,
         })
-        .ok_or_else(|| format!("envfile '{file}' must be a destination of workdir.copy"))?;
+        .ok_or_else(|| format!("{mutator} '{file}' must be a destination of workdir.copy"))
+}
+
+fn resolve_cli_json(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
+    use sha2::Digest;
+    let file = raw.file.clone().ok_or("use: json in a cli step requires 'file'")?;
+    let source = workdir_source(raw_step, "json file", &file)?;
+    let bytes = std::fs::read(experiment_dir.join(&source)).map_err(|error| format!("json file source '{source}': {error}"))?;
+    let base: Value = serde_json::from_slice(&bytes).map_err(|error| format!("json file source '{source}' is not JSON: {error}"))?;
+    let fields = raw.fields.clone().unwrap_or_default();
+    if let Some(missing) = fields.iter().find(|field| crate::formats::json::get_indexed(&base, field).is_none()) {
+        return Err(format!("field '{missing}' is not in {source} (fields use dotted paths; numbers index arrays)"));
+    }
+    if raw.path.is_some() && (raw.mode.is_some() || raw.length.is_some()) {
+        return Err("path takes no mode or length: each line of the file is a value".into());
+    }
+    let lines = match raw.path.as_deref() {
+        None => None,
+        Some("") => return Err("path must not be empty".into()),
+        Some(path) => {
+            let (lines, sha256) = crate::mutation::text::load_value_lines(&experiment_dir.join(path), true)
+                .map_err(|error| format!("path '{path}': {error}"))?;
+            Some(crate::experiment::types::ValueLines { path: path.to_owned(), sha256, lines })
+        }
+    };
+    if raw.length.is_some() && !raw.mode.as_deref().is_some_and(crate::config::modes::is_generator) {
+        return Err(format!("length requires mode: {}", crate::config::modes::generator_list()));
+    }
+    let default = if lines.is_some() { "file" } else { "edge_cases" };
+    let mode = value_mode(raw, ModeSite::File, default)?;
+    if let Some(field) = raw.flips.and_then(|_| fields.iter().find(|field| !crate::formats::json::get_indexed(&base, field).is_some_and(Value::is_string))) {
+        return Err(format!("flips changes characters of a text value; field '{field}' of {source} is not a string"));
+    }
+    let field_schemas = fields
+        .iter()
+        .filter_map(|field| {
+            let kind = match crate::formats::json::get_indexed(&base, field)? {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(number) if number.is_f64() => "number",
+                Value::Number(_) => "integer",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            };
+            Some((field.clone(), FieldSchema { schema: serde_json::json!({ "type": kind }), required: true }))
+        })
+        .collect();
+    Ok(MutatorDecl::Json {
+        fields: Some(fields),
+        mode,
+        values: raw.values.clone().unwrap_or_default(),
+        field_schemas,
+        lines,
+        file: Some(crate::experiment::types::JsonFile {
+            file,
+            base,
+            sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
+            expect: resolve_file_expect(raw_step, raw)?,
+        }),
+    })
+}
+
+fn resolve_file_expect(
+    raw_step: &RawStep,
+    raw: &crate::config::RawMutator,
+) -> Result<Option<crate::experiment::types::FileExpect>, String> {
+    use crate::config::RawMutatorExpect;
+    use crate::experiment::types::FileExpect;
+    let Some(expect) = &raw.expect else {
+        return Ok(None);
+    };
+    let assert = match expect {
+        RawMutatorExpect::Keyword(word) if word == "refuses" => return Ok(Some(FileExpect::Refuses)),
+        RawMutatorExpect::Keyword(other) => {
+            return Err(format!("expect: '{other}' is unknown (use refuses, or select with equals, one_of, exists or absent)"));
+        }
+        RawMutatorExpect::Assert(assert) => assert,
+    };
+    let local = |field: &str, source: &str| -> Result<ObservationSelector, String> {
+        let (step, selector) = selectors::parse_full_observation_selector(source)
+            .map_err(|error| format!("expect {field}: {error}"))?;
+        if step.is_some() {
+            return Err(format!("expect {field}: '{source}' must select this step's process"));
+        }
+        check_observation_protocol(raw_step, &selector, source).map_err(|error| format!("expect {field}: {error}"))?;
+        Ok(selector)
+    };
+    let kind = match assert.kind.as_deref() {
+        None => None,
+        Some("security") => Some(crate::experiment::types::OracleKind::Security),
+        Some("check") => Some(crate::experiment::types::OracleKind::Check),
+        Some(other) => return Err(format!("expect kind '{other}' is unknown (expected 'security' or 'check')")),
+    };
+    let condition = resolve_expect(&crate::config::RawExpectBlock {
+        equals: assert.equals.clone(),
+        one_of: assert.one_of.clone(),
+        exists: assert.exists,
+        absent: assert.absent,
+    })
+    .map_err(|error| format!("expect {error}"))?;
+    let when_condition = assert
+        .r#when
+        .as_ref()
+        .map(|when| Ok::<_, String>(crate::experiment::types::WhenCondition {
+            select: local("when.select", &when.select)?,
+            equals: when.equals.clone(),
+        }))
+        .transpose()?;
+    Ok(Some(FileExpect::Assert(Box::new(OracleDecl {
+        id: crate::evaluation::case::FILE_EXPECT_RULE.into(),
+        oracle_type: OracleType::Assert,
+        kind,
+        setup: false,
+        select: Some(local("select", &assert.select)?),
+        when_condition,
+        expect: Some(condition),
+        record_reference: None,
+    }))))
+}
+
+fn body_plan(raw: &crate::config::RawMutator) -> crate::mutation::body::EditPlan {
+    match raw.flips {
+        Some(count) => crate::mutation::body::EditPlan::Flips(usize::from(count)),
+        None => crate::mutation::body::EditPlan::Mixed { max: raw.edits.map_or(4, |edits| edits.max) },
+    }
+}
+
+fn body_alphabet(raw: &crate::config::RawMutator) -> Result<crate::mutation::text::Alphabet, String> {
+    let name = raw.mode.as_deref().unwrap_or("raw");
+    crate::mutation::text::Alphabet::parse(name, crate::mutation::text::Transport::Text)
+        .filter(|_| ModeOwner::Body.accepts(name))
+        .ok_or_else(|| format!("use: body takes mode: {} (found {name})", crate::config::modes::generator_list()))
+}
+
+fn resolve_cli_body(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
+    let file = raw.file.clone().ok_or("use: body in a cli step requires 'file'")?;
+    let source = workdir_source(raw_step, "body file", &file)?;
+    let bytes = std::fs::read(experiment_dir.join(&source)).map_err(|error| format!("body file source '{source}': {error}"))?;
+    let base = String::from_utf8(bytes).map_err(|_| format!("body file source '{source}' is not UTF-8 text"))?;
+    let alphabet = body_alphabet(raw)?;
+    Ok(MutatorDecl::Body {
+        alphabet,
+        plan: body_plan(raw),
+        file: Some(crate::experiment::types::BodyFile { file, base, expect: resolve_file_expect(raw_step, raw)? }),
+    })
+}
+
+fn resolve_envfile(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
+    use crate::adapters::cli::envbreak;
+    use sha2::{Digest, Sha256};
+    let file = raw.file.clone().ok_or("use: envfile requires 'file'")?;
+    let source = workdir_source(raw_step, "envfile", &file)?;
     let base = std::fs::read(experiment_dir.join(&source)).map_err(|error| format!("envfile source '{source}': {error}"))?;
     if !envbreak::has_assignment(&base) {
         return Err(format!("envfile source '{source}' has no NAME=value line to break"));
@@ -1582,10 +1745,10 @@ fn resolve_envfile(raw_step: &RawStep, raw: &crate::config::RawMutator, experime
         }
         cases.retain(|case| only.contains(&case.name));
     }
-    Ok(MutatorDecl::EnvFile { file, base, cases })
+    let base_sha256 = format!("{:x}", Sha256::digest(&base));
+    Ok(MutatorDecl::EnvFile { file, base, base_sha256, cases })
 }
 
-/// A specification file with `only` applied.
 fn load_envar_spec(
     path: &str,
     only: Option<&[String]>,
@@ -1603,8 +1766,6 @@ fn load_envar_spec(
     Ok(spec)
 }
 
-/// `use: envar`, `mode: spec`: the specification's variables (or `only`),
-/// minus those whose `used_when` the base environment does not satisfy.
 fn resolve_envar_spec(
     raw: &crate::config::RawMutator,
     experiment_dir: &Path,
@@ -1623,7 +1784,6 @@ fn resolve_envar_spec(
     Ok(MutatorDecl::Envar { variables, skipped })
 }
 
-/// `expanded`: the names `variables: all` / `spec` stand for.
 fn resolve_envar_variables(
     variables: &crate::config::EnvarVariables,
     raw: &crate::config::RawMutator,
@@ -1645,7 +1805,7 @@ fn resolve_envar_variables(
             };
             let rule = match (raw.mode.as_deref(), raw.path.as_deref(), &raw.values) {
                 (None, Some(path), None) => file(path)?,
-                (Some(mode), None, None) => envar_generator(mode, raw.length.as_ref())?,
+                (Some(_), None, None) => envar_rule(raw)?,
                 (None, None, Some(values)) => EnvarVariableRule::Values(values.iter().map(envar_value_to_string).collect()),
                 _ => return Err("list-form envar variables require exactly one of 'mode', 'path' or 'values'".into()),
             };
@@ -1664,43 +1824,27 @@ fn resolve_envar_variables(
                 };
                 resolved.push(EnvarVariable { name: name.clone(), rule });
             }
-            // The map has no order of its own: keep cases stable for replay.
             resolved.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(resolved)
         }
     }
 }
 
-/// A generative `envar` mode: 1 to 64 characters, or the shared length
-/// policy with `length: {reference, max}` (there is no schema to read a
-/// range from, so `reference` is required).
-fn envar_generator(mode: &str, length: Option<&crate::config::RawLength>) -> Result<EnvarVariableRule, String> {
-    use crate::mutation::text::{Alphabet, TextGenerator, MAX_TEXT_CHARS};
-    let (mode, alphabet) = match mode {
-        "alpha" => (EnvarMode::Alpha, Alphabet::Alpha),
-        "alphanum" => (EnvarMode::Alphanum, Alphabet::Alphanum),
-        "num" => (EnvarMode::Num, Alphabet::Num),
-        "raw" => (EnvarMode::Raw, Alphabet::EnvRaw),
-        "absent" | "edge_cases" | "unconstrained" if length.is_some() => {
-            return Err(format!("envar mode: {mode} takes no 'length'"));
-        }
-        "absent" => return Ok(EnvarVariableRule::Absent),
-        "edge_cases" => return Ok(EnvarVariableRule::Catalog { unconstrained: false }),
-        "unconstrained" => return Ok(EnvarVariableRule::Catalog { unconstrained: true }),
-        other => return Err(format!("unknown envar mode '{other}'")),
-    };
-    let Some(length) = length else {
-        return Ok(EnvarVariableRule::Mode(mode));
-    };
-    let reference = length.reference.ok_or("envar length requires 'reference'")?;
-    let max = length.max.unwrap_or(256);
-    if reference == 0 || reference >= max || max > MAX_TEXT_CHARS {
-        return Err(format!("envar length requires 0 < reference < max <= {MAX_TEXT_CHARS}"));
+fn envar_rule(raw: &crate::config::RawMutator) -> Result<EnvarVariableRule, String> {
+    let mode = raw.mode.as_deref().unwrap_or_default();
+    let resolved = value_mode(raw, ModeSite::Envar, mode)?;
+    if raw.length.is_some() && !matches!(resolved, ValueMode::Text(_)) {
+        return Err(format!("envar mode: {mode} takes no 'length'"));
     }
-    Ok(EnvarVariableRule::Text(TextGenerator { alphabet, below: reference, above: reference, max }))
+    match resolved {
+        ValueMode::Absent => Ok(EnvarVariableRule::Absent),
+        ValueMode::EdgeCases => Ok(EnvarVariableRule::Catalog { unconstrained: false }),
+        ValueMode::Unconstrained => Ok(EnvarVariableRule::Catalog { unconstrained: true }),
+        ValueMode::Text(generator) => Ok(EnvarVariableRule::Text(generator)),
+        _ => Err(format!("unknown envar mode '{mode}'")),
+    }
 }
 
-/// Preserve leading zeros by treating numbers as their string representation.
 fn envar_value_to_string(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
@@ -1708,8 +1852,6 @@ fn envar_value_to_string(value: &serde_json::Value) -> String {
         other => other.to_string(),
     }
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1725,7 +1867,6 @@ mod tests {
         let mut contracts = HashMap::new();
         let openapi_path = examples_dir().join("create-record/openapi.yaml");
         let contract = contract::load_contract(&openapi_path).unwrap();
-        // Key by the relative path as it appears in the experiment YAML
         contracts.insert("./openapi.yaml".into(), contract.clone());
         contracts.insert("../create-record/openapi.yaml".into(), contract);
         contracts
@@ -1842,7 +1983,6 @@ mod tests {
         assert_eq!(exp.max_cases.get(), 12);
         assert_eq!(exp.steps.len(), 4);
 
-        // Step 0: login
         let login = &exp.steps[0];
         assert_eq!(login.id, "login");
         assert_eq!(login.operation_key, "/login.POST");
@@ -1855,19 +1995,16 @@ mod tests {
         assert_eq!(login.oracles[1].id, "login-succeeds");
         assert!(login.oracles[1].setup);
 
-        // Step 1: get_template
         let get_tpl = &exp.steps[1];
         assert_eq!(get_tpl.id, "get_template");
         assert!(get_tpl.auth.is_some());
         assert_eq!(get_tpl.mutators.len(), 1);
         assert_eq!(get_tpl.outputs[0].name, "template_id");
 
-        // Step 2: post_record
         let post = &exp.steps[2];
         assert_eq!(post.id, "post_record");
         assert_eq!(post.bindings.len(), 3);
 
-        // Step 3: verify_record
         let verify = &exp.steps[3];
         assert_eq!(verify.id, "verify_record");
         assert_eq!(verify.oracles.len(), 3);
@@ -1886,7 +2023,7 @@ mod tests {
         assert_eq!(exp.steps.len(), 2);
         assert!(matches!(
             exp.steps[1].mutators.as_slice(),
-            [MutatorDecl::Json { mode: JsonMutatorMode::Schema, values, field_schemas, .. }]
+            [MutatorDecl::Json { mode: ValueMode::Schema, values, field_schemas, .. }]
                 if values.len() == 3 && field_schemas["value"].required
         ));
 
@@ -1898,7 +2035,7 @@ mod tests {
         ));
         assert!(matches!(
             probe.mutators.as_slice(),
-            [MutatorDecl::Json { mode: JsonMutatorMode::Unconstrained, .. }]
+            [MutatorDecl::Json { mode: ValueMode::Unconstrained, .. }]
         ));
         assert!(exp.target.as_ref().is_some_and(|target| target.coverage.is_none()));
     }
@@ -2008,7 +2145,6 @@ mod tests {
             hidden: None,
         };
 
-        // login has no security requirements (it's the auth endpoint)
         block.steps.push(RawStep {
             id: "s1".into(),
             protocol: "http".into(),

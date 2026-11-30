@@ -1,14 +1,3 @@
-//! The random phase of `strategy: fuzz`: generate and run random cases until
-//! `duration_s` or `max_execs` runs out.
-//!
-//! # Design notes
-//!
-//! **Chosen:** only cases that fail a rule (or end the target process) are
-//! kept as evidence, with a cap per finding and overall, so a long run does
-//! not write thousands of identical case files. Cases that only lost their
-//! response (timeouts, resets) are counted, not kept: without a rule failure
-//! they are not findings, and they would otherwise mark the run incomplete.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -21,26 +10,17 @@ use crate::finding::DedupMap;
 use crate::experiment::types::ExplorationStrategy;
 use crate::mutation::fuzz::{generate_case_with, GeneratorVersion};
 
-/// Most random cases kept as evidence in one run.
 const MAX_KEPT_CASES: usize = 200;
-/// Most random cases kept for the same failing rule.
 const KEPT_PER_RULE: u32 = 5;
 
-/// What the random phase did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzSummary {
     pub seed: u64,
-    /// Random cases executed.
     pub executed: u64,
-    /// Random cases kept as evidence (appended to the run's cases).
     pub kept: usize,
-    /// Random cases without a usable response that failed no rule.
     pub incomplete: u64,
 }
 
-/// Run random cases, appending the kept ones to `cases`. Returns the reason
-/// the phase stopped (`None` when the experiment has nothing to mutate).
-// The phase shares the enumeration's state and reports through two callbacks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_random_phase(
     runner: &mut WorkflowRunner,
@@ -79,6 +59,9 @@ pub(crate) fn run_random_phase(
         else {
             return Ok((None, summary));
         };
+        if budget.deadline().expired() {
+            return Ok((Some(RunStopReason::DeadlineExpired), summary));
+        }
         let Some(execution) = unless_stopped(runner.execute_fuzz_case(&case))? else {
             return Ok((Some(RunStopReason::StoppedByUser), summary));
         };
@@ -103,13 +86,21 @@ pub(crate) fn run_random_phase(
         summary.executed += 1;
         collect_findings(findings, &evaluated, runner);
 
-        if let Some(diagnostic) = record_process_exit(findings, &evaluated, runner) {
+        if let Some(diagnostic) = record_process_exit(findings, &evaluated, runner, budget.deadline()) {
             evaluated.process_exit = Some(diagnostic);
             summary.kept += 1;
             report_case(on_case_evidence, &evaluated, cases.len() as u32 + 1, true);
             cases.push(evaluated);
             on_progress(&summary, findings.len());
             return Ok((Some(RunStopReason::ProcessExit), summary));
+        }
+        if evaluated.deadline_expired() {
+            summary.incomplete += 1;
+            summary.kept += 1;
+            report_case(on_case_evidence, &evaluated, cases.len() as u32 + 1, true);
+            cases.push(evaluated);
+            on_progress(&summary, findings.len());
+            return Ok((Some(RunStopReason::DeadlineExpired), summary));
         }
 
         let rules: Vec<(String, String, String)> = evaluated
@@ -146,7 +137,6 @@ pub(crate) fn run_random_phase(
     }
 }
 
-/// A seed for runs that do not set `exploration.seed`. Never zero.
 pub(crate) fn random_seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

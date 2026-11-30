@@ -12,7 +12,6 @@ use serde_json::{json, Value};
 
 struct Workspace(PathBuf);
 
-/// A test server's `http://127.0.0.1:PORT`.
 trait HasOrigin {
     fn origin(&self) -> &str;
 }
@@ -172,7 +171,6 @@ impl Service {
                             .unwrap();
                         let request = read_request(&mut stream);
                         if let Some(reply) = respond(request) {
-                            // A client may have already closed the socket after its deadline.
                             let _ = reply.send(stream);
                         }
                     }
@@ -265,7 +263,7 @@ fn timeout_diagnostics_are_redacted_linked_and_deduplicated() {
     let run = read_json(&record_path(&output, "Run record: "));
     assert_eq!(run["counters"]["transport_errors"], 2);
     let directory = workspace.0.join("artifacts/transport-errors");
-    assert!(!workspace.0.join("artifacts/crashes").exists());
+    assert_eq!(fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().count(), 0);
     let yaml: Vec<_> = fs::read_dir(&directory).unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "yaml"))
@@ -1119,8 +1117,6 @@ Content-Length: {{{{len}}}}
 ");
     assert!(text.contains("── print: preview ─"), "{text}");
     assert!(text.contains(&template), "{text}");
-    // `auto: 60` shows the first request, with its own response, and never
-    // waits: all 31 requests finish quickly.
     assert_eq!(text.matches("── debug: preview · ").count(), 1, "{text}");
     assert!(text.contains("── debug: preview · case 1 "), "{text}");
     assert_eq!(text.matches("X-Token: [hidden]").count(), 1, "{text}");
@@ -1129,7 +1125,6 @@ Content-Length: {{{{len}}}}
     assert!(!text.contains("previous response"), "{text}");
     assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     assert!(text.contains("Random cases: 30 "), "{text}");
-    // Every request carries one Content-Type header.
     let counts = requests.lock().unwrap().clone();
     assert_eq!(counts.len(), 31);
     assert!(counts.iter().all(|count| *count == 1), "{counts:?}");
@@ -1145,7 +1140,6 @@ fn debug_true_runs_without_a_terminal_and_bad_forms_are_rejected() {
     }]);
     let experiment = workspace.prepare(&service, 1, step(json!(true)), preview_operation());
     stderr(call("validate", &experiment, None), 0);
-    // Without a terminal nothing can refresh it: the first request is shown.
     let output = stderr(call("run", &experiment, None), 0);
     assert_eq!(output.matches("── debug: preview · case 1 ").count(), 1, "{output}");
     assert!(output.contains("response: 200 {}"), "{output}");
@@ -1176,7 +1170,6 @@ fn crashes_are_written_next_to_the_experiment_as_they_happen_and_replay() {
         "cases":{"mutators":[{"use":"json", "fields":["title"]}]},
         "oracles":[{"use":"openapi"}]
     }]), preview_operation());
-    // Run from another directory: the crash folder follows the experiment.
     let elsewhere = workspace.0.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_nadir"))
@@ -1195,7 +1188,6 @@ fn crashes_are_written_next_to_the_experiment_as_they_happen_and_replay() {
     let crash = &crashes[0];
     let name = crash.file_name().unwrap().to_str().unwrap();
     assert_eq!(name.len(), "27-11-2026-184512-a3f9c1.json".len(), "{name}");
-    // The run's duration sits between the findings and the end of the report.
     let duration = text.lines().find_map(|line| line.strip_prefix("Duration: ")).expect(&text);
     let seconds = duration.strip_suffix('s').unwrap();
     assert!(seconds.parse::<f64>().is_ok() && seconds.contains('.'), "{duration}");
@@ -1250,6 +1242,56 @@ fn stopping_from_debug_discards_the_pending_case_and_keeps_the_rest() {
     assert_eq!(budget.cases_executed(), 2);
     assert_eq!(result.cases.len(), 1);
     assert_eq!(*requests.lock().unwrap(), 2);
+    assert_eq!(result.totals.cases_executed, 2);
+    assert_eq!(result.totals.requests_sent, 2);
+}
+
+#[test]
+fn debug_stop_counts_partial_activity_and_each_run_starts_fresh() {
+    use nadir::execution::WorkflowRunner;
+    use nadir::exploration::{run_enumeration, RunBudget, RunStopReason};
+    use nadir::experiment::types::Step;
+    use nadir::inspect::{Control, RequestInspector, RequestView, ResponseView};
+
+    struct StopAt { seen: usize, limit: usize }
+    impl RequestInspector for StopAt {
+        fn before_send(&mut self, _: &Step, _: &RequestView, _: &[String]) -> Control {
+            self.seen += 1;
+            if self.seen == self.limit { Control::Stop } else { Control::Send }
+        }
+        fn after_send(&mut self, _: &Step, _: &ResponseView, _: &[String]) {}
+    }
+
+    let workspace = Workspace::new();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = requests.clone();
+    let service = Service::start(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Some(Reply::json(200, json!({})))
+    });
+    let experiment = workspace.prepare(&service, 2, json!([
+        {
+            "id":"first", "protocol":"http", "operation_id":"preview",
+            "body_example":{"title":"x"}, "debug":true,
+            "cases":{"examples":[{"id":"later","field":"title","value":"y","expect_status":200}]}
+        },
+        {"id":"second","protocol":"http","operation_id":"preview","body_example":{"title":"x"},"debug":true}
+    ]), preview_operation());
+    let configuration = nadir::config::load_resolved(&experiment).unwrap();
+    let mut runner = WorkflowRunner::new(configuration.experiment.clone(), configuration.contracts).unwrap();
+
+    for (limit, cases, attempts) in [(2, 1, 1), (3, 1, 2), (4, 2, 3)] {
+        runner.set_inspector(Some(Box::new(StopAt { seen: 0, limit })));
+        let mut budget = RunBudget::new(2, None, None);
+        let before = requests.load(Ordering::Relaxed);
+        let result = run_enumeration(&mut runner, &configuration.experiment, &mut budget).unwrap();
+        assert_eq!(result.stop_reason, RunStopReason::StoppedByUser);
+        assert!(result.cases.is_empty());
+        assert_eq!(result.baseline_case.execution.was_executed, limit > 2);
+        assert_eq!(result.totals.cases_executed, cases);
+        assert_eq!(result.totals.requests_sent, attempts);
+        assert_eq!(requests.load(Ordering::Relaxed) - before, attempts as usize);
+    }
 }
 
 fn items_operation() -> Value {
@@ -1290,22 +1332,17 @@ fn http_mutator_replaces_bound_headers_removes_them_and_encodes_path_values() {
     stderr(call("validate", &experiment, None), 0);
     let text = stderr(call("run", &experiment, None), 1);
 
-    // The template shows every mutation of each part.
     assert!(text.contains("GET /items/{{unconstrained}} HTTP/1.1"), "{text}");
     assert!(text.contains("X-Key: {{raw|absent}}"), "{text}");
     assert!(text.contains("  header.X-Key: raw, length 0-7 or 9-20"), "{text}");
 
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests[0], ("/items/abc".to_owned(), vec!["good-key".to_owned()]));
-    // A mutated header replaces the bound one: never two X-Key headers.
     assert!(requests.iter().all(|(_, keys)| keys.len() <= 1), "{requests:?}");
     assert!(requests.iter().any(|(_, keys)| keys.is_empty()), "absent case missing");
     assert!(requests.iter().any(|(_, keys)| keys.len() == 1 && keys[0] != "good-key"), "raw case missing");
-    // Path values travel encoded as one segment, with the bound key.
     assert!(requests.iter().any(|(path, keys)| path == "/items/%3C%2Fscript%3E" && keys == &["good-key"]), "{requests:?}");
     assert!(requests.iter().any(|(path, _)| path == "/items/%00"), "{requests:?}");
-    // huge_uppercase makes a URL longer than the client accepts: unsendable,
-    // not a connection failure of the service.
     assert!(text.contains("transport_error (unsendable)") && !text.contains("connection_failed"), "{text}");
 
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes"))
@@ -1331,7 +1368,6 @@ fn json_and_http_take_num_and_value_files() {
         captured.lock().unwrap().push((request.path, key));
         Some(Reply::json(if ok { 200 } else { 401 }, json!({})))
     });
-    // A control character cannot travel in a header: that line only goes to the path.
     fs::write(workspace.0.join("payloads.txt"), "../etc\n\nctl\u{1}x\n").unwrap();
     let experiment = workspace.prepare(&service, 50, json!([{
         "id":"item", "protocol":"http", "operation_id":"getItem", "print": true,
@@ -1353,19 +1389,16 @@ fn json_and_http_take_num_and_value_files() {
     assert!(text.contains("path.id: num, length 0-2 or 4-12"), "{text}");
     let requests = seen.lock().unwrap().clone();
     let key = |value: &str| Some(value.to_owned());
-    // Lines, encoded as one path segment, and as header values.
     assert!(requests.contains(&("/items/..%2Fetc".to_owned(), key("good-key"))), "{requests:?}");
     assert!(requests.contains(&("/items/ctl%01x".to_owned(), key("good-key"))), "{requests:?}");
     assert!(requests.contains(&("/items/abc".to_owned(), key("../etc"))), "{requests:?}");
     assert!(!requests.iter().any(|(_, value)| value.as_deref().is_some_and(|v| v.contains('\u{1}'))), "{requests:?}");
-    // num: digits only, with the length policy.
     let digits: Vec<&str> = requests.iter()
         .filter_map(|(path, _)| path.strip_prefix("/items/"))
         .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
         .collect();
     assert!(!digits.is_empty() && digits.iter().all(|id| id.len() <= 2 || (4..=12).contains(&id.len())), "{digits:?}");
 
-    // A line case replays; once the file changes it no longer does.
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
     let line_case = crashes.iter()
         .find(|path| read_json(path).to_string().contains("\"kind\":\"line\""))
@@ -1375,7 +1408,6 @@ fn json_and_http_take_num_and_value_files() {
     let refused = stderr(call("replay", &experiment, Some(line_case)), 2);
     assert!(refused.contains("changed since line"), "{refused}");
 
-    // json: lines (NUL included, escaped in the body) and num.
     fs::write(workspace.0.join("payloads.txt"), "a\u{0}b\n'\n").unwrap();
     let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = bodies.clone();
@@ -1396,12 +1428,10 @@ fn json_and_http_take_num_and_value_files() {
     document["experiment"]["exploration"] = json!({"strategy":"fuzz","duration_s":10,"max_execs":10,"seed":5});
     fs::write(&experiment, document.to_string()).unwrap();
     let text = stderr(call("run", &experiment, None), 0);
-    // Several mutators on one body field show all their modes.
     assert!(text.contains(r#""title":"{{file|edge_cases}}""#), "{text}");
     let bodies = bodies.lock().unwrap().clone();
     let titles: Vec<&Value> = bodies.iter().map(|body| &body["title"]).collect();
     assert!(titles.contains(&&json!("a\u{0}b")) && titles.contains(&&json!("'")), "{bodies:?}");
-    // num travels as a text of digits.
     let counts: Vec<&str> = bodies.iter().filter_map(|body| body["count"].as_str()).collect();
     assert!(!counts.is_empty() && counts.iter().all(|count| count.bytes().all(|byte| byte.is_ascii_digit())), "{bodies:?}");
 }
@@ -1411,7 +1441,6 @@ fn body_mutator_breaks_the_serialized_json_and_judges_the_answer() {
     let workspace = Workspace::new();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = seen.clone();
-    // Rejects broken JSON with 400, but answers 500 to a body with a backslash.
     let service = Service::start(move |request| {
         captured.lock().unwrap().push((request.raw_body.clone(), request.content_type.clone()));
         let status = if request.raw_body.contains(&b'\\') {
@@ -1438,24 +1467,19 @@ fn body_mutator_breaks_the_serialized_json_and_judges_the_answer() {
     let requests = seen.lock().unwrap().clone();
     let baseline = br#"{"title":"baseline"}"#.to_vec();
     assert_eq!(requests[0].0, baseline);
-    // Edited bodies, still sent as JSON; most no longer parse.
     let edited: Vec<&Vec<u8>> = requests.iter().skip(1).map(|(body, _)| body).filter(|body| **body != baseline).collect();
     assert!(edited.len() > 40, "{}", edited.len());
     assert!(edited.iter().filter(|body| serde_json::from_slice::<Value>(body).is_err()).count() > 20);
     assert!(requests.iter().all(|(_, content_type)| content_type.as_deref() == Some("application/json")));
-    // A 400 is a handled answer; the 500 is the finding, and the step's own
-    // oracle (expecting 200) does not judge edited bodies.
     assert!(text.contains("rule body:handled: fail") && text.contains("observed \"HTTP 500\""), "{text}");
     assert!(!text.contains("rule accepted: fail"), "{text}");
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert!(!crashes.is_empty());
     let before = seen.lock().unwrap().len();
     stderr(call("replay", &experiment, Some(&crashes[0])), 1);
-    // The replayed body is the same broken one.
     let requests = seen.lock().unwrap().clone();
     assert!(requests[before..].iter().any(|(body, _)| body.contains(&b'\\')), "{:?}", &requests[before..]);
 
-    // Without strategy: fuzz there is nothing to run.
     document["experiment"]["exploration"] = json!({"strategy":"enumerate"});
     fs::write(&experiment, document.to_string()).unwrap();
     assert!(stderr(call("validate", &experiment, None), 2).contains("requires strategy: fuzz"));
@@ -1480,7 +1504,6 @@ fn random_path_values_respect_max_path_chars() {
     document["experiment"]["exploration"] = json!({"strategy":"fuzz","duration_s":10,"max_execs":80,"seed":2});
     fs::write(&experiment, document.to_string()).unwrap();
     stderr(call("run", &experiment, None), 0);
-    // Percent-decoded, no random segment is longer than 8 characters.
     let decode = |segment: &str| {
         let bytes = segment.as_bytes();
         let mut out = Vec::new();
@@ -1510,7 +1533,6 @@ fn random_path_values_respect_max_path_chars() {
 fn a_max_cases_cut_is_reported_even_when_the_random_phase_follows() {
     let workspace = Workspace::new();
     let service = Service::start(move |_| Some(Reply::json(200, json!({"ok": true}))));
-    // edge_cases on one field: 5 enumerated cases.
     let experiment = workspace.prepare(&service, 3, json!([{
         "id":"preview", "protocol":"http", "operation_id":"preview",
         "cases":{"mutators":[{"use":"json", "fields":["title"], "mode":"edge_cases"}]}
@@ -1518,7 +1540,6 @@ fn a_max_cases_cut_is_reported_even_when_the_random_phase_follows() {
     let mut document = read_json(&experiment);
     document["experiment"]["exploration"] = json!({"strategy":"fuzz","duration_s":10,"max_execs":5,"seed":1});
     fs::write(&experiment, document.to_string()).unwrap();
-    // max_cases 3: the baseline and 2 of the 5; the random phase still runs.
     let text = stderr(call("run", &experiment, None), 0);
     assert!(
         text.contains("Enumeration cases: 2 of 5 (max_cases reached: 3 enumerated cases did not run; raise max_cases)"),
@@ -1560,7 +1581,7 @@ fn http_mutator_fields_are_checked() {
     check(json!({"use":"http", "fields":["header.X-Key"], "path":"./x.txt", "mode":"raw"}), "path takes no mode or length");
     check(json!({"use":"headers", "fields":["X-Key"], "path":"./x.txt"}), "path is not an option of use: headers");
     check(json!({"use":"body", "fields":["title"]}), "'fields' does not apply to 'use: body'");
-    check(json!({"use":"body", "mode":"edge_cases"}), "use: body takes mode: alpha, alphanum, num or raw");
+    check(json!({"use":"body", "mode":"edge_cases"}), "use: body takes mode: alpha, alphanum, num, raw, hex or base64url");
     check(json!({"use":"body", "edits":{"max":0}}), "edits.max must be between 1 and 64");
     check(json!({"use":"json", "fields":["title"], "edits":{"max":2}}), "edits is an option of use: body");
 }
@@ -1569,7 +1590,6 @@ fn http_mutator_fields_are_checked() {
 fn only_variables_listed_in_hidden_are_hidden() {
     let workspace = Workspace::new();
     let service = Service::start(move |request| {
-        // Echo the key back, as a careless service might.
         let key = request.headers.iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("x-key"))
             .map(|(_, value)| value.clone())
@@ -1584,12 +1604,10 @@ fn only_variables_listed_in_hidden_are_hidden() {
     }]);
     let experiment = workspace.prepare(&service, 5, steps, items_operation());
 
-    // Without `hidden` nothing is hidden: the key shows on screen and in records.
     let text = stderr(call("run", &experiment, None), 1);
     assert!(text.contains("X-Key: hidden-key-value"), "{text}");
     assert!(!text.contains("[hidden]"), "{text}");
 
-    // The first run wrote its (visible) crash files; start the second clean.
     fs::remove_dir_all(workspace.0.join("artifacts")).unwrap();
     let mut document = read_json(&experiment);
     document["experiment"]["hidden"] = json!(["NADIR_HIDDEN_TEST_KEY"]);
@@ -1608,11 +1626,9 @@ fn only_variables_listed_in_hidden_are_hidden() {
     for surface in [&text, &evidence] {
         assert!(!surface.contains("hidden-key-value"), "{surface}");
     }
-    // The fuzzed key is not the hidden value: it stays visible in the record.
     assert!(evidence.contains("fuzzed-key-value"), "{evidence}");
     assert!(evidence.contains("[hidden]"), "{evidence}");
 
-    // Names must be used by some ${env.NAME}, once; short values only warn.
     for (hidden, expected) in [
         (json!(["NADIR_NOT_USED"]), "hidden variable 'NADIR_NOT_USED' is not used in any ${env.NADIR_NOT_USED} reference"),
         (json!(["NADIR_HIDDEN_TEST_KEY", "NADIR_HIDDEN_TEST_KEY"]), "hidden variable 'NADIR_HIDDEN_TEST_KEY' is listed twice"),
@@ -1629,9 +1645,6 @@ fn only_variables_listed_in_hidden_are_hidden() {
     assert!(output.contains("warning: hidden variable 'NADIR_HIDDEN_TEST_KEY' has fewer than 4 characters"), "{output}");
 }
 
-/// A TCP server that reads each request as raw bytes (until the request is
-/// complete, the client ends it, or a short wait) and answers with `reply`.
-/// `None` keeps the connection open without answering, then closes it.
 struct RawService {
     origin: String,
     stop: Arc<AtomicBool>,
@@ -1686,7 +1699,6 @@ impl RawService {
     }
 }
 
-/// A well-formed request whose `Content-Length` body arrived.
 fn complete(request: &[u8]) -> bool {
     let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
         return false;
@@ -1728,9 +1740,9 @@ fn http_raw_steps_send_malformed_requests_and_judge_how_they_are_handled() {
         if text.contains("Transfer-Encoding: chunked") {
             json(500)
         } else if text.contains("Content-Length: 7\r\n") {
-            None // short_length: never answers
+            None
         } else if !text.contains("\r\n") {
-            json(400) // bare_lf
+            json(400)
         } else {
             json(200)
         }
@@ -1753,7 +1765,6 @@ fn http_raw_steps_send_malformed_requests_and_judge_how_they_are_handled() {
     assert!(text.contains("wire:handled · axum · short_length · no answer and no close before the timeout → "), "{text}");
     assert!(!text.contains("bare_lf ·"), "{text}");
 
-    // Each case runs `sign` then `axum`, in order: baseline plus three malformations.
     let requests = service.seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 8, "{requests:?}");
     for pair in requests.chunks(2) {
@@ -1779,7 +1790,6 @@ fn http_raw_steps_send_malformed_requests_and_judge_how_they_are_handled() {
     }
 }
 
-/// Lets `Workspace::prepare` take a raw service's origin.
 struct RawOrigin<'a>(&'a str);
 
 impl HasOrigin for RawOrigin<'_> {
@@ -1895,6 +1905,7 @@ fn cli_spawn_failure_is_incomplete_and_redacted() {
     assert_eq!(record["status"], "incomplete");
     let step = &record["baseline_case"]["step_results"][0];
     assert_eq!(step["outcome"], "process_spawn_error");
+    assert_eq!(record["counters"]["requests_sent"], 1);
     assert_eq!(step["process_diagnostic"]["kind"], "spawn_error");
     assert!(step["process_diagnostic"]["message"].as_str().unwrap().contains("[hidden]"));
     assert!(!step.to_string().contains("hidden-value"), "{step}");
@@ -1969,7 +1980,55 @@ exec /bin/sleep 1"#
         assert_eq!(record["fuzz"]["incomplete"], incomplete);
         assert_eq!(record["fuzz"]["kept"], kept);
         assert_eq!(record["cases"].as_array().unwrap().len(), kept);
+        assert_eq!(record["counters"]["cases_executed"], 3);
+        assert_eq!(record["counters"]["requests_sent"], 3);
+        assert_eq!(record["counters"]["cases_saved"], kept + 1);
     }
+}
+
+#[test]
+fn mixed_workflow_counts_all_attempts_when_random_cases_are_not_saved() {
+    let workspace = Workspace::new();
+    let marker = workspace.0.join("cli-attempts.txt");
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = requests.clone();
+    let service = Service::start(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Some(Reply::json(200, json!({})))
+    });
+    let path = workspace.prepare(&service, 2, json!([
+        {"id":"typed","protocol":"http","operation_id":"probe"},
+        {"id":"raw","protocol":"http_raw","operation_id":"probe"},
+        {
+            "id":"local", "protocol":"cli",
+            "command":["/bin/sh", "-c", "printf x >> \"$1\"", "sh", marker],
+            "env":{"LABEL":"base","CHOICE":"base"},
+            "cases":{"mutators":[
+                {"use":"envar","variables":["LABEL"],"mode":"num"},
+                {"use":"envar","variables":["CHOICE"],"values":["first","second"]}
+            ]}
+        }
+    ]), json!({"/probe":operation("get", "probe", json!({"200":{"description":"OK"}}))}));
+    let mut document = read_json(&path);
+    document["experiment"]["exploration"] =
+        json!({"strategy":"fuzz","seed":7,"max_execs":3,"duration_s":5});
+    let experiment = workspace.write("experiment.yaml", &document);
+    let output = stderr(call("run", &experiment, None), 0);
+    assert!(output.contains("Stop reason: MaxExecsReached"), "{output}");
+    assert!(output.lines().any(|line| line == "Cases: 5/5"), "{output}");
+    assert!(output.lines().any(|line| line == "Cases saved: 2"), "{output}");
+    let path = record_path(&output, "Run record: ");
+    let run = read_json(&path);
+    let files = fs::read_dir(path.parent().unwrap().join("cases")).unwrap().count();
+    let cli_attempts = fs::read(&marker).unwrap().len();
+    let http_attempts = requests.load(Ordering::Relaxed);
+    assert_eq!((cli_attempts, http_attempts), (5, 10));
+    assert_eq!(run["counters"]["cases_executed"], cli_attempts);
+    assert_eq!(run["counters"]["requests_sent"], http_attempts + cli_attempts);
+    assert_eq!(run["counters"]["cases_saved"], files);
+    assert_eq!(files, 2);
+    assert_eq!(run["fuzz"]["executed"], 3);
+    assert_eq!(run["fuzz"]["kept"], 0);
 }
 
 #[test]
@@ -2090,8 +2149,8 @@ fn deterministic_limits_report_stop_reason_and_keep_case_numbers() {
 }
 
 #[test]
-fn expired_deadline_records_only_the_baseline() {
-    use nadir::execution::WorkflowRunner;
+fn expired_deadline_prevents_the_baseline() {
+    use nadir::execution::{RunError, WorkflowRunner};
     use nadir::exploration::{run_enumeration, RunBudget, RunStopReason};
 
     let workspace = Workspace::new();
@@ -2108,13 +2167,115 @@ fn expired_deadline_records_only_the_baseline() {
     let mut runner = WorkflowRunner::new(configuration.experiment.clone(), configuration.contracts)
         .unwrap();
     let mut budget = RunBudget::new(2, None, Some(Duration::ZERO));
-    let result = run_enumeration(&mut runner, &configuration.experiment, &mut budget).unwrap();
-    assert_eq!(result.stop_reason, RunStopReason::DeadlineExpired);
-    assert!(!result.phase_completed);
-    assert!(!result.capped_by_max_cases);
-    assert_eq!(result.planned_cases, 1);
-    assert_eq!(budget.cases_executed(), 1);
-    assert!(result.cases.is_empty());
+    let result = run_enumeration(&mut runner, &configuration.experiment, &mut budget);
+    assert!(matches!(result, Err(RunError::DeadlineExpired)));
+    assert_eq!(budget.stop_reason, Some(RunStopReason::DeadlineExpired));
+    assert_eq!(budget.cases_executed(), 0);
+    assert!(runner.execute_baseline().unwrap().was_executed);
+}
+
+#[test]
+fn deadline_interrupts_deterministic_and_random_cases_without_losing_prior_results() {
+    for (max_cases, exit_code) in [(2, 1), (1, 2)] {
+        let workspace = Workspace::new();
+        let marker = workspace.0.join("completed");
+        let mut first = json!({"id": "first", "protocol": "cli", "command": ["/bin/true"]});
+        if exit_code == 1 {
+            first["oracles"] = json!([{
+                "id":"observed-failure", "use":"assert", "select":"process.exit_code",
+                "expect":{"equals":1}
+            }]);
+        }
+        let mutator = if max_cases == 2 {
+            json!({"use":"envar", "variables":["LABEL"], "values":["slow"]})
+        } else {
+            json!({"use":"envar", "variables":["LABEL"], "mode":"num"})
+        };
+        let path = workspace.write("experiment.yaml", &json!({
+            "version": 1,
+            "experiment": {
+                "name": "deadline", "max_cases": max_cases,
+                "exploration": {"strategy": "fuzz", "duration_s": 1, "max_execs": 2, "seed": 7},
+                "protocols": {"cli":{"timeout_ms": 5000}},
+                "steps": [
+                    first,
+                    {
+                        "id":"candidate", "protocol":"cli",
+                        "command":["/bin/sh", "-c", "[ \"$LABEL\" = base ] || exec /bin/sleep 5"],
+                        "env":{"LABEL":"base"},
+                        "cases":{"mutators":[mutator]},
+                        "oracles":[{"id":"candidate-passed", "use":"assert", "select":"process.exit_code", "expect":{"equals":0}}]
+                    },
+                    {
+                        "id":"last", "protocol":"cli",
+                        "command":["/bin/sh", "-c", "printf x >> \"$1\"", "sh", marker]
+                    }
+                ]
+            }
+        }));
+        let start = std::time::Instant::now();
+        let output = stderr(call("run", &path, None), exit_code);
+        assert!(start.elapsed() < Duration::from_secs(3), "{output}");
+        assert!(output.contains("Stop reason: DeadlineExpired"), "{output}");
+        assert_eq!(fs::read(&marker).unwrap(), b"x");
+        let file = record_path(&output, "Run record: ");
+        let record = read_json(&file);
+        let interrupted = read_json(&file.parent().unwrap().join("cases/0001.json"));
+        assert_eq!(record["counters"]["cases_executed"], 2);
+        assert_eq!(record["counters"]["cases_saved"], 2);
+        assert_eq!(record["counters"]["requests_sent"], 5);
+        let steps = interrupted["step_results"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["outcome"], "completed");
+        assert_eq!(steps[1]["outcome"], "deadline_expired");
+        assert_eq!(steps[1]["oracle_verdicts"], json!([]));
+        if max_cases == 1 {
+            assert_eq!(record["fuzz"]["incomplete"], 1);
+            assert_eq!(record["status"], "incomplete");
+            assert!(interrupted["regression_plan"]["fuzz"].is_object());
+        } else {
+            assert_eq!(record["status"], "failed");
+            assert!(interrupted["regression_plan"]["envar"].is_object());
+        }
+    }
+}
+
+#[test]
+fn http_and_raw_body_reads_respect_the_shorter_deadline() {
+    use nadir::execution::{StepOutcome, WorkflowRunner};
+    use nadir::exploration::{run_enumeration, RunBudget, RunStopReason};
+
+    for protocol in ["http", "http_raw"] {
+        for (timeout_ms, duration_ms) in [(900, 150), (50, 400)] {
+            let workspace = Workspace::new();
+            let service = Service::start(|_| {
+                let mut response = Reply::json(200, json!({"answer": "ready"}));
+                response.delay_during_body = Duration::from_millis(600);
+                Some(response)
+            });
+            let path = workspace.prepare(&service, 1, json!([{
+                "id":"probe", "protocol":protocol, "operation_id":"probe"
+            }]), json!({"/probe":operation("get", "probe", json!({"200":{"description":"OK"}}))}));
+            let mut experiment = read_json(&path);
+            experiment["experiment"]["adapters"]["http"]["timeout_ms"] = json!(timeout_ms);
+            let path = workspace.write("experiment.yaml", &experiment);
+            let configuration = nadir::config::load_resolved(&path).unwrap();
+            let mut runner = WorkflowRunner::new(configuration.experiment.clone(), configuration.contracts).unwrap();
+            let mut budget = RunBudget::new(1, None, Some(Duration::from_millis(duration_ms)));
+            let result = run_enumeration(&mut runner, &configuration.experiment, &mut budget).unwrap();
+            let outcome = &result.baseline_case.execution.step_results[0].outcome;
+            if timeout_ms > duration_ms {
+                assert_eq!(outcome, &StepOutcome::DeadlineExpired, "{protocol}");
+                assert_eq!(result.stop_reason, RunStopReason::DeadlineExpired);
+            } else {
+                assert!(matches!(outcome, StepOutcome::TransportError {
+                    transport_phase: Some(nadir::adapters::http::transport::FailurePhase::DuringBodyRead),
+                    ..
+                }), "{protocol}: {outcome:?}");
+                assert_eq!(result.stop_reason, RunStopReason::BaselineIncomplete);
+            }
+        }
+    }
 }
 
 #[test]
@@ -2215,7 +2376,6 @@ fn cli_env_expands_references_and_hides_listed_variables() {
         "oracles":[{"id":"shows-output", "use":"assert", "select":"process.stdout", "expect":{"equals":"never"}}]
     });
     let experiment = workspace.prepare(&RawOrigin("http://127.0.0.1:9"), 3, json!([step.clone()]), json!({}));
-    // Without `hidden` the expanded value is visible in the evidence.
     let text = stderr(call("run", &experiment, None), 1);
     assert!(text.contains("cli-secret-value|case-"), "{text}");
     assert!(!text.contains("${env.") && !text.contains("${case.id}"), "{text}");
@@ -2224,11 +2384,9 @@ fn cli_env_expands_references_and_hides_listed_variables() {
     document["experiment"]["hidden"] = json!(["NADIR_CLI_TEST_KEY"]);
     fs::write(&experiment, document.to_string()).unwrap();
     let text = stderr(call("run", &experiment, None), 1);
-    // Records hide the whole observed value when it holds a hidden one.
     assert!(text.contains(r#"expected "never", observed [hidden]"#), "{text}");
     assert!(!text.contains("cli-secret-value"), "{text}");
 
-    // Step outputs cannot feed a cli step's environment.
     let mut bad = step;
     bad["env"]["KEY"] = json!("${steps.other.outputs.token}");
     let experiment = workspace.prepare(&RawOrigin("http://127.0.0.1:9"), 3, json!([bad]), json!({}));
@@ -2296,8 +2454,6 @@ fn envar_raw_length_and_value_files_generate_cases_that_replay() {
     assert!(text.contains("V={{raw}}   (random values, length ~8, max 20)"), "{text}");
     assert!(text.contains("PICK={{file}}   (3 cases, from ./values.txt)"), "{text}");
 
-    // Raw values follow the length policy (0-7 or 9-20 characters), carry
-    // control characters now and then, and never NUL (the process started).
     let run = read_json(&record_path(&text, "Run record: "));
     let mut lengths = Vec::new();
     let mut controls = 0;
@@ -2311,11 +2467,8 @@ fn envar_raw_length_and_value_files_generate_cases_that_replay() {
         lengths.push(length);
         controls += usize::from(control == "1");
     }
-    // Cases where only the other step changed keep the base value (4).
     assert!(lengths.iter().filter(|length| **length != 4).count() >= 3 && controls > 0, "{lengths:?} {controls}");
 
-    // Each line is a case (the blank one sends an empty value), saved with
-    // its line number.
     assert!(text.contains(r#"observed "[a]""#), "{text}");
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes"))
         .unwrap()
@@ -2335,7 +2488,6 @@ fn envar_raw_length_and_value_files_generate_cases_that_replay() {
     let replay = stderr(call("replay", &experiment, Some(line_case)), 1);
     assert!(replay.contains("stays-base"), "{replay}");
 
-    // A changed file no longer replays the saved line.
     fs::write(workspace.0.join("values.txt"), "a\n\nother\n").unwrap();
     let refused = stderr(call("replay", &experiment, Some(line_case)), 2);
     assert!(refused.contains("the file of PICK in step 'lines' changed since line 3 was saved"), "{refused}");
@@ -2379,7 +2531,6 @@ fn envar_catalogs_and_list_values_enumerate_named_cases_that_replay() {
     assert!(text.contains("EDGE={{edge_cases}}   (5 cases)"), "{text}");
     assert!(text.contains("WILD={{unconstrained}}   (8 cases)"), "{text}");
     assert!(text.contains("for VAR in 2 variables, one per case (4 cases):\n  VAR={{values}}"), "{text}");
-    // 5 + 8 (with non_unicode) + 4 enumerated cases, every one changes the output.
     assert!(text.contains("Enumeration cases: 17"), "{text}");
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes"))
         .unwrap()
@@ -2406,7 +2557,6 @@ fn envar_all_and_spec_vary_the_variables_no_other_mutator_takes() {
         "oracles":[{"id":"unchanged", "use":"assert", "select":"process.stdout", "expect":{"equals":"a|b|c|"}}]
     }]);
 
-    // `all` is every base variable but A, which the first mutator varies.
     let experiment = workspace.prepare(&RawOrigin("http://127.0.0.1:9"), 20, step(json!([
         {"use":"envar", "variables":["A"], "values":["x"]},
         {"use":"envar", "variables":"all", "mode":"absent"}
@@ -2415,8 +2565,6 @@ fn envar_all_and_spec_vary_the_variables_no_other_mutator_takes() {
     assert!(text.contains("for VAR in 2 variables, one per case (2 cases):\n  VAR={{absent}}"), "{text}");
     assert!(text.contains("Enumeration cases: 3"), "{text}");
 
-    // `spec` is the spec's variables the base allows (E needs C=prod), D
-    // injected though the base lacks it.
     let experiment = workspace.prepare(&RawOrigin("http://127.0.0.1:9"), 20, step(json!([
         {"use":"envar", "variables":"spec", "spec":"./app.spec.yaml", "mode":"edge_cases"}
     ])), json!({}));
@@ -2430,7 +2578,6 @@ fn envar_all_and_spec_vary_the_variables_no_other_mutator_takes() {
         .expect("a case for D");
     stderr(call("replay", &experiment, Some(injected)), 1);
 
-    // `only` narrows `spec`; a variable in two mutators is an error.
     let experiment = workspace.prepare(&RawOrigin("http://127.0.0.1:9"), 20, step(json!([
         {"use":"envar", "variables":"spec", "spec":"./app.spec.yaml", "only":["D"], "mode":"absent"}
     ])), json!({}));
@@ -2465,7 +2612,7 @@ fn envar_rejects_fields_it_would_ignore() {
         (json!({"use":"envfile"}), "use: envfile requires 'file'"),
         (json!({"use":"envfile", "file":".env"}), "must be a destination of workdir.copy"),
         (json!({"use":"envfile", "file":".env", "fields":["x"]}), "'fields' does not apply to 'use: envfile'"),
-        (json!({"use":"envar", "variables":["V"], "mode":"absent", "file":".env"}), "options of use: envfile"),
+        (json!({"use":"envar", "variables":["V"], "mode":"absent", "file":".env"}), "file is an option of use: envfile"),
         (json!({"use":"envar", "variables":["V"], "mode":"absent", "length":{"reference":4}}), "absent takes no 'length'"),
     ];
     for (mutator, expected) in cases {
@@ -2478,7 +2625,6 @@ fn envar_rejects_fields_it_would_ignore() {
     }
 }
 
-/// A program that checks its key file, but lets the group read it.
 const KEY_FILE_APP: &str = r##"
 import os, stat, sys
 path = os.environ.get("KEY_FILE", "key.txt")
@@ -2522,7 +2668,6 @@ fn file_specs_check_permissions_and_size_from_the_variable_file() {
     fs::write(&experiment, document.to_string()).unwrap();
     let text = stderr(call("run", &experiment, None), 1);
 
-    // 5 catalog cases (non_unicode too), 4 permission bits beyond 0600, too_large and unset.
     assert!(text.contains("KEY_FILE={{spec}}   (11 cases)"), "{text}");
     assert!(text.contains("startup:refuses · app · KEY_FILE=group_readable · exited 0"), "{text}");
     for refused in ["other_readable", "group_writable", "other_writable", "too_large", "missing", "unreadable"] {
@@ -2533,7 +2678,6 @@ fn file_specs_check_permissions_and_size_from_the_variable_file() {
     stderr(call("replay", &experiment, Some(&crashes[0])), 1);
 }
 
-/// A program that reads its `.env` with a few mistakes on purpose.
 const DOTENV_APP: &str = r##"
 import sys
 try:
@@ -2600,7 +2744,6 @@ fn envfile_breaks_the_copied_file_one_way_per_case_and_judges_the_refusal() {
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
-    // The rest refuse, naming the line or the file.
     for passed in ["duplicate_same", "lowercase_name", "export_prefix", "invalid_utf8", "unreadable", "directory", "file_too_large"] {
         assert!(!text.contains(&format!("· app · {passed} ·")), "{passed}\n{text}");
     }
@@ -2608,21 +2751,39 @@ fn envfile_breaks_the_copied_file_one_way_per_case_and_judges_the_refusal() {
     assert_eq!(crashes.len(), 6, "{crashes:?}");
     for crash in &crashes {
         let record = read_json(crash);
-        assert_eq!(record["artifact_version"], 7, "{record}");
+        assert_eq!(record["artifact_version"], 8, "{record}");
         stderr(call("replay", &experiment, Some(crash)), 1);
     }
-    // The copied file next to the experiment is never touched.
     assert_eq!(fs::read_to_string(workspace.0.join("base.env")).unwrap(), "APP_MODE=dev\nAPP_LEVEL=info\n");
 }
 
 #[test]
-fn envfile_preserves_catalog_order_and_rejects_a_missing_saved_case_before_running() {
+fn envfile_replay_checks_the_saved_base_and_keeps_legacy_selection() {
+    use sha2::{Digest, Sha256};
+
     let workspace = Workspace::new();
     let first_source = workspace.0.join("first-source.env");
     let second_source = workspace.0.join("second-source.env");
     fs::write(&first_source, "FIRST=base\n").unwrap();
     fs::write(&second_source, "SECOND=base\n").unwrap();
     let observations = workspace.0.join("observations.txt");
+    let target_starts = workspace.0.join("target-starts.txt");
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    workspace.write("openapi.yaml", &json!({"openapi": "3.1.0", "paths": {}}));
+    let target_script = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+
+class Ready(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+with HTTPServer(("127.0.0.1", int(sys.argv[1])), Ready) as server:
+    with open(sys.argv[2], "a") as starts:
+        starts.write("started\n")
+    server.serve_forever()
+"#;
     let script = r#"
 from pathlib import Path
 import sys
@@ -2637,7 +2798,13 @@ with open(sys.argv[1], "a") as observations:
         "experiment": {
             "name": "envfile-order",
             "max_cases": 4,
-            "protocols": {},
+            "protocols": {"http": {
+                "base_url": format!("http://127.0.0.1:{port}"), "openapi": "openapi.yaml"
+            }},
+            "target": {
+                "command": ["python3", "-I", "-c", target_script, "${target.port}", target_starts],
+                "ready": {"timeout_ms": 3000}
+            },
             "steps": [{
                 "id": "app",
                 "protocol": "cli",
@@ -2658,35 +2825,63 @@ with open(sys.argv[1], "a") as observations:
     let output = stderr(call("run", &experiment, None), 1);
     let run_file = record_path(&output, "Run record: ");
     let cases = run_file.parent().unwrap().join("cases");
-    let mut saved = read_json(&cases.join("0001.json"));
     let records = [
-        saved.clone(),
+        read_json(&cases.join("0001.json")),
         read_json(&cases.join("0002.json")),
         read_json(&cases.join("0003.json")),
     ];
-    let names = records.each_ref().map(|record| {
-        assert_eq!(record["artifact_version"], 7);
-        record["regression_plan"]["envfile"]["name"].as_str().unwrap()
-    });
-    assert_eq!(names, ["duplicate_same", "no_equals", "duplicate_same"]);
-    assert_eq!(fs::read_to_string(&observations).unwrap(), "1 1\n0 1\n0 1\n0 1\n");
+    for (record, (file, name, bytes)) in records.iter().zip([
+        ("first.env", "duplicate_same", "FIRST=base\n"),
+        ("first.env", "no_equals", "FIRST=base\n"),
+        ("second.env", "duplicate_same", "SECOND=base\n"),
+    ]) {
+        assert_eq!(record["artifact_version"], 8);
+        let reference = &record["regression_plan"]["envfile"];
+        assert_eq!(reference["file"], file);
+        assert_eq!(reference["name"], name);
+        assert_eq!(reference["base_sha256"], format!("{:x}", Sha256::digest(bytes)));
+    }
+    assert_eq!(fs::read_to_string(&observations).unwrap(), "1 1\n0 1\n0 1\n1 0\n");
 
-    stderr(call("replay", &experiment, Some(&cases.join("0003.json"))), 1);
+    let second_case = cases.join("0003.json");
+    for path in [cases.join("0001.json"), second_case.clone()] {
+        let output = stderr(call("replay", &experiment, Some(&path)), 1);
+        assert!(!output.contains("unverified"), "{output}");
+    }
+
+    let mut legacy = records[2].clone();
+    legacy["artifact_version"] = json!(7);
+    let reference = legacy["regression_plan"]["envfile"].as_object_mut().unwrap();
+    reference.remove("file");
+    reference.remove("base_sha256");
+    let legacy_record = workspace.write("legacy.json", &legacy);
+    let legacy_output = stderr(call("replay", &experiment, Some(&legacy_record)), 1);
+    let warning = legacy_output.find("Original envfile base is unverified").unwrap();
+    assert!(warning < legacy_output.find("Target ready:").unwrap(), "{legacy_output}");
     let ran = fs::read_to_string(&observations).unwrap();
-    assert_eq!(ran, "1 1\n0 1\n0 1\n0 1\n0 1\n");
+    assert_eq!(ran, "1 1\n0 1\n0 1\n1 0\n0 1\n1 0\n0 1\n");
+    let starts = fs::read_to_string(&target_starts).unwrap();
+    assert_eq!(starts.lines().count(), 4);
 
+    let mut saved = records[0].clone();
     saved["regression_plan"]["envfile"]["name"] = json!("missing");
     let unknown = workspace.write("missing-case.json", &saved);
     let output = stderr(call("replay", &experiment, Some(&unknown)), 2);
-    assert!(output.contains("step 'app' no longer runs envfile case 'missing'"), "{output}");
+    assert!(output.contains("step 'app' no longer runs envfile case 'missing' for file 'first.env'"), "{output}");
+
+    fs::write(&second_source, "SECOND=base\n# changed\n").unwrap();
+    let output = stderr(call("replay", &experiment, Some(&second_case)), 2);
+    assert!(output.contains("envfile base for file 'second.env' in step 'app' changed"), "{output}");
     assert_eq!(fs::read_to_string(&observations).unwrap(), ran);
+    assert_eq!(fs::read_to_string(&target_starts).unwrap(), starts);
+
+    fs::write(&second_source, "SECOND=base\n").unwrap();
+    stderr(call("replay", &experiment, Some(&second_case)), 1);
+    assert_eq!(fs::read_to_string(&observations).unwrap(), format!("{ran}1 0\n"));
     assert_eq!(fs::read_to_string(&first_source).unwrap(), "FIRST=base\n");
     assert_eq!(fs::read_to_string(&second_source).unwrap(), "SECOND=base\n");
 }
 
-/// A small service for `service` steps: it validates a few variables the
-/// way a real one would (and gets some wrong on purpose), then serves
-/// `/ready` on `PORT`.
 const ENV_SERVICE: &str = r#"
 import os, sys, http.server
 if os.path.exists(".env"):
@@ -2724,7 +2919,6 @@ fn service_steps_start_with_spec_violations_and_judge_the_refusal() {
         "command":["/usr/bin/env", "python3", "-I", "service.py"],
         "env_file":"./.env",
         "env":{"PORT": port.to_string(), "PATH": "/usr/bin:/bin", "API_TOKEN": "literal-token-value"},
-        // `{from, to}` copies under another name: the service needs data.txt.
         "workdir":{"copy":["service.py", {"from":"data-source.txt", "to":"data.txt"}]},
         "service":{"ready":{"url": format!("http://127.0.0.1:{port}/ready"), "timeout_ms": 3000}},
         "cases":{"mutators":[{"use":"envar", "mode":"spec", "spec":"./app.spec.yaml"}]},
@@ -2732,45 +2926,36 @@ fn service_steps_start_with_spec_violations_and_judge_the_refusal() {
     }]), json!({}));
     let mut document = read_json(&experiment);
     document["experiment"]["hidden"] = json!(["SECRET", "API_TOKEN"]);
-    // Only cli steps, no OpenAPI: records carry no fingerprints and must replay.
     document["experiment"].as_object_mut().unwrap().remove("adapters");
     document["experiment"]["protocols"] = json!({});
     fs::write(&experiment, document.to_string()).unwrap();
     stderr(call("validate", &experiment, None), 0);
     let text = stderr(call("run", &experiment, None), 1);
 
-    // The spec rule is one `for` line, not one line per variable; the YAML
-    // values are shown (hidden ones redacted) and the .env ones counted.
     assert!(text.contains("for VAR in 4 variables, one per case (21 cases):\n  VAR={{spec}}"), "{text}");
     assert!(!text.contains("MODE={{spec}}"), "{text}");
     assert!(text.contains(&format!("PORT=\"{port}\"")) && text.contains("(+5 variables from ./.env)"), "{text}");
     assert!(text.contains("API_TOKEN=\"[hidden]\"") && !text.contains("literal-token-value"), "{text}");
-    // The baseline started and was stopped.
     let run = read_json(&record_path(&text, "Run record: "));
     assert!(run["baseline_case"]["step_results"][0]["oracle_verdicts"][0]["verdict"] == "pass", "{run}");
-    // One finding per broken promise; MODE is handled correctly.
     for expected in [
         "startup:refuses · serve · LEVEL=other_word · started (ready)",
         "startup:refuses · serve · TOKEN=other_word · exited 1, echoing the value",
         "startup:refuses · serve · PORT_HINT=empty · exited 101 (panic or signal)",
-        // Without an optional variable the default must work.
         "startup:defaults · serve · TOKEN unset · exited 1 without TOKEN, which has a default: bad TOKEN",
         "startup:defaults · serve · PORT_HINT unset · exited 101 (panic or signal) without PORT_HINT",
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
-    // MODE is required and refused by name when missing; LEVEL starts with its default.
     assert!(!text.contains("· MODE") && !text.contains("LEVEL unset"), "{text}");
     assert!(!text.contains("super-secret-value"), "{text}");
-    // Each case ran in its own temporary directory, now gone.
     assert!(!workspace.0.join("touched").exists());
 
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(crashes.len(), 11, "{crashes:?}"); // 5 LEVEL, 3 TOKEN, 3 PORT_HINT
-    // Bytes that are not UTF-8: echoed by their readable prefix, accepted where unchecked.
+    assert_eq!(crashes.len(), 11, "{crashes:?}");
     for expected in ["TOKEN=non_unicode · exited 1, echoing the value", "PORT_HINT=non_unicode · started (ready)"] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
@@ -2781,4 +2966,391 @@ fn service_steps_start_with_spec_violations_and_judge_the_refusal() {
         let replay = stderr(call("replay", &experiment, Some(crash)), 1);
         assert!(replay.contains("Replayed case:"), "{replay}");
     }
+}
+
+const CONFIG_APP: &str = r##"
+import json, sys, time
+try:
+    config = json.load(open("config.json"))
+except ValueError:
+    print("config.json: invalid JSON", file=sys.stderr); sys.exit(1)
+with open(sys.argv[1], "a") as seen:
+    print(json.dumps(config, sort_keys=True), file=seen)
+limit, name = config.get("limit"), config.get("name")
+if isinstance(name, list):
+    time.sleep(30)                                   # hangs
+if type(limit) is int and limit < 0:
+    sys.exit(101)                                    # a panic
+if type(limit) is not int or type(name) is not str:
+    print("config.json: bad limit or name", file=sys.stderr); sys.exit(1)
+"##;
+
+fn json_file_experiment(workspace: &Workspace, mutators: Value, exploration: Value) -> (PathBuf, PathBuf) {
+    fs::write(workspace.0.join("app.py"), CONFIG_APP).unwrap();
+    fs::write(workspace.0.join("base.json"), "{\"name\": \"app\", \"limit\": 5, \"items\": [1, 2]}\n").unwrap();
+    let seen = workspace.0.join("seen.txt");
+    let experiment = workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "json-file", "max_cases": 40, "exploration": exploration,
+            "protocols": {"cli": {"timeout_ms": 1500}},
+            "steps": [{
+                "id": "app", "protocol": "cli", "print": true, "debug": {"auto": 1},
+                "command": ["/usr/bin/env", "python3", "-I", "app.py", seen],
+                "env": {"PATH": "/usr/bin:/bin"},
+                "workdir": {"copy": ["app.py", {"from": "base.json", "to": "config.json"}]},
+                "cases": {"mutators": mutators},
+                "oracles": [{"id": "base-runs", "use": "assert", "select": "process.exit_code", "expect": {"one_of": [0, 1]}}]
+            }]
+        }
+    }));
+    (experiment, seen)
+}
+
+#[test]
+fn json_file_mutations_change_one_field_per_case_and_judge_how_the_program_ends() {
+    let workspace = Workspace::new();
+    let (experiment, seen) = json_file_experiment(&workspace, json!([
+        {"use": "json", "file": "config.json", "fields": ["limit", "name"], "mode": "schema"},
+        {"use": "json", "file": "config.json", "fields": ["items.1"], "values": [7]}
+    ]), json!({"strategy": "enumerate"}));
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+
+    assert!(text.contains("config.json: {limit, name}={{schema}}   (one field per case)"), "{text}");
+    assert!(text.contains("config.json: items.1={{edge_cases}}   (plus 1 custom values)"), "{text}");
+    assert!(
+        text.lines().any(|line| line.starts_with("config.json: ") && line.contains("   (was: ")),
+        "{text}"
+    );
+    for expected in [
+        "file:handled · app · config.json:limit=negative_one · exited 101 (panic or signal)",
+        "file:handled · app · config.json:name=wrong_type_array · did not exit before the timeout",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(text.contains("rule base-runs: fail; expected 0 or 1, observed 101"), "{text}");
+    assert!(text.contains("rule file:handled: fail; expected a clean end, accepting or refusing the file"), "{text}");
+    assert!(text.contains("Findings: 3"), "{text}");
+    let lines: Vec<Value> = fs::read_to_string(&seen).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines[0], json!({"name": "app", "limit": 5, "items": [1, 2]}));
+    assert!(lines.contains(&json!({"name": "app", "limit": 5, "items": [1, 7]})), "{lines:?}");
+    assert!(lines.contains(&json!({"name": "app", "items": [1, 2]})), "{lines:?}");
+    assert_eq!(lines.len(), 1 + 9 + 6 + 6, "{lines:?}");
+
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(crashes.len(), 2, "{crashes:?}");
+    for crash in &crashes {
+        stderr(call("replay", &experiment, Some(crash)), 1);
+    }
+    assert_eq!(fs::read_to_string(workspace.0.join("base.json")).unwrap(), "{\"name\": \"app\", \"limit\": 5, \"items\": [1, 2]}\n");
+
+    fs::write(workspace.0.join("base.json"), "{\"name\": \"app\", \"limit\": 6, \"items\": [1, 2]}\n").unwrap();
+    let crash = crashes.iter().find(|crash| fs::read_to_string(crash).unwrap().contains("negative_one")).unwrap();
+    assert!(stderr(call("replay", &experiment, Some(crash)), 2).contains("the source of config.json in step 'app' changed"));
+}
+
+#[test]
+fn body_edits_on_a_file_replay_from_the_seed_and_skip_the_step_oracles() {
+    let workspace = Workspace::new();
+    let (experiment, seen) = json_file_experiment(&workspace, json!([
+        {"use": "body", "file": "config.json", "mode": "raw", "edits": {"max": 3}}
+    ]), json!({"strategy": "fuzz", "duration_s": 60, "max_execs": 40, "seed": 3}));
+    let app = CONFIG_APP.replace("try:\n    config", "if \"\\\\\" in open(\"config.json\").read():\n    sys.exit(101)\ntry:\n    config");
+    fs::write(workspace.0.join("app.py"), app).unwrap();
+    let mut document = read_json(&experiment);
+    document["experiment"]["steps"][0]["oracles"] = json!([{"id": "base-runs", "use": "assert", "select": "process.exit_code", "expect": {"equals": 0}}]);
+    fs::write(&experiment, document.to_string()).unwrap();
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+
+    assert!(text.contains("config.json: {{body raw}}   (random edits, 1 to 3 per case)"), "{text}");
+    assert!(text.contains("file:handled · app · random case (seed 3, iteration"), "{text}");
+    assert!(!text.contains("rule base-runs: fail"), "{text}");
+    assert!(fs::read_to_string(&seen).unwrap().lines().count() < 41);
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(!crashes.is_empty());
+    for crash in &crashes {
+        stderr(call("replay", &experiment, Some(crash)), 1);
+    }
+}
+
+const TOKEN_APP: &str = r##"
+import json, sys
+try:
+    token = json.load(open("config.json"))["token"]
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+with open(sys.argv[1], "a") as seen:
+    print(token, file=seen)
+sys.exit(0 if token == "0123456789abcdef0123456789abcdef" else 1)
+"##;
+
+#[test]
+fn flips_change_exactly_that_many_characters_of_a_file_field() {
+    let workspace = Workspace::new();
+    let token = "0123456789abcdef0123456789abcdef";
+    fs::write(workspace.0.join("app.py"), TOKEN_APP).unwrap();
+    fs::write(workspace.0.join("base.json"), format!("{{\"token\": \"{token}\"}}\n")).unwrap();
+    let seen = workspace.0.join("seen.txt");
+    let experiment = workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "flips", "max_cases": 10,
+            "exploration": {"strategy": "fuzz", "duration_s": 60, "max_execs": 30, "seed": 5},
+            "protocols": {"cli": {"timeout_ms": 1500}},
+            "steps": [{
+                "id": "app", "protocol": "cli", "print": true,
+                "command": ["/usr/bin/env", "python3", "-I", "app.py", seen],
+                "env": {"PATH": "/usr/bin:/bin"},
+                "workdir": {"copy": ["app.py", {"from": "base.json", "to": "config.json"}]},
+                "cases": {"mutators": [
+                    {"use": "json", "file": "config.json", "fields": ["token"], "mode": "hex", "flips": 2, "expect": "refuses"},
+                    {"use": "body", "file": "config.json", "mode": "num", "flips": 1}
+                ]},
+                "oracles": [{"id": "base-accepts", "use": "assert", "select": "process.exit_code", "expect": {"equals": 0}}]
+            }]
+        }
+    }));
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 0);
+
+    assert!(text.contains("config.json: token={{hex}}   (replaces 2 characters of the original)"), "{text}");
+    assert!(text.contains("config.json: {{body num}}   (replaces 1 character per case)"), "{text}");
+    assert!(text.contains("Findings: 0"), "{text}");
+    let tokens: Vec<String> = fs::read_to_string(&seen).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(tokens[0], token);
+    let flipped: Vec<&String> = tokens.iter().filter(|seen| seen.as_str() != token).collect();
+    assert!(flipped.len() >= 5, "{tokens:?}");
+    for value in &flipped {
+        let differences = value.chars().zip(token.chars()).filter(|(new, old)| new != old).count();
+        assert_eq!(value.len(), token.len(), "{value}");
+        assert!(differences == 2 || differences == 1, "{value}");
+        assert!(value.chars().all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character)), "{value}");
+    }
+    assert_eq!(fs::read_to_string(workspace.0.join("base.json")).unwrap(), format!("{{\"token\": \"{token}\"}}\n"));
+}
+
+#[test]
+fn flips_are_checked() {
+    let workspace = Workspace::new();
+    fs::write(workspace.0.join("c.json"), "{\"a\": \"abc\"}").unwrap();
+    let cases = [
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "flips": 2}), "flips requires mode: alpha, alphanum, num, raw, hex or base64url"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "edge_cases", "flips": 2}), "flips requires mode"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "hex", "flips": 0}), "flips must be between 1 and 4096"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "hex", "flips": 2, "length": {"reference": 4}}), "flips keeps the original length"),
+        (json!({"use": "body", "file": "c.json", "flips": 2, "edits": {"max": 2}}), "use: body takes flips or edits, not both"),
+        (json!({"use": "envfile", "file": "c.json", "flips": 2}), "flips is an option of use: json, http, envar and body"),
+        (json!({"use": "envar", "variables": ["V"], "mode": "absent", "flips": 1}), "flips requires mode"),
+        (json!({"use": "envar", "variables": ["R"], "mode": "hex", "flips": 1}), "flips needs the literal value of 'R'"),
+    ];
+    for (mutator, expected) in cases {
+        let experiment = workspace.write("experiment.yaml", &json!({
+            "version": 1,
+            "experiment": {
+                "name": "flips-checks", "max_cases": 5, "protocols": {},
+                "exploration": {"strategy": "fuzz", "duration_s": 5, "max_execs": 5, "seed": 1},
+                "steps": [{
+                    "id": "s", "protocol": "cli", "command": ["/bin/true"], "env": {"V": "x", "R": "${env.HOME}"},
+                    "workdir": {"copy": ["c.json"]},
+                    "cases": {"mutators": [mutator]}
+                }]
+            }
+        }));
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    fs::write(workspace.0.join("c.json"), "{\"a\": 5}").unwrap();
+    let experiment = workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "flips-checks", "max_cases": 5, "protocols": {},
+            "exploration": {"strategy": "fuzz", "duration_s": 5, "max_execs": 5, "seed": 1},
+            "steps": [{
+                "id": "s", "protocol": "cli", "command": ["/bin/true"], "workdir": {"copy": ["c.json"]},
+                "cases": {"mutators": [{"use": "json", "file": "c.json", "fields": ["a"], "mode": "num", "flips": 1}]}
+            }]
+        }
+    }));
+    assert!(stderr(call("validate", &experiment, None), 2).contains("field 'a' of c.json is not a string"));
+}
+
+#[test]
+fn json_and_body_files_in_cli_steps_are_checked() {
+    let workspace = Workspace::new();
+    fs::write(workspace.0.join("c.json"), "{\"a\": {\"b\": [1]}}").unwrap();
+    fs::write(workspace.0.join("bad.json"), "nope").unwrap();
+    let cases = [
+        (json!([{"use": "json", "fields": ["a"]}]), "requires 'file'"),
+        (json!([{"use": "json", "file": "other.json", "fields": ["a"]}]), "'other.json' must be a destination of workdir.copy"),
+        (json!([{"use": "json", "file": "a:b", "fields": ["a"]}]), "must not contain ':'"),
+        (json!([{"use": "json", "file": "c.json"}]), "requires 'fields'"),
+        (json!([{"use": "json", "file": "c.json", "fields": ["a.c"]}]), "field 'a.c' is not in c.json"),
+        (json!([{"use": "json", "file": "c.json", "fields": ["a.b.1"]}]), "field 'a.b.1' is not in c.json"),
+        (json!([{"use": "json", "file": "bad.json", "fields": ["a"]}]), "bad.json' is not JSON"),
+        (json!([{"use": "json", "file": "c.json", "fields": ["a"], "variables": ["V"]}]), "'variables' does not apply"),
+        (json!([{"use": "body"}]), "use: body in a cli step requires 'file'"),
+        (json!([{"use": "body", "file": "c.json"}, {"use": "body", "file": "c.json"}]), "at most one 'use: body'"),
+        (json!([{"use": "body", "file": "c.json"}]), "requires strategy: fuzz"),
+    ];
+    for (mutators, expected) in cases {
+        let experiment = workspace.write("experiment.yaml", &json!({
+            "version": 1,
+            "experiment": {
+                "name": "json-file-checks", "max_cases": 5, "protocols": {},
+                "steps": [{
+                    "id": "s", "protocol": "cli", "command": ["/bin/true"],
+                    "workdir": {"copy": ["c.json", "bad.json"]},
+                    "cases": {"mutators": mutators}
+                }]
+            }
+        }));
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let experiment = workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "json-file-checks", "max_cases": 5, "protocols": {},
+            "steps": [{
+                "id": "s", "protocol": "cli", "command": ["/bin/true"],
+                "workdir": {"copy": ["c.json"]},
+                "cases": {"mutators": [{"use": "json", "file": "c.json", "fields": ["a.b.0"], "mode": "schema"}]}
+            }]
+        }
+    }));
+    stderr(call("validate", &experiment, None), 0);
+}
+
+const VERIFY_APP: &str = r##"
+import hashlib, json, sys
+try:
+    data = json.load(open("data.json"))
+    payload, sig = data["payload"], data["sig"]
+    digest = hashlib.sha256(payload.strip().encode()).hexdigest()
+except Exception as error:
+    print(json.dumps({"error": type(error).__name__})); sys.exit(1)
+print(json.dumps({"valid": "ok" if digest == sig else "fail"}, indent=2))
+"##;
+
+const STRICT_CONFIG_APP: &str = r##"
+import json, sys
+config = json.load(open("config.json"))
+if config.get("workers") == 0:
+    sys.exit(101)
+mode = config.get("mode")
+if not (isinstance(mode, str) and (mode.startswith("dev") or mode == "prod")):
+    print("config.json: bad mode", file=sys.stderr); sys.exit(1)
+if type(config.get("workers")) is not int:
+    print("config.json: bad workers", file=sys.stderr); sys.exit(1)
+"##;
+
+fn file_expect_experiment(workspace: &Workspace, app: &str, source: &str, file: &str, mutators: Value) -> PathBuf {
+    fs::write(workspace.0.join("app.py"), app).unwrap();
+    fs::write(workspace.0.join("source.json"), source).unwrap();
+    workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "file-expect", "max_cases": 40, "protocols": {},
+            "steps": [{
+                "id": "app", "protocol": "cli", "print": true,
+                "command": ["/usr/bin/env", "python3", "-I", "app.py"],
+                "env": {"PATH": "/usr/bin:/bin"},
+                "workdir": {"copy": ["app.py", {"from": "source.json", "to": file}]},
+                "cases": {"mutators": mutators},
+                "oracles": [{"id": "base-ok", "use": "assert", "select": "process.stdout_json.valid", "expect": {"equals": "ok"}}]
+            }]
+        }
+    }))
+}
+
+#[test]
+fn a_file_expectation_judges_the_changed_cases_from_stdout_json() {
+    let workspace = Workspace::new();
+    let sig = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    let experiment = file_expect_experiment(&workspace, VERIFY_APP, &format!("{{\"payload\": \"hello\", \"sig\": \"{sig}\"}}"), "data.json", json!([
+        {"use": "json", "file": "data.json", "fields": ["payload"], "values": ["hello ", "other", 5],
+         "expect": {"when": {"select": "process.exit_code", "equals": 0}, "select": "process.stdout_json.valid", "equals": "fail", "kind": "security"}}
+    ]));
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+
+    assert!(text.contains("file:expect · app · data.json:payload=value 1 · ok →"), "{text}");
+    assert!(text.contains("rule file:expect: fail"), "{text}");
+    assert!(!text.contains("rule base-ok: fail"), "{text}");
+    assert!(text.contains("Findings: 1"), "{text}");
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    let record = read_json(&crashes[0]);
+    assert!(record.to_string().contains("\"security\"") || record.to_string().contains("Security"), "{record}");
+    stderr(call("replay", &experiment, Some(&crashes[0])), 1);
+}
+
+#[test]
+fn expect_refuses_wants_every_changed_file_refused() {
+    let workspace = Workspace::new();
+    let experiment = file_expect_experiment(&workspace, STRICT_CONFIG_APP, "{\"mode\": \"dev\", \"workers\": 4}", "config.json", json!([
+        {"use": "json", "file": "config.json", "fields": ["mode"], "values": ["devx", "prod2"], "expect": "refuses"},
+        {"use": "json", "file": "config.json", "fields": ["workers"], "values": [0, "4"]}
+    ]));
+    let mut document = read_json(&experiment);
+    document["experiment"]["steps"][0]["oracles"] = json!([{"id": "base-ok", "use": "assert", "select": "process.exit_code", "expect": {"equals": 0}}]);
+    fs::write(&experiment, document.to_string()).unwrap();
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+
+    for expected in [
+        "file:refuses · app · config.json:mode=value 1 · exited 0",
+        "file:handled · app · config.json:workers=value 1 · exited 101 (panic or signal)",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(!text.contains("mode=value 2 ·") && !text.contains("workers=value 2 ·"), "{text}");
+    assert!(text.contains("rule base-ok: fail; expected 0, observed 1"), "{text}");
+    assert!(text.contains("expected a refusal of the file"), "{text}");
+}
+
+#[test]
+fn file_expectations_are_checked() {
+    let workspace = Workspace::new();
+    fs::write(workspace.0.join("c.json"), "{\"a\": 1}").unwrap();
+    let json_with = |expect: Value| json!({"use": "json", "file": "c.json", "fields": ["a"], "expect": expect});
+    let cases = [
+        (json!([json_with(json!("maybe"))]), "expect: 'maybe' is unknown"),
+        (json!([json_with(json!({"select": "process.stdout_json.ok"}))]), "requires exactly one of equals"),
+        (json!([json_with(json!({"select": "response.status", "equals": 1}))]), "incompatible with protocol 'cli'"),
+        (json!([json_with(json!({"select": "process.exit_code", "equals": 1, "kind": "loud"}))]), "expect kind 'loud' is unknown"),
+        (json!([json_with(json!("refuses")), json_with(json!({"select": "process.exit_code", "equals": 1}))]), "field 'a' of c.json has a different 'expect' in more than one mutator"),
+        (json!([{"use": "envar", "variables": ["V"], "mode": "absent", "expect": "refuses"}]), "expect is an option of use: json and body with file"),
+    ];
+    for (mutators, expected) in cases {
+        let experiment = workspace.write("experiment.yaml", &json!({
+            "version": 1,
+            "experiment": {
+                "name": "file-expect-checks", "max_cases": 5, "protocols": {},
+                "steps": [{
+                    "id": "s", "protocol": "cli", "command": ["/bin/true"], "env": {"V": "x"},
+                    "workdir": {"copy": ["c.json"]},
+                    "cases": {"mutators": mutators}
+                }]
+            }
+        }));
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+
+    let same = json!({"select": "process.exit_code", "equals": 1});
+    let experiment = workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "file-expect-checks", "max_cases": 5, "protocols": {},
+            "steps": [{
+                "id": "s", "protocol": "cli", "command": ["/bin/true"],
+                "workdir": {"copy": ["c.json"]},
+                "cases": {"mutators": [json_with(same.clone()), json_with(same)]}
+            }]
+        }
+    }));
+    stderr(call("validate", &experiment, None), 0);
 }

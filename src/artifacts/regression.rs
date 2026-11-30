@@ -1,5 +1,3 @@
-//! Project evaluated workflows to the redacted artifact consumed by storage and the terminal.
-
 use super::{CaseRecord, StepResultRecord, VerdictRecord};
 use crate::adapters::cli::ProcessDiagnostic;
 use crate::evaluation::case::EvaluatedCase;
@@ -56,6 +54,7 @@ pub(crate) fn regression_record<'a>(
                     "response_limit"
                 }
                 StepOutcome::Completed => "completed",
+                StepOutcome::DeadlineExpired => "deadline_expired",
                 StepOutcome::Skipped { .. } => "skipped (required output unavailable)",
                 StepOutcome::TransportError { .. } => "transport_error",
                 StepOutcome::InputError { .. } => "input_error",
@@ -133,6 +132,12 @@ pub(crate) fn regression_record<'a>(
                                         }
                                         ExpectCondition::StartsWithDefault => {
                                             "a start with the documented default (ready, or exit 0 without service)".into()
+                                        }
+                                        ExpectCondition::RefusesFile => {
+                                            "a refusal of the file: not ready, a non-zero exit, without a panic, a signal or a hang".into()
+                                        }
+                                        ExpectCondition::EndsCleanly => {
+                                            "a clean end, accepting or refusing the file, without a panic, a signal or a hang".into()
                                         }
                                         ExpectCondition::Handled => {
                                             "an answer without a 5xx, or a closed connection, before the timeout".into()
@@ -261,7 +266,6 @@ fn body_path_starts_with(longer: &[JsonPathSegment], prefix: &[JsonPathSegment])
     longer.len() >= prefix.len() && longer.iter().zip(prefix).all(|(a, b)| a == b)
 }
 
-/// `declared status (200, 404), no 5xx, valid JSON`.
 fn openapi_expectation(declared: &[u16]) -> String {
     let statuses = if declared.is_empty() || declared.contains(&0) {
         "any status".to_string()

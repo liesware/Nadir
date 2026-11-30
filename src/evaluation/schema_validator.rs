@@ -1,10 +1,7 @@
-//! Prepared response checks indexed by OpenAPI operation and HTTP status.
-
 use std::collections::HashMap;
 
 pub use crate::formats::json::{SchemaValidationError, SchemaValidator};
 
-/// One entry per declared exact status of an operation using the schema oracle.
 pub type SchemaValidatorCache = HashMap<String, HashMap<u16, ResponseCheck>>;
 
 #[derive(Debug)]

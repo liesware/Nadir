@@ -1,5 +1,3 @@
-//! Payload formats used by Nadir protocols.
-
 pub(crate) mod json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

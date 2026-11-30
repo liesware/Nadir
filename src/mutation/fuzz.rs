@@ -1,17 +1,3 @@
-//! Random case generation for `strategy: fuzz`.
-//!
-//! # Design notes
-//!
-//! **Chosen:** every random case is a pure function of
-//! `(experiment, contract, seed, iteration)`. There is no corpus or feedback
-//! between cases (no coverage), so a saved case is replayed by regenerating
-//! it from its seed and iteration instead of storing request values.
-//!
-//! A case mutates one to three fields of a single step. Each value is drawn
-//! from the field's catalog (including `mode: schema` values and custom
-//! `values`), from text mutations of the baseline value, or from extreme JSON
-//! values of any type.
-
 use serde_json::Value;
 
 use super::{
@@ -19,7 +5,7 @@ use super::{
     enumerate_values_for_descriptor, InputKind, PartDescriptor,
 };
 use crate::adapters::http::contract::ResolvedContract;
-use crate::experiment::types::{Experiment, JsonExample, JsonMutatorMode, ReplacementValue};
+use crate::experiment::types::{Experiment, JsonExample, ValueMode, ReplacementValue};
 use super::text::Alphabet;
 
 #[derive(Debug, Clone)]
@@ -45,13 +31,9 @@ impl KeyRenameCase {
     }
 }
 
-/// Most fields one random case changes.
 const MAX_FIELDS_PER_CASE: usize = 3;
-/// Longest string a text mutation produces.
 const MAX_TEXT_LENGTH: usize = 100_000;
 
-/// Tokens inserted by text mutations: injection syntax, encodings, and
-/// boundary numbers that commonly break parsers and validators.
 const TOKENS: &[&str] = &[
     "'", "\"", "\\", "`", "%s%s%s", "%n", "%00", "{{7*7}}", "${7*7}", "<script>",
     "</script>", "../../", "..\\..\\", "\0", "\r\n", "' OR '1'='1", "\"; --", "null",
@@ -59,38 +41,27 @@ const TOKENS: &[&str] = &[
     "[]", "{}", "😀", "\u{202e}", "\u{feff}", "测试",
 ];
 
-/// Characters a text mutation substitutes into the value.
 const CHARACTERS: &[char] = &[
     '\'', '"', '\\', '\0', '\n', '\r', '\t', '<', '>', '&', '%', '$', '{', '}', '/', ';',
     '\u{202e}', '\u{feff}', '\u{7f}', 'é', '测', '😀',
 ];
 
-/// One random case: replacements for fields of a single step.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuzzCase {
     pub step_id: String,
-    /// `(canonical selector, value)` pairs in descriptor order.
     pub replacements: Vec<(String, ReplacementValue)>,
-    /// A change to the whole JSON body: a key rename or `use: body` edits.
     pub key_rename: Option<KeyRenameCase>,
 }
 
 impl FuzzCase {
-    /// Whether this case breaks the body text (`use: body`).
     pub(crate) fn edits_body(&self) -> bool {
         self.key_rename.as_ref().is_some_and(|change| matches!(change.action, JsonExample::Edits { .. }))
     }
 }
 
-/// How a random case is built from `(seed, iteration)`. Saved cases record
-/// it, so `replay` regenerates them exactly even after the rule changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneratorVersion {
-    /// One to three descriptors; a part with several mutators counts once
-    /// per mutator.
     V1,
-    /// How many parts (1 to all distinct parts, or `max_fields`), then which
-    /// ones, then which of a part's mutators.
     V2,
 }
 
@@ -113,8 +84,6 @@ impl GeneratorVersion {
     }
 }
 
-/// Generate random case `iteration` for `seed` with the current rule.
-/// Returns `None` when the experiment declares no mutable fields.
 pub fn generate_case(
     experiment: &Experiment,
     contract: Option<&ResolvedContract>,
@@ -140,7 +109,6 @@ pub(crate) fn generate_case_with(
     }
 }
 
-/// A key rename case: one property renamed, nothing else.
 fn rename_case(rng: &mut Rng, step: &crate::experiment::types::Step, key: &KeyMutator) -> FuzzCase {
     let destination = loop {
         let length = 4 + rng.below(21);
@@ -159,9 +127,6 @@ fn rename_case(rng: &mut Rng, step: &crate::experiment::types::Step, key: &KeyMu
     }
 }
 
-/// The current rule: choose how many distinct parts of one step to change
-/// (1 to all, capped by `max_fields`), then which ones (uniformly), then
-/// which mutator each part uses.
 fn generate_v2(
     experiment: &Experiment,
     baseline_value: impl Fn(&crate::experiment::types::Step, &str) -> Option<ReplacementValue>,
@@ -173,15 +138,14 @@ fn generate_v2(
     let keys: Vec<_> = experiment.steps.iter()
         .flat_map(|step| step.key_mutators.iter().map(move |key| (step, key)))
         .collect();
-    // `use: body`: a unit of its own, like a key rename. Without one the
-    // draws below are unchanged, so cases saved before still replay.
     let bodies: Vec<_> = experiment.steps.iter()
         .flat_map(|step| step.mutators.iter().filter_map(move |mutator| match mutator {
-            crate::experiment::types::MutatorDecl::Body { alphabet, max_edits } => Some((step, *alphabet, *max_edits)),
+            crate::experiment::types::MutatorDecl::Body { alphabet, plan, file } => {
+                Some((step, *alphabet, *plan, file.as_ref().map(|file| file.base.as_str())))
+            }
             _ => None,
         }))
         .collect();
-    // A part is one request location; it lists one descriptor per mutator.
     let mut parts: Vec<Vec<usize>> = Vec::new();
     for (index, descriptor) in descriptors.iter().enumerate() {
         let same = parts.iter_mut().find(|part| {
@@ -197,15 +161,23 @@ fn generate_v2(
         return None;
     }
     let mut rng = Rng::for_case(seed, iteration);
-    // The first unit only decides the step (or a rename or body case).
     let first = rng.below(parts.len() + keys.len() + bodies.len());
     if let Some(index) = first.checked_sub(parts.len() + keys.len()) {
-        let (step, alphabet, max_edits) = bodies[index];
+        let (step, alphabet, plan, file) = bodies[index];
+        let mut edits = super::body::generate(&mut rng, alphabet, plan);
+        if let Some(base) = file {
+            for _ in 0..16 {
+                if super::body::apply(base, &edits) != base {
+                    break;
+                }
+                edits = super::body::generate(&mut rng, alphabet, plan);
+            }
+        }
         return Some(FuzzCase {
             step_id: step.id.clone(),
             replacements: Vec::new(),
             key_rename: Some(KeyRenameCase {
-                action: JsonExample::Edits { edits: super::body::generate(&mut rng, alphabet, max_edits) },
+                action: JsonExample::Edits { edits },
                 expect_status: None,
             }),
         });
@@ -220,7 +192,6 @@ fn generate_v2(
         .collect();
     let limit = max_fields.map_or(candidates.len(), |max| candidates.len().min(usize::from(max).max(1)));
     let count = 1 + rng.below(limit);
-    // Partial Fisher–Yates: `count` distinct parts, each equally likely.
     for slot in 0..count {
         let pick = slot + rng.below(candidates.len() - slot);
         candidates.swap(slot, pick);
@@ -239,17 +210,21 @@ fn generate_v2(
             let index = parts[part][rng.below(parts[part].len())];
             let descriptor = &descriptors[index];
             let catalog = enumerate_values_for_descriptor(step, descriptor);
-            let value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
+            let mut value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
+            if crate::experiment::types::parse_file_selector(&descriptor.canonical_selector).is_some() {
+                for _ in 0..16 {
+                    if baseline.get(&index) != Some(&value) {
+                        break;
+                    }
+                    value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
+                }
+            }
             (descriptor.canonical_selector.clone(), sendable_path(descriptor, value, max_path_chars))
         })
         .collect();
     Some(FuzzCase { step_id, replacements, key_rename: None })
 }
 
-/// A random path value cut to `max` characters (`protocols.http.max_path_chars`,
-/// 4096 by default: percent-encoded, a character takes at most 12 bytes, so
-/// the URL stays under the 65 534 bytes the HTTP client accepts). Cutting it
-/// uses no random draws: other cases are unchanged.
 fn sendable_path(descriptor: &PartDescriptor, value: ReplacementValue, max: usize) -> ReplacementValue {
     match value {
         ReplacementValue::JsonString(text)
@@ -261,7 +236,6 @@ fn sendable_path(descriptor: &PartDescriptor, value: ReplacementValue, max: usiz
     }
 }
 
-/// The first rule, kept to regenerate cases saved before `V2`. Do not change.
 fn generate_v1(
     experiment: &Experiment,
     baseline_value: impl Fn(&crate::experiment::types::Step, &str) -> Option<ReplacementValue>,
@@ -348,7 +322,6 @@ fn random_value(
     tokens: &[String],
 ) -> ReplacementValue {
     let header = descriptor.input_kind == InputKind::HeaderField;
-    // Header values travel as header text; body and path values as strings.
     let text_value = |text: String| {
         if header {
             ReplacementValue::HeaderAscii(text)
@@ -356,38 +329,16 @@ fn random_value(
             ReplacementValue::JsonString(text)
         }
     };
-    if descriptor.mutation_mode == Some(JsonMutatorMode::Absent) {
+    if descriptor.mutation_mode == Some(ValueMode::Absent) {
         return ReplacementValue::Absent;
     }
-    if let Some(JsonMutatorMode::Env(mode)) = descriptor.mutation_mode {
-        return ReplacementValue::JsonString(envar_value(rng, mode));
-    }
-    if let Some(JsonMutatorMode::Text(generator)) = descriptor.mutation_mode {
-        return text_value(generator.generate(rng, ""));
-    }
-    if descriptor.mutation_mode == Some(JsonMutatorMode::Alphanumeric) {
-        const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-        const MAX_LENGTH: usize = 256;
-        let baseline_length = match baseline {
-            Some(ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text)) => {
-                text.len().min(MAX_LENGTH)
-            }
-            _ => 0,
+    if let Some(ValueMode::Text(generator)) = descriptor.mutation_mode {
+        let baseline_text = match baseline {
+            Some(ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text)) => Some(text.as_str()),
+            _ => None,
         };
-        let length = match rng.below(8) {
-            0 => 0,
-            1 => baseline_length.saturating_sub(1),
-            2 => baseline_length,
-            3 => (baseline_length + 1).min(MAX_LENGTH),
-            4 => MAX_LENGTH,
-            _ => rng.below(MAX_LENGTH + 1),
-        };
-        let text = (0..length)
-            .map(|_| char::from(ALPHABET[rng.below(ALPHABET.len())]))
-            .collect();
-        return text_value(text);
+        return text_value(generator.generate(rng, "", baseline_text));
     }
-    // Header and path values are text: no random JSON for them.
     let textual = descriptor.input_kind != InputKind::JsonField;
     let texts: Vec<&str> = catalog
         .iter()
@@ -420,35 +371,12 @@ fn random_value(
         }
     };
     if header {
-        // Header values cannot carry control characters; non-ASCII travels
-        // as UTF-8 bytes.
         text_value(text.chars().filter(|character| crate::mutation::text::header_safe(*character)).collect())
     } else {
         text_value(text)
     }
 }
 
-/// A random environment value of 1 to 64 characters from the mode's alphabet
-/// (`raw`: any character but NUL).
-fn envar_value(rng: &mut Rng, mode: crate::experiment::types::EnvarMode) -> String {
-    use crate::experiment::types::EnvarMode;
-    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    const ALPHANUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    const DIGITS: &[u8] = b"0123456789";
-    let alphabet = match mode {
-        EnvarMode::Alpha => ALPHA,
-        EnvarMode::Alphanum => ALPHANUM,
-        EnvarMode::Num => DIGITS,
-        EnvarMode::Raw => {
-            let length = 1 + rng.below(64);
-            return (0..length).map(|_| crate::mutation::text::Alphabet::EnvRaw.pick(rng)).collect();
-        }
-    };
-    let length = 1 + rng.below(64);
-    (0..length).map(|_| char::from(alphabet[rng.below(alphabet.len())])).collect()
-}
-
-/// Apply one to four random edits to `text`.
 fn mutate_text(rng: &mut Rng, text: String, tokens: &[String]) -> String {
     let mut chars: Vec<char> = text.chars().collect();
     for _ in 0..1 + rng.below(4) {
@@ -487,7 +415,6 @@ fn mutate_text(rng: &mut Rng, text: String, tokens: &[String]) -> String {
     chars.into_iter().collect()
 }
 
-/// A JSON value of a random type, nesting at most `depth` levels.
 fn random_json(rng: &mut Rng, depth: u32) -> Value {
     let kinds = if depth == 0 { 5 } else { 7 };
     match rng.below(kinds) {
@@ -516,7 +443,6 @@ fn random_json(rng: &mut Rng, depth: u32) -> Value {
     }
 }
 
-/// SplitMix64: small, fast, and identical on every platform.
 pub(crate) struct Rng(u64);
 
 impl Rng {
@@ -534,7 +460,6 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// A number in `0..n`; `n` must be positive.
     pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
@@ -551,6 +476,56 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn generated_values_digest(modes: Vec<(InputKind, ValueMode)>) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        for (kind, mode) in modes {
+            let descriptor = PartDescriptor {
+                step_id: "s".into(),
+                canonical_selector: "x".into(),
+                input_kind: kind,
+                representation: crate::mutation::ValueRepresentation::JsonString,
+                mutation_mode: Some(mode),
+                mutator_index: None,
+            };
+            for baseline in [None, Some(ReplacementValue::JsonString("hello world".into()))] {
+                for iteration in 0..64 {
+                    let mut rng = Rng::for_case(7, iteration);
+                    let value = random_value(&mut rng, &descriptor, &[], baseline.as_ref(), &[]);
+                    hasher.update(format!("{value:?}\n").as_bytes());
+                }
+            }
+        }
+        hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn generated_values_stay_stable_for_replay() {
+        use crate::mutation::text::{TextGenerator, TextLength};
+        let near = ValueMode::Text(TextGenerator { alphabet: Alphabet::Alphanum, length: TextLength::NearBaseline });
+        let short = |alphabet| ValueMode::Text(TextGenerator { alphabet, length: TextLength::Short });
+        let bounds = |alphabet| ValueMode::Text(TextGenerator::bounded(alphabet, 3, 5, 12));
+        let cases = [
+            ("alphanum near baseline", vec![(InputKind::JsonField, near), (InputKind::HeaderField, near)], "b63bf0c5f5719bbbcbbdf6626137f9dde17298c5d6826d5b5f7bb2bfa29dbced"),
+            ("envar short", vec![
+                (InputKind::EnvVar, short(Alphabet::Alpha)),
+                (InputKind::EnvVar, short(Alphabet::Alphanum)),
+                (InputKind::EnvVar, short(Alphabet::Num)),
+                (InputKind::EnvVar, short(Alphabet::EnvRaw)),
+            ], "03a121b64679f33aa7f27cbcd5c9cbddaa5e007ed0b7785904e2c7fc46dedfbe"),
+            ("bounds", vec![
+                (InputKind::JsonField, bounds(Alphabet::Alpha)),
+                (InputKind::JsonField, bounds(Alphabet::Raw)),
+                (InputKind::HeaderField, bounds(Alphabet::HeaderRaw)),
+                (InputKind::EnvVar, bounds(Alphabet::EnvRaw)),
+                (InputKind::JsonField, bounds(Alphabet::Num)),
+            ], "9e9661ea70084d23bfa910a8597c156c37002dfb7cdb9a9562f9e177f63bea62"),
+        ];
+        for (name, modes, expected) in cases {
+            assert_eq!(generated_values_digest(modes), expected, "{name}");
+        }
+    }
 
     #[test]
     fn random_path_values_are_cut_to_a_sendable_length() {
@@ -579,8 +554,6 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    /// One step with three parts: `body.a` (two mutators), `body.b`, and
-    /// `header.X-K` (`absent` or a value, so its mutator shows in the case).
     fn three_parts(max_fields: &str) -> Experiment {
         let directory = std::env::temp_dir().join(format!("nadir-parts-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
@@ -648,11 +621,9 @@ experiment:
         for count in 1..=3 {
             assert!((share(by_count[count], runs as usize) - 1.0 / 3.0).abs() < 0.05, "{by_count:?}");
         }
-        // Each part enters (N+1)/(2N) = 2/3 of the cases.
         for part in by_part {
             assert!((share(part, runs as usize) - 2.0 / 3.0).abs() < 0.05, "{by_part:?}");
         }
-        // `header.X-K` picks either of its two mutators.
         assert!((share(absent, by_part[2]) - 0.5).abs() < 0.06, "{absent} of {}", by_part[2]);
     }
 
@@ -681,8 +652,6 @@ experiment:
         assert_eq!(GeneratorVersion::from_number(3), None);
     }
 
-    /// Cases saved before V2 regenerate exactly: fingerprints of 40 V1
-    /// cases per example, recorded before V2 existed.
     #[test]
     fn v1_cases_are_unchanged() {
         use sha2::{Digest, Sha256};
@@ -802,7 +771,7 @@ experiment:
             else {
                 panic!("expected one JSON mutator");
             };
-            *mode = JsonMutatorMode::Alphanumeric;
+            *mode = ValueMode::Text(crate::mutation::text::TextGenerator { alphabet: Alphabet::Alphanum, length: crate::mutation::text::TextLength::NearBaseline });
         }
 
         let mut lengths = std::collections::BTreeSet::new();

@@ -1,11 +1,3 @@
-//! Oracle evaluation: openapi conformance, assert, record_absent.
-//!
-//! # Design notes
-//!
-//! **Chosen:** each oracle type has a single `evaluate_*` function that
-//! returns a `Verdict`. No `Result<Verdict, Error>` — there is no oracle
-//! error, only `inconclusive`.
-
 use std::collections::HashMap;
 
 use crate::adapters::http::transport::HttpObservation;
@@ -21,9 +13,6 @@ pub mod schema_validator;
 
 use schema_validator::{ResponseCheck, SchemaValidatorCache};
 
-// ── Verdict ────────────────────────────────────────────────────────
-
-/// The result of evaluating one oracle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
@@ -32,42 +21,24 @@ pub enum Verdict {
     Inconclusive,
 }
 
-/// Category of a failed oracle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ViolationCategory {
-    /// Schema conformance failure.
     Conformance,
-    /// Security property violated.
     Security,
-    /// General assertion failure.
     Assertion,
-    /// The service answered with a 5xx status.
     ServerError,
-    /// The service neither answered nor closed the connection in time.
     Unresponsive,
-    /// A service started although a variable broke its specification.
     AcceptedInvalidConfig,
-    /// The process died from a panic or a signal.
     Crash,
 }
 
-// ── Oracle context ─────────────────────────────────────────────────
-
-/// Context provided to oracle evaluation functions.
 pub struct OracleContext<'a> {
-    /// The result of the current step.
     pub current_step: &'a StepResult,
-    /// Results of all previous steps in declaration order.
     pub previous_steps: &'a [StepResult],
     pub case_id: &'a str,
-    /// Flattened step outputs: key = "step_id.output_name".
     pub step_outputs: &'a HashMap<String, Value>,
-    /// The operation's internal method and path key, used to look up response schemas.
     pub operation_id: &'a str,
-    /// Status codes the operation documents (`0` is `default`); empty when unknown.
     pub declared_statuses: &'a [u16],
-    /// Pre-compiled schema validators for the run.
-    /// Key: `(operation key, status code)`.
     pub schema_cache: &'a SchemaValidatorCache,
 }
 
@@ -168,6 +139,8 @@ fn evaluate_rule(
             };
             let verdict = if pass {
                 Verdict::Pass
+            } else if oracle.kind == Some(crate::experiment::types::OracleKind::Security) {
+                Verdict::Fail { category: ViolationCategory::Security }
             } else {
                 Verdict::Fail {
                     category: ViolationCategory::Assertion,
@@ -192,10 +165,6 @@ fn evaluate_rule(
     }
 }
 
-/// Check the HTTP status range and syntax of a nonempty response declared as JSON.
-/// Basic conformance: no 5xx, a status the operation documents (any status
-/// when it has a `default` response or `declared` is empty), and a parsable
-/// body when the response says it is JSON.
 pub fn evaluate_openapi(observation: Option<&HttpObservation>, declared: &[u16]) -> Verdict {
     let Some(response) = observation.filter(|response| !response.truncated) else {
         return Verdict::Inconclusive;
@@ -226,7 +195,6 @@ pub fn evaluate_openapi(observation: Option<&HttpObservation>, declared: &[u16])
     }
 }
 
-/// Evaluate the response declared for the exact status code.
 pub fn evaluate_openapi_schema(
     observation: Option<&HttpObservation>,
     operation_id: &str,
@@ -350,8 +318,6 @@ pub(crate) fn resolve_observation_selector(
     }
 }
 
-// ── Tests ──────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,10 +392,8 @@ mod tests {
         assert_eq!(evaluate(503, &[]), server_error);
         assert_eq!(evaluate(418, &[200, 404]), conformance);
         assert_eq!(evaluate(404, &[200, 404]), Verdict::Pass);
-        // `default` (0) documents every status, but a 5xx is still an error.
         assert_eq!(evaluate(418, &[0, 200]), Verdict::Pass);
         assert_eq!(evaluate(500, &[0, 200]), server_error);
-        // Without contract information only the status range is checked.
         assert_eq!(evaluate(418, &[]), Verdict::Pass);
     }
 

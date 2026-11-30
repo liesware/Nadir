@@ -1,14 +1,5 @@
-//! Read a `.env` file into the base environment of a `protocol: cli` step.
-//!
-//! One `NAME=VALUE` per line, LF or CRLF, empty lines and full-line `#`
-//! comments. Spaces and tabs around names and values are removed. A value
-//! that starts with a quote ends at the matching quote and keeps its
-//! contents. No escapes and no interpolation: `${NAME}` stays literal. An
-//! optional leading `export ` is accepted. Duplicate names are errors.
-
 use std::path::Path;
 
-/// The file's assignments in order, or the first problem with its line.
 pub fn load(path: &Path) -> Result<Vec<(String, String)>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     parse(&text).map_err(|error| format!("{}: {error}", path.display()))

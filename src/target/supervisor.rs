@@ -1,40 +1,21 @@
-//! Managed target process: spawn, readiness polling, lifecycle, stderr
-//! capture, and SIGTERM/SIGKILL shutdown.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `ManagedTarget` owns the child process handle and a background
-//! reader thread for stderr capture. The stderr ring buffer is the last 64 KiB.
-//! `ManagedTarget::start()` spawns, `wait_ready()` polls a health endpoint,
-//! `stop()` sends SIGTERM → wait 2s → SIGKILL.
-//!
-//! The child stays in Nadir's process group, so Ctrl+C in a terminal reaches
-//! both. Commands should start the server directly (or `exec` it from a shell)
-//! so that SIGTERM reaches the process that owns the port.
-
-use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{self, Signal};
-use nix::unistd::Pid;
-
+use crate::execution::deadline::{time_left, write_until, Deadline};
 use crate::experiment::types::TargetConfig;
+use crate::target::process::{Capture, ProcessGroup, OUTPUT_GRACE, TERM_GRACE};
 
-/// Placeholder replaced by the target port in `command` and `env` values.
 pub const TARGET_PORT_REFERENCE: &str = "${target.port}";
 
-// ── Types ──────────────────────────────────────────────────────────
-
-/// Errors during target startup.
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
+    #[error("DeadlineExpired while starting the target")]
+    DeadlineExpired,
     #[error("failed to spawn process: {0}")]
     Spawn(std::io::Error),
     #[error("target not ready after {0:?}")]
@@ -45,7 +26,6 @@ pub enum StartupError {
     Io(#[from] std::io::Error),
 }
 
-/// Errors during target shutdown.
 #[derive(Debug, thiserror::Error)]
 pub enum StopError {
     #[error("failed to signal process: {0}")]
@@ -54,7 +34,6 @@ pub enum StopError {
     Wait(String),
 }
 
-/// Process status as observable by the monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessStatus {
     Running,
@@ -65,60 +44,14 @@ pub enum ProcessStatus {
     Unknown,
 }
 
-/// Ring buffer for stderr capture (64 KiB).
-const STDERR_RING_SIZE: usize = 64 * 1024;
-
-/// How long `stop()` waits for the stderr reader after the process ends.
-/// A grandchild that inherited the pipe can keep it open indefinitely.
-const STDERR_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
-
-struct RingBuffer {
-    buf: VecDeque<u8>,
-    cap: usize,
-}
-
-impl RingBuffer {
-    fn new(cap: usize) -> Self {
-        Self {
-            buf: VecDeque::with_capacity(cap),
-            cap,
-        }
-    }
-
-    fn write(&mut self, data: &[u8]) {
-        for &b in data {
-            if self.buf.len() >= self.cap {
-                self.buf.pop_front();
-            }
-            self.buf.push_back(b);
-        }
-    }
-
-    fn as_bytes(&self) -> Vec<u8> {
-        self.buf.iter().copied().collect()
-    }
-}
-
-// ── ManagedTarget ──────────────────────────────────────────────────
-
-/// A supervised target process.
 pub struct ManagedTarget {
-    child: Option<Child>,
+    process: ProcessGroup,
     pid: Option<u32>,
-    /// Exit status observed before the child handle was released.
-    exit_status: Option<ProcessStatus>,
-    stderr_ring: Arc<Mutex<RingBuffer>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    stderr: Capture,
     generation: u32,
 }
 
 impl ManagedTarget {
-    /// Start the target process from a `TargetConfig`.
-    ///
-    /// `${target.port}` in `command` and `env` values is replaced with `port`.
-    /// The process inherits Nadir's environment plus `config.env`. A relative
-    /// program path (one containing `/`) is resolved against `config.cwd`.
-    /// Stdout is discarded; stderr is captured in a ring buffer.
     pub fn start(config: &TargetConfig, port: u16) -> Result<Self, StartupError> {
         if config.command.is_empty() {
             return Err(StartupError::Spawn(std::io::Error::new(
@@ -152,150 +85,71 @@ impl ManagedTarget {
             cmd.env(key, substitute(value));
         }
 
-        let mut child = cmd.spawn().map_err(StartupError::Spawn)?;
-        let pid = child.id();
-
-        // Spawn stderr reader thread
-        let stderr = child.stderr.take();
-        let ring = Arc::new(Mutex::new(RingBuffer::new(STDERR_RING_SIZE)));
-        let ring_clone = ring.clone();
-
-        let stderr_thread = stderr.map(|stderr| {
-            thread::spawn(move || {
-                let mut reader = stderr;
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break, // EOF
-                        Ok(n) => {
-                            if let Ok(mut ring) = ring_clone.lock() {
-                                ring.write(&buf[..n]);
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-        });
-
-        Ok(Self {
-            child: Some(child),
-            pid: Some(pid),
-            exit_status: None,
-            stderr_ring: ring,
-            stderr_thread,
-            generation: 1,
-        })
+        let mut process = ProcessGroup::spawn(&mut cmd).map_err(StartupError::Spawn)?;
+        let child = process.child_mut().expect("new process group has a child");
+        let pid = Some(child.id());
+        let stderr = Capture::start(child.stderr.take(), true);
+        Ok(Self { process, pid, stderr, generation: 1 })
     }
 
-    /// Poll `GET <path>` on `address` until it answers with a 2xx status,
-    /// the process exits, or `timeout` elapses.
-    ///
-    /// Uses a minimal HTTP/1.0 request over `std::net::TcpStream` to avoid
-    /// depending on the full `HttpClient`.
     pub fn wait_ready(
         &mut self,
         address: SocketAddr,
         path: &str,
         timeout: Duration,
     ) -> Result<(), StartupError> {
-        let deadline = Instant::now() + timeout;
+        self.wait_ready_before(address, path, timeout, Deadline::default())
+    }
 
+    pub(crate) fn wait_ready_before(
+        &mut self,
+        address: SocketAddr,
+        path: &str,
+        timeout: Duration,
+        run_deadline: Deadline,
+    ) -> Result<(), StartupError> {
+        let (deadline, run_limited) = run_deadline.limit(timeout);
         loop {
             if matches!(self.is_running(), ProcessStatus::Exited { .. }) {
                 return Err(StartupError::ExitedDuringStartup);
             }
-
-            if probe_ready(address, path) {
+            if time_left(deadline).is_err() {
+                return Err(if run_limited { StartupError::DeadlineExpired } else { StartupError::NotReady(timeout) });
+            }
+            if probe_ready_until(address, path, deadline) {
                 return Ok(());
             }
-
-            if Instant::now() >= deadline {
-                return Err(StartupError::NotReady(timeout));
-            }
-
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
         }
     }
 
-    /// Stop the target: SIGTERM → wait 2s → SIGKILL. Calling it again is a no-op.
     pub fn stop(&mut self) -> Result<(), StopError> {
-        let mut result = Ok(());
+        self.stop_with_grace(TERM_GRACE)
+    }
 
-        if let Some(mut child) = self.child.take() {
-            // Only signal a child that has not been reaped, so the PID cannot
-            // belong to an unrelated process.
-            if matches!(child.try_wait(), Ok(None)) {
-                let pid = Pid::from_raw(child.id() as i32);
-                if let Err(error) = signal::kill(pid, Signal::SIGTERM) {
-                    result = Err(StopError::Signal(error.to_string()));
-                }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while matches!(child.try_wait(), Ok(None)) {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            match child.wait() {
-                Ok(status) => {
-                    self.exit_status.get_or_insert(ProcessStatus::Exited {
-                        code: status.code(),
-                        signal: status.signal(),
-                    });
-                }
-                Err(error) if result.is_ok() => result = Err(StopError::Wait(error.to_string())),
-                Err(_) => {}
-            }
-        }
+    pub(crate) fn stop_with_grace(&mut self, grace: Duration) -> Result<(), StopError> {
+        let result = self.process.stop(grace);
         self.pid = None;
-
-        if let Some(handle) = self.stderr_thread.take() {
-            let deadline = Instant::now() + STDERR_JOIN_TIMEOUT;
-            while !handle.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+        self.stderr.finish(Instant::now() + OUTPUT_GRACE);
+        match result {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(StopError::Wait("process still stopping".into())),
+            Err(error) => Err(StopError::Wait(error.to_string())),
         }
-
-        result
     }
 
-    /// Check whether the process is still running.
     pub fn is_running(&mut self) -> ProcessStatus {
-        if let Some(status) = &self.exit_status {
-            return status.clone();
-        }
-        match self.child.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(status)) => {
-                    let status = ProcessStatus::Exited {
-                        code: status.code(),
-                        signal: status.signal(),
-                    };
-                    self.exit_status = Some(status.clone());
-                    status
-                }
-                Ok(None) => ProcessStatus::Running,
-                Err(_) => ProcessStatus::Unknown,
-            },
-            None => ProcessStatus::Unknown,
+        match self.process.poll() {
+            Ok(Some(status)) => exited_status(status),
+            Ok(None) if self.pid.is_some() => ProcessStatus::Running,
+            _ => ProcessStatus::Unknown,
         }
     }
 
-    /// Get the last 64 KiB of captured stderr.
     pub fn stderr_tail(&self) -> Vec<u8> {
-        self.stderr_ring
-            .lock()
-            .map(|ring| ring.as_bytes())
-            .unwrap_or_default()
+        self.stderr.snapshot()
     }
 
-    /// Restart the target (stop + start with same config).
     pub fn restart(
         &mut self,
         config: &TargetConfig,
@@ -313,12 +167,10 @@ impl ManagedTarget {
         Ok(())
     }
 
-    /// Current generation (incremented on restart).
     pub fn generation(&self) -> u32 {
         self.generation
     }
 
-    /// PID of the managed process, if it has not been stopped.
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -330,32 +182,34 @@ impl Drop for ManagedTarget {
     }
 }
 
-/// Send one readiness request and report whether the status line is 2xx.
-pub(crate) fn probe_ready(address: SocketAddr, path: &str) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) else {
-        return false;
-    };
-    let timeout = Some(Duration::from_millis(500));
-    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
-        return false;
-    }
-    let request = format!("GET {path} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-
-    let mut response = Vec::new();
-    let mut buffer = [0u8; 256];
-    while !response.contains(&b'\n') && response.len() < 1024 {
-        match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => response.extend_from_slice(&buffer[..n]),
-        }
-    }
-    is_success_status_line(&response)
+fn exited_status(status: ExitStatus) -> ProcessStatus {
+    ProcessStatus::Exited { code: status.code(), signal: status.signal() }
 }
 
-/// `HTTP/1.x 2xx ...` → true.
+pub(crate) fn probe_ready_until(address: SocketAddr, path: &str, deadline: Instant) -> bool {
+    fn probe(address: SocketAddr, path: &str, deadline: Instant) -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(
+            &address, time_left(deadline)?.min(Duration::from_millis(100)),
+        )?;
+        let request = format!("GET {path} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+        write_until(&mut stream, request.as_bytes(), deadline)?;
+        let mut response = Vec::new();
+        let mut buffer = [0u8; 256];
+        while !response.contains(&b'\n') && response.len() < 1024 {
+            stream.set_read_timeout(Some(time_left(deadline)?))?;
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => response.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(is_success_status_line(&response))
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+    probe(address, path, deadline).unwrap_or(false)
+}
+
 fn is_success_status_line(response: &[u8]) -> bool {
     let text = String::from_utf8_lossy(response);
     let mut parts = text.lines().next().unwrap_or("").split_whitespace();
@@ -366,8 +220,6 @@ fn is_success_status_line(response: &[u8]) -> bool {
         && code.starts_with('2')
         && code.bytes().all(|b| b.is_ascii_digit())
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -443,7 +295,6 @@ mod tests {
             "expected exited, got {:?}",
             target.is_running()
         );
-        // A second stop must not signal anything.
         target.stop().unwrap();
         assert!(TcpStream::connect(address).is_err(), "port still open after stop");
     }

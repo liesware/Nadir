@@ -1,29 +1,20 @@
-//! LibAFL objectives: oracle failures and process exits.
-//!
-//! Maps failed oracles and confirmed process exits to LibAFL objectives.
-//! The enumeration phase uses these to detect findings.
-
 use crate::evaluation::Verdict;
 use crate::execution::runner::CaseResult;
 use crate::target::ProcessStatus;
 
-/// An objective discovered during a case execution.
 #[derive(Debug, Clone)]
 pub enum Objective {
-    /// One or more oracles failed.
     OracleFailure {
         step_id: String,
         oracle_id: String,
         verdict: Verdict,
     },
-    /// The target process exited unexpectedly.
     ProcessExit {
         exit_code: Option<i32>,
         signal: Option<i32>,
     },
 }
 
-/// Check whether a case result contains any oracle failures.
 pub fn check_oracle_objectives(
     case: &CaseResult,
     experiment: &crate::experiment::types::Experiment,
@@ -37,7 +28,6 @@ pub fn check_oracle_objectives(
         };
 
         for oracle in &step.oracles {
-            // Evaluate the oracle
             use crate::evaluation::{evaluate_oracle, OracleContext};
 
             let ctx = OracleContext {
@@ -65,10 +55,6 @@ pub fn check_oracle_objectives(
     objectives
 }
 
-/// Check whether the target process exited unexpectedly.
-///
-/// Returns `Some(Objective)` if the process exited with a non-zero
-/// exit code or a signal.
 pub fn check_crash_objective(status: &ProcessStatus) -> Option<Objective> {
     match status {
         ProcessStatus::Exited { code, signal } => {
@@ -84,8 +70,6 @@ pub fn check_crash_objective(status: &ProcessStatus) -> Option<Objective> {
         _ => None,
     }
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -125,7 +109,7 @@ mod tests {
     fn test_crash_objective_on_signal() {
         let status = ProcessStatus::Exited {
             code: None,
-            signal: Some(9), // SIGKILL
+            signal: Some(9),
         };
         let obj = check_crash_objective(&status);
         assert!(obj.is_some());

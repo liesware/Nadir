@@ -1,75 +1,37 @@
-//! Input and observation selectors, and `${…}` reference parsing.
-//!
-//! # Design notes
-//!
-//! **Chosen:** hand-written parser for `${…}` references. A pest grammar
-//! would add a build dependency and make compilation slower. The grammar
-//! is simple enough: `${<kind>.<path>}` with no nesting beyond the
-//! step-output variant. Edge cases (empty `${}`, `${`, nested braces)
-//! are handled explicitly in the parser.
-//!
-//! **Alternative considered:** a pest PEG grammar. Rejected because the
-//! grammar is trivial and a hand-written parser avoids a proc-macro
-//! build dependency.
-
 use std::fmt;
 
 use serde_json::Value;
 
-// ── Selectors ──────────────────────────────────────────────────────
-
-/// Identifies a mutable input location.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputSelector {
-    /// `body.user.name` → `BodyField(["user", "name"])`
     BodyField(Vec<String>),
-    /// `path.id`
     PathParam(String),
-    /// `header.Accept`
     HeaderParam(String),
-    /// A `protocol: cli` step's environment variable whose `env` value holds
-    /// `${…}` references, resolved like any binding before each run.
     EnvVar(String),
 }
 
-/// Identifies a location in a step's observation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ObservationSelector {
-    /// `response.status` → `Status`
     Status,
-    /// `response.header.Content-Type` → `Header("Content-Type")`
     Header(String),
-    /// `response.body.items[0].id` → `Body([Key("items"), Index(0), Key("id")])`
     Body(Vec<JsonPathSegment>),
     Step { step_id: String, selector: Box<ObservationSelector> },
-    /// `process.exit_code` → process exit code (CLI steps).
     ProcessExitCode,
-    /// `process.stdout` → process stdout (CLI steps).
     ProcessStdout,
-    /// `process.stderr` → process stderr (CLI steps).
+    ProcessStdoutJson(Vec<JsonPathSegment>),
     ProcessStderr,
-    /// `process.timed_out` → whether the process timed out (CLI steps).
     ProcessTimedOut,
-    /// `process.ready` → whether a `service` reached its ready URL.
     ProcessReady,
-    /// `process.stopped_code` → the exit code after Nadir stopped a ready service.
     ProcessStoppedCode,
 }
 
-/// A single segment in a JSON observation path.
-///
-/// Object keys (e.g. `access_token`) and array indices (e.g. `[0]`) are
-/// represented as distinct typed variants.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsonPathSegment {
-    /// An object property key (dot-separated, e.g. `items`).
     Key(String),
-    /// An array index (bracket notation, e.g. `[0]`).
     Index(usize),
 }
 
 impl JsonPathSegment {
-    /// Return the key name if this is a `Key` segment.
     pub fn as_key(&self) -> Option<&str> {
         match self {
             Self::Key(k) => Some(k),
@@ -84,29 +46,20 @@ impl From<&str> for JsonPathSegment {
     }
 }
 
-// ── References ─────────────────────────────────────────────────────
-
-/// A parsed `${…}` reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Reference {
-    /// `${env.NAME}`, or `${env.NAME:-default}` to use `default` when the
-    /// variable is unset or empty.
     Env {
         name: String,
         default: Option<String>,
     },
-    /// `${case.id}`
     CaseId,
-    /// `${steps.<id>.outputs.<name>}`
     StepOutput {
         step_id: String,
         output_name: String,
     },
-    /// `${target.port}`
     TargetPort,
 }
 
-/// Error returned when reference parsing fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReferenceParseError {
     UnclosedBrace,
@@ -126,14 +79,6 @@ impl fmt::Display for ReferenceParseError {
     }
 }
 
-// ── Parsing ────────────────────────────────────────────────────────
-
-/// Parse an input selector string.
-///
-/// Supported formats:
-/// - `body.<path>`  → `InputSelector::BodyField`
-/// - `path.<name>`  → `InputSelector::PathParam`
-/// - `header.<name>` → `InputSelector::HeaderParam`
 pub fn parse_input_selector(raw: &str) -> Result<InputSelector, String> {
     if let Some(rest) = raw.strip_prefix("body.") {
         if rest.is_empty() {
@@ -159,19 +104,6 @@ pub fn parse_input_selector(raw: &str) -> Result<InputSelector, String> {
     }
 }
 
-/// Parse an observation selector string.
-///
-/// The leading `response.` prefix is stripped first (or `steps.X.response.`
-/// is handled by the caller before calling this).
-///
-/// Supported formats:
-/// - `status`        → `ObservationSelector::Status`
-/// - `header.<name>` → `ObservationSelector::Header`
-/// - `body.<path>`   → `ObservationSelector::Body`
-/// - `process.exit_code` → `ObservationSelector::ProcessExitCode`
-/// - `process.stdout`    → `ObservationSelector::ProcessStdout`
-/// - `process.stderr`    → `ObservationSelector::ProcessStderr`
-/// - `process.timed_out` → `ObservationSelector::ProcessTimedOut`
 pub fn parse_observation_selector(raw: &str) -> Result<ObservationSelector, String> {
     if raw == "status" {
         Ok(ObservationSelector::Status)
@@ -190,6 +122,11 @@ pub fn parse_observation_selector(raw: &str) -> Result<ObservationSelector, Stri
         Ok(ObservationSelector::ProcessExitCode)
     } else if raw == "process.stdout" {
         Ok(ObservationSelector::ProcessStdout)
+    } else if let Some(rest) = raw.strip_prefix("process.stdout_json.") {
+        if rest.is_empty() {
+            return Err("empty process.stdout_json path".into());
+        }
+        Ok(ObservationSelector::ProcessStdoutJson(parse_json_path(rest)?))
     } else if raw == "process.stderr" {
         Ok(ObservationSelector::ProcessStderr)
     } else if raw == "process.timed_out" {
@@ -203,20 +140,12 @@ pub fn parse_observation_selector(raw: &str) -> Result<ObservationSelector, Stri
     }
 }
 
-/// Parse a JSON body path with optional array index segments.
-///
-/// E.g. `items[0].id` → `[Key("items"), Index(0), Key("id")]`
-///
-/// Each dot-separated segment may optionally end with `[N]` where N is
-/// a non-negative decimal integer. A segment without brackets is an
-/// object key. An empty bracket (`[]`) or malformed index is an error.
 fn parse_json_path(raw: &str) -> Result<Vec<JsonPathSegment>, String> {
     let mut segments = Vec::new();
     for part in raw.split('.') {
         if part.is_empty() {
             return Err("empty path segment".into());
         }
-        // Check for [N] suffix
         if let Some(bracket_pos) = part.find('[') {
             let key = &part[..bracket_pos];
             let rest = &part[bracket_pos..];
@@ -241,16 +170,10 @@ fn parse_json_path(raw: &str) -> Result<Vec<JsonPathSegment>, String> {
     Ok(segments)
 }
 
-/// Parse a full observation selector, which may include a
-/// `steps.<id>.response.` prefix referencing another step.
-///
-/// Returns `(Some(step_id), selector)` when a step reference is present,
-/// or `(None, selector)` when it's the current step.
 pub fn parse_full_observation_selector(
     raw: &str,
 ) -> Result<(Option<String>, ObservationSelector), String> {
     if let Some(rest) = raw.strip_prefix("steps.") {
-        // steps.<id>.response.<selector>
         let mut parts = rest.splitn(3, '.');
         let step_id = parts
             .next()
@@ -279,37 +202,28 @@ pub fn parse_full_observation_selector(
     }
 }
 
-// ── Reference parsing ──────────────────────────────────────────────
-
-/// Parse a single `${…}` reference from a string that is entirely a reference.
-///
-/// Returns `None` if the string is not a reference.
 pub fn parse_reference(raw: &str) -> Option<Result<Reference, ReferenceParseError>> {
     if !raw.starts_with("${") || !raw.ends_with('}') {
         return None;
     }
     let inner = &raw[2..raw.len() - 1];
-    // `${a}-${b}` is a composite, not one reference.
     if inner.contains('}') {
         return None;
     }
     Some(parse_reference_inner(inner))
 }
 
-/// Parse the content inside `${…}`.
 fn parse_reference_inner(inner: &str) -> Result<Reference, ReferenceParseError> {
     if inner.is_empty() {
         return Err(ReferenceParseError::EmptyReference);
     }
 
-    // Check for ${ prefix (escaped dollar)
     if inner.starts_with('$') {
         return Err(ReferenceParseError::Malformed(
             "nested '${{' is not supported".into(),
         ));
     }
 
-    // ${env.NAME} or ${env.NAME:-default}
     if let Some(rest) = inner.strip_prefix("env.") {
         let (name, default) = match rest.split_once(":-") {
             Some((name, default)) => (name, Some(default.to_string())),
@@ -332,12 +246,10 @@ fn parse_reference_inner(inner: &str) -> Result<Reference, ReferenceParseError> 
         });
     }
 
-    // ${case.id}
     if inner == "case.id" {
         return Ok(Reference::CaseId);
     }
 
-    // ${steps.<id>.outputs.<name>}
     if let Some(rest) = inner.strip_prefix("steps.") {
         let mut parts = rest.splitn(3, '.');
         let step_id = parts
@@ -366,7 +278,6 @@ fn parse_reference_inner(inner: &str) -> Result<Reference, ReferenceParseError> 
         });
     }
 
-    // ${target.port}
     if inner == "target.port" {
         return Ok(Reference::TargetPort);
     }
@@ -380,24 +291,15 @@ fn parse_reference_inner(inner: &str) -> Result<Reference, ReferenceParseError> 
     ))
 }
 
-/// Parse a value that may be a reference, a composite (literal + refs),
-/// or a plain literal.
-///
-/// This is the entry point for resolving bind values. A string that is
-/// *exactly* a `${…}` reference is parsed as a `Reference`. A string
-/// that *contains* `${…}` references is parsed as a `Composite`.
-/// Everything else is a `Literal`.
 pub fn parse_binding_value(raw: &Value) -> BindingParseResult {
     match raw {
         Value::String(s) => {
-            // Check if it's an exact reference
             if let Some(ref_result) = parse_reference(s) {
                 match ref_result {
                     Ok(r) => BindingParseResult::Reference(r),
                     Err(e) => BindingParseResult::Error(e),
                 }
             } else if s.contains("${") {
-                // Composite: parse out the parts
                 parse_composite(s)
             } else {
                 BindingParseResult::Literal(s.clone())
@@ -407,7 +309,6 @@ pub fn parse_binding_value(raw: &Value) -> BindingParseResult {
     }
 }
 
-/// Result of parsing a binding value string.
 #[derive(Debug, Clone)]
 pub enum BindingParseResult {
     Literal(String),
@@ -434,40 +335,34 @@ impl BindingParseResult {
 
 use crate::experiment::types::CompositePart;
 
-/// Parse a string containing embedded `${…}` references into a composite.
 fn parse_composite(s: &str) -> BindingParseResult {
     let mut parts: Vec<CompositePart> = Vec::new();
     let mut remaining = s;
 
     while let Some(dollar_pos) = remaining.find("${") {
-        // Literal before the ${
         if dollar_pos > 0 {
             parts.push(CompositePart::Literal(remaining[..dollar_pos].to_string()));
         }
 
-        // Find the closing brace
         let after_dollar = &remaining[dollar_pos..];
         if let Some(close_pos) = after_dollar.find('}') {
-            let inner = &after_dollar[2..close_pos]; // skip ${
+            let inner = &after_dollar[2..close_pos];
             match parse_reference_inner(inner) {
                 Ok(r) => parts.push(CompositePart::Reference(r)),
                 Err(e) => return BindingParseResult::Error(e),
             }
-            remaining = &after_dollar[close_pos + 1..]; // skip }
+            remaining = &after_dollar[close_pos + 1..];
         } else {
             return BindingParseResult::Error(ReferenceParseError::UnclosedBrace);
         }
     }
 
-    // Remaining literal at the end
     if !remaining.is_empty() {
         parts.push(CompositePart::Literal(remaining.to_string()));
     }
 
     BindingParseResult::Composite(parts)
 }
-
-// ── Display ────────────────────────────────────────────────────────
 
 impl fmt::Display for InputSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -498,6 +393,16 @@ impl fmt::Display for ObservationSelector {
             Self::Step { step_id, selector } => write!(f, "steps.{step_id}.{selector}"),
             Self::ProcessExitCode => write!(f, "process.exit_code"),
             Self::ProcessStdout => write!(f, "process.stdout"),
+            Self::ProcessStdoutJson(path) => {
+                write!(f, "process.stdout_json")?;
+                for seg in path {
+                    match seg {
+                        JsonPathSegment::Key(k) => write!(f, ".{}", k)?,
+                        JsonPathSegment::Index(idx) => write!(f, "[{}]", idx)?,
+                    }
+                }
+                Ok(())
+            }
             Self::ProcessStderr => write!(f, "process.stderr"),
             Self::ProcessTimedOut => write!(f, "process.timed_out"),
             Self::ProcessReady => write!(f, "process.ready"),
@@ -526,8 +431,6 @@ impl fmt::Display for Reference {
         }
     }
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -584,7 +487,6 @@ mod tests {
 
     #[test]
     fn test_parse_observation_selector_bare_index() {
-        // [0] without a parent key (e.g., top-level array)
         let s = parse_observation_selector("body.[0]").unwrap();
         let expected = ObservationSelector::Body(vec![JsonPathSegment::Index(0)]);
         assert_eq!(s, expected);

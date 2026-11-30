@@ -1,12 +1,3 @@
-//! Input mutation: variant enumeration, token dictionary, value generation.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `VariantGenerator::enumerate()` returns a `Vec<CasePlan>` in
-//! canonical order (step declaration → mutator declaration → field byte order).
-//! Each variant replaces exactly one field. Bound fields and duplicate values
-//! are excluded.
-
 pub mod body;
 pub mod fuzz;
 pub mod text;
@@ -18,28 +9,20 @@ use serde_json::Value;
 
 use crate::adapters::http::{contract::ResolvedContract, execution::baseline_value};
 use crate::experiment::types::{
-    Experiment, FieldSchema, JsonMutatorMode, MutatorDecl, ReplacementValue, Step,
+    Experiment, FieldSchema, ValueMode, MutatorDecl, ReplacementValue, Step,
 };
 
-// ── Part descriptor ────────────────────────────────────────────────
-
-/// Stable descriptor for one mutable part, computed at resolution time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PartDescriptor {
     pub step_id: String,
-    /// Canonical selector string (e.g., "body.title", "header.Accept-Language").
     pub canonical_selector: String,
     pub input_kind: InputKind,
     pub representation: ValueRepresentation,
-    pub mutation_mode: Option<JsonMutatorMode>,
-    /// Index in the step's `mutators` this descriptor came from, so a part
-    /// with several mutators uses each one's own catalog. `None` matches
-    /// the first mutator that lists the part.
+    pub mutation_mode: Option<ValueMode>,
     pub mutator_index: Option<usize>,
 }
 
 impl PartDescriptor {
-    /// Whether mutator `index` of the step is the one this descriptor uses.
     fn uses_mutator(&self, index: usize) -> bool {
         self.mutator_index.is_none_or(|own| own == index)
     }
@@ -50,7 +33,6 @@ pub enum InputKind {
     JsonField,
     HeaderField,
     PathField,
-    /// A `protocol: cli` step's environment variable.
     EnvVar,
 }
 
@@ -60,27 +42,20 @@ pub enum ValueRepresentation {
     HeaderAscii,
 }
 
-// ── Case plan ──────────────────────────────────────────────────────
-
-/// A set of replacements to apply for one case.
 #[derive(Debug, Clone)]
 pub struct CasePlan {
-    /// Descriptors in canonical order (one per mutable part).
     pub descriptors: Vec<PartDescriptor>,
-    /// Replacements index-aligned with descriptors.
-    /// `None` means "no replacement for this descriptor in this plan."
     pub replacements: Vec<Option<ReplacementValue>>,
 }
 
-// ── Variant generator ──────────────────────────────────────────────
-
-/// Identifies a configured regression variant without persisting the request value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegressionVariant {
     pub step_id: String,
     pub selector: String,
     #[serde(flatten)]
     identity: VariantIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +79,6 @@ enum VariantId {
     SqlQuote,
     TemplateSyntax,
     NullString,
-    // `mode: schema`: values derived from the field's request schema.
     MissingField,
     NullValue,
     WrongTypeString,
@@ -126,14 +100,9 @@ enum VariantId {
     EmptyArray,
     OverMaxItems,
     EmptyObject,
-    /// A value from the mutator's `values` list, by position.
     Custom(usize),
-    /// Saved by `use: headers` before `use: http`; resolves as `Custom`.
     Header(usize),
-    /// `use: http`, `mode: absent`: the header is left out.
     Absent,
-    /// `path`: a line (1-based) of the file, with the file's fingerprint
-    /// (`ValueLines::fingerprint`): a changed file no longer resolves.
     Line { line: usize, file: u64 },
 }
 
@@ -145,7 +114,6 @@ const EDGE_CASES_V1: [VariantId; 5] = [
     VariantId::Reserved,
 ];
 
-// The historical ordering is reserved for v1 records. V2 resolves names.
 const EDGE_CASES: [VariantId; 5] = [
     VariantId::Empty,
     VariantId::LongLowercase,
@@ -154,8 +122,6 @@ const EDGE_CASES: [VariantId; 5] = [
     VariantId::Reserved,
 ];
 
-/// The `unconstrained` catalog, in enumeration order. Names (not positions)
-/// identify entries in saved cases.
 const UNCONSTRAINED: [VariantId; 8] = [
     VariantId::Empty,
     VariantId::LongLowercase,
@@ -181,16 +147,12 @@ impl VariantId {
             Self::SqlQuote => "' OR '1'='1".into(),
             Self::TemplateSyntax => "${}".into(),
             Self::NullString => "null".into(),
-            // Schema-derived and custom values depend on the step.
             _ => return None,
         };
         Some(ReplacementValue::JsonString(value))
     }
 }
 
-/// The `edge_cases` or `unconstrained` catalog for an environment variable,
-/// as (stable name, value) in catalog order: every entry but `nul_byte`,
-/// which an environment value cannot carry.
 pub(crate) fn envar_catalog(unconstrained: bool) -> Vec<(String, String)> {
     let catalog: &[VariantId] = if unconstrained { &UNCONSTRAINED } else { &EDGE_CASES };
     let mut entries: Vec<(String, String)> = catalog
@@ -204,20 +166,15 @@ pub(crate) fn envar_catalog(unconstrained: bool) -> Vec<(String, String)> {
             Some((name, text))
         })
         .collect();
-    // An environment value can carry bytes JSON and headers cannot.
     if unconstrained {
         entries.push(("non_unicode".into(), crate::adapters::cli::osvalue::non_unicode()));
     }
     entries
 }
 
-/// Longest string `mode: schema` generates for `maxLength` cases.
 const MAX_GENERATED_LENGTH: u64 = 1 << 20;
-/// Largest `maxItems` for which `mode: schema` builds an oversized array.
 const MAX_GENERATED_ITEMS: u64 = 1000;
 
-/// The named values a descriptor enumerates, in order: the mode's catalog
-/// followed by the mutator's custom `values`.
 fn field_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, ReplacementValue)> {
     if descriptor.input_kind != InputKind::JsonField {
         return http_variants(step, descriptor);
@@ -225,8 +182,6 @@ fn field_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, R
     json_variants(step, descriptor)
 }
 
-/// Header and path values for `use: http`. Headers skip what the client
-/// cannot send (a NUL byte); schema values that are not text go as text.
 fn http_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, ReplacementValue)> {
     let header = descriptor.input_kind == InputKind::HeaderField;
     let as_text = |value: ReplacementValue| -> Option<ReplacementValue> {
@@ -255,26 +210,21 @@ fn http_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
             continue;
         }
         let catalog: Vec<(VariantId, ReplacementValue)> = match mode {
-            JsonMutatorMode::EdgeCases => EDGE_CASES.iter().filter_map(|id| Some((*id, id.json_value()?))).collect(),
-            JsonMutatorMode::Unconstrained => {
+            ValueMode::EdgeCases => EDGE_CASES.iter().filter_map(|id| Some((*id, id.json_value()?))).collect(),
+            ValueMode::Unconstrained => {
                 UNCONSTRAINED.iter().filter_map(|id| Some((*id, id.json_value()?))).collect()
             }
-            JsonMutatorMode::Schema => field_schemas
+            ValueMode::Schema => field_schemas
                 .get(&descriptor.canonical_selector)
                 .map(schema_variants)
                 .unwrap_or_default(),
-            JsonMutatorMode::Absent => vec![(VariantId::Absent, ReplacementValue::Absent)],
-            JsonMutatorMode::Values
-            | JsonMutatorMode::Lines
-            | JsonMutatorMode::Alphanumeric
-            | JsonMutatorMode::Text(_)
-            | JsonMutatorMode::Env(_) => Vec::new(),
+            ValueMode::Absent => vec![(VariantId::Absent, ReplacementValue::Absent)],
+            ValueMode::Values | ValueMode::Lines | ValueMode::Text(_) => Vec::new(),
         };
         let custom = values
             .iter()
             .enumerate()
             .map(|(index, value)| (VariantId::Custom(index), ReplacementValue::JsonString(value.clone())));
-        // Header lines a header cannot carry are left out by `as_text`.
         return catalog
             .into_iter()
             .chain(line_variants(lines.as_ref()))
@@ -285,7 +235,6 @@ fn http_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
     Vec::new()
 }
 
-/// One variant per line of a `path` file, in file order.
 fn line_variants(lines: Option<&crate::experiment::types::ValueLines>) -> Vec<(VariantId, ReplacementValue)> {
     let Some(lines) = lines else {
         return Vec::new();
@@ -300,7 +249,11 @@ fn line_variants(lines: Option<&crate::experiment::types::ValueLines>) -> Vec<(V
 }
 
 fn json_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, ReplacementValue)> {
-    let Some(field) = descriptor.canonical_selector.strip_prefix("body.") else {
+    let target = match crate::experiment::types::parse_file_selector(&descriptor.canonical_selector) {
+        Some((file, field)) => Some((Some(file), field)),
+        None => descriptor.canonical_selector.strip_prefix("body.").map(|field| (None, field)),
+    };
+    let Some((target_file, field)) = target else {
         return Vec::new();
     };
     for (index, mutator) in step.mutators.iter().enumerate() {
@@ -310,11 +263,15 @@ fn json_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
             values,
             field_schemas,
             lines,
+            file,
         } = mutator
         else {
             continue;
         };
         if !descriptor.uses_mutator(index) {
+            continue;
+        }
+        if file.as_ref().map(|file| file.file.as_str()) != target_file {
             continue;
         }
         if !fields.iter().flatten().any(|candidate| candidate == field) {
@@ -327,18 +284,13 @@ fn json_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
                 .collect()
         };
         let mut variants = match mode {
-            JsonMutatorMode::EdgeCases => static_catalog(&EDGE_CASES),
-            JsonMutatorMode::Unconstrained => static_catalog(&UNCONSTRAINED),
-            JsonMutatorMode::Schema => field_schemas
+            ValueMode::EdgeCases => static_catalog(&EDGE_CASES),
+            ValueMode::Unconstrained => static_catalog(&UNCONSTRAINED),
+            ValueMode::Schema => field_schemas
                 .get(field)
                 .map(schema_variants)
                 .unwrap_or_default(),
-            JsonMutatorMode::Alphanumeric
-            | JsonMutatorMode::Text(_)
-            | JsonMutatorMode::Absent
-            | JsonMutatorMode::Values
-            | JsonMutatorMode::Lines
-            | JsonMutatorMode::Env(_) => Vec::new(),
+            ValueMode::Text(_) | ValueMode::Absent | ValueMode::Values | ValueMode::Lines => Vec::new(),
         };
         variants.extend(line_variants(lines.as_ref()));
         variants.extend(values.iter().enumerate().map(|(index, value)| {
@@ -353,9 +305,6 @@ fn json_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
     Vec::new()
 }
 
-/// Values that probe the edges of a field's JSON Schema: a missing required
-/// field, `null`, wrong types, and each declared bound just outside (and,
-/// for `maxLength`, exactly at) its limit.
 fn schema_variants(field: &FieldSchema) -> Vec<(VariantId, ReplacementValue)> {
     use VariantId::*;
     let schema = &field.schema;
@@ -375,7 +324,6 @@ fn schema_variants(field: &FieldSchema) -> Vec<(VariantId, ReplacementValue)> {
     if field.required {
         out.push((MissingField, ReplacementValue::Absent));
     }
-    // Wrong types only make sense when the schema restricts the type.
     if !types.is_empty() {
         if !has("null") {
             out.push((NullValue, json(Value::Null)));
@@ -411,7 +359,6 @@ fn schema_variants(field: &FieldSchema) -> Vec<(VariantId, ReplacementValue)> {
     if numeric {
         let exclusive_min = schema.get("exclusiveMinimum");
         let exclusive_max = schema.get("exclusiveMaximum");
-        // OpenAPI 3.1 states exclusive bounds as numbers; 3.0 as booleans.
         let below = match (exclusive_min.filter(|bound| bound.is_number()), schema.get("minimum")) {
             (Some(bound), _) => Some(bound.clone()),
             (None, Some(min)) if exclusive_min == Some(&Value::Bool(true)) => Some(min.clone()),
@@ -474,7 +421,6 @@ fn schema_variants(field: &FieldSchema) -> Vec<(VariantId, ReplacementValue)> {
     out
 }
 
-/// `bound + delta`, keeping integers as integers.
 fn offset(bound: &Value, delta: i64) -> Option<Value> {
     if let Some(integer) = bound.as_i64() {
         return Some(Value::from(integer.saturating_add(delta)));
@@ -482,8 +428,29 @@ fn offset(bound: &Value, delta: i64) -> Option<Value> {
     bound.as_f64().map(|float| Value::from(float + delta as f64))
 }
 
+pub(crate) fn file_sha256(step: &Step, selector: &str) -> Option<String> {
+    let (file, _) = crate::experiment::types::parse_file_selector(selector)?;
+    step.mutators.iter().find_map(|mutator| match mutator {
+        MutatorDecl::Json { file: Some(json), .. } if json.file == file => Some(json.sha256.clone()),
+        _ => None,
+    })
+}
+
 impl RegressionVariant {
-    /// The line of a `path` file this variant was saved from, if any.
+    pub(crate) fn name(&self) -> String {
+        match &self.identity {
+            VariantIdentity::Stable { variant_id: VariantId::Line { line, .. } } => format!("line {line}"),
+            VariantIdentity::Stable { variant_id: VariantId::Custom(index) | VariantId::Header(index) } => {
+                format!("value {}", index + 1)
+            }
+            VariantIdentity::Stable { variant_id } => serde_json::to_value(variant_id)
+                .ok()
+                .and_then(|value| value.get("kind")?.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            VariantIdentity::Legacy { choice } => format!("choice {choice}"),
+        }
+    }
+
     pub(crate) fn saved_line(&self) -> Option<usize> {
         match self.identity {
             VariantIdentity::Stable { variant_id: VariantId::Line { line, .. } } => Some(line),
@@ -508,11 +475,10 @@ impl RegressionVariant {
             step_id: descriptor.step_id.clone(),
             selector: descriptor.canonical_selector.clone(),
             identity: VariantIdentity::Stable { variant_id },
+            file_sha256: file_sha256(step, &descriptor.canonical_selector),
         })
     }
 
-    /// Whether this variant sends a value its field's schema forbids, so the
-    /// service is expected to reject the request.
     pub(crate) fn expects_rejection(&self) -> bool {
         use VariantId::*;
         matches!(
@@ -557,7 +523,6 @@ impl RegressionVariant {
             })
             .find_map(|descriptor| {
                 let id = match (&self.identity, artifact_version, descriptor.input_kind) {
-                    // `use: headers` saved its values by position.
                     (VariantIdentity::Stable { variant_id: VariantId::Header(option) }, 2, _)
                     | (VariantIdentity::Legacy { choice: option }, 1, InputKind::HeaderField) => {
                         VariantId::Custom(*option)
@@ -568,7 +533,6 @@ impl RegressionVariant {
                     }
                     _ => return None,
                 };
-                // Only names the step currently enumerates resolve.
                 field_variants(step, &descriptor)
                     .into_iter()
                     .find(|(candidate, _)| *candidate == id)
@@ -577,14 +541,9 @@ impl RegressionVariant {
     }
 }
 
-/// Generates single-field enumeration variants.
 pub struct VariantGenerator;
 
 impl VariantGenerator {
-    /// Generate all single-field variants for an experiment.
-    ///
-    /// The contract provides the values the baseline request sends (the
-    /// operation example plus bindings), used to skip "unchanged" variants.
     pub fn enumerate(experiment: &Experiment, contract: Option<&ResolvedContract>) -> Vec<CasePlan> {
         Self::enumerate_with(experiment, |step, selector| baseline_value(contract?, step, selector))
     }
@@ -593,16 +552,13 @@ impl VariantGenerator {
         experiment: &Experiment,
         baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
     ) -> Vec<CasePlan> {
-        // 1. Build the canonical descriptor list
         let descriptors = build_descriptors(experiment);
         if descriptors.is_empty() {
             return Vec::new();
         }
 
-        // 2. Collect baseline values for each descriptor
         let baseline_values = collect_baseline_values(experiment, baseline, &descriptors);
 
-        // 3. Generate all variant values
         let mut all_variants: Vec<(usize, ReplacementValue)> = Vec::new();
         let mut seen: HashSet<(usize, ReplacementValue)> = HashSet::new();
 
@@ -616,11 +572,9 @@ impl VariantGenerator {
             let values = enumerate_values_for_descriptor(step, descriptor);
 
             for value in values {
-                // Skip duplicates
                 if !seen.insert((desc_idx, value.clone())) {
                     continue;
                 }
-                // Skip unchanged (equals baseline)
                 if let Some(baseline) = baseline_values.get(&desc_idx) {
                     if *baseline == value {
                         continue;
@@ -630,7 +584,6 @@ impl VariantGenerator {
             }
         }
 
-        // 4. Build case plans: one per variant (single-field replacement)
         let mut plans = Vec::new();
         for (desc_idx, value) in all_variants {
             let mut replacements: Vec<Option<ReplacementValue>> = vec![None; descriptors.len()];
@@ -646,13 +599,10 @@ impl VariantGenerator {
     }
 }
 
-// ── Descriptor construction ────────────────────────────────────────
-
 pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> {
     let mut descriptors = Vec::new();
 
     for step in &experiment.steps {
-        // Collect bound field names for this step
         let bound_fields: HashSet<String> = step
             .bindings
             .iter()
@@ -667,16 +617,11 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
 
         for (mutator_index, mutator) in step.mutators.iter().enumerate() {
             match mutator {
-                // Malformations are enumerated cases, and body edits a unit of
-                // their own in the random phase: neither is a part to mutate.
                 MutatorDecl::Malform { .. } | MutatorDecl::EnvFile { .. } | MutatorDecl::Body { .. } => {}
-                // Variables with `mode` are random parts; fixed `value`/`values`
-                // are enumerated cases.
                 MutatorDecl::Envar { variables, .. } => {
                     for variable in variables {
                         let mode = match variable.rule {
-                            crate::experiment::types::EnvarVariableRule::Mode(mode) => JsonMutatorMode::Env(mode),
-                            crate::experiment::types::EnvarVariableRule::Text(generator) => JsonMutatorMode::Text(generator),
+                            crate::experiment::types::EnvarVariableRule::Text(generator) => ValueMode::Text(generator),
                             _ => continue,
                         };
                         descriptors.push(PartDescriptor {
@@ -689,11 +634,13 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
                         });
                     }
                 }
-                MutatorDecl::Json { fields, mode, .. } => {
+                MutatorDecl::Json { fields, mode, file, .. } => {
                     let field_list = fields.clone().unwrap_or_default();
                     for field in &field_list {
-                        let canonical = format!("body.{}", field);
-                        // Skip bound fields
+                        let canonical = match file {
+                            Some(file) => crate::experiment::types::file_selector(&file.file, field),
+                            None => format!("body.{}", field),
+                        };
                         if bound_fields.contains(field) {
                             continue;
                         }
@@ -707,8 +654,6 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
                         });
                     }
                 }
-                // Bound header and path values are mutated too: each case
-                // replaces the bound value.
                 MutatorDecl::Http { fields, mode, .. } => {
                     for field in fields {
                         let (input_kind, representation) = if field.is_header() {
@@ -733,8 +678,6 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
     descriptors
 }
 
-// ── Value enumeration ──────────────────────────────────────────────
-
 fn enumerate_values_for_descriptor(
     step: &Step,
     descriptor: &PartDescriptor,
@@ -742,14 +685,6 @@ fn enumerate_values_for_descriptor(
     field_variants(step, descriptor).into_iter().map(|(_, value)| value).collect()
 }
 
-// ── Baseline value collection ──────────────────────────────────────
-
-/// The value each JSON descriptor has in the baseline request body.
-///
-/// Mutated body fields cannot be bound (static validation), so their
-/// baseline value is static: the operation's request example with literal
-/// bindings applied. Header and path values come from literal bindings; an
-/// unbound or runtime-bound one has no static baseline value.
 fn collect_baseline_values(
     experiment: &Experiment,
     baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
@@ -766,9 +701,6 @@ fn collect_baseline_values(
         .collect()
 }
 
-// ── Token dictionary ───────────────────────────────────────────────
-
-/// Build a token dictionary from the experiment's static configuration.
 pub fn build_token_dictionary(experiment: &Experiment) -> Vec<Vec<u8>> {
     let mut tokens: Vec<Vec<u8>> = Vec::new();
     let max_tokens = 1024;
@@ -788,7 +720,6 @@ pub fn build_token_dictionary(experiment: &Experiment) -> Vec<Vec<u8>> {
                     }
                 }
                 MutatorDecl::Json { .. } => {
-                    // Add common JSON tokens
                     let common = [
                         "null",
                         "true",
@@ -816,8 +747,6 @@ pub fn build_token_dictionary(experiment: &Experiment) -> Vec<Vec<u8>> {
     tokens
 }
 
-// ── Tests ──────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,7 +759,6 @@ mod tests {
             names(true),
             ["empty", "long_lowercase", "huge_uppercase", "script_tag", "sql_quote", "template_syntax", "null_string", "non_unicode"]
         );
-        // No value reaches the process with a NUL (`non_unicode` is encoded).
         use std::os::unix::ffi::OsStrExt;
         assert!(envar_catalog(true).iter().all(|(_, value)| !crate::adapters::cli::osvalue::decode(value).as_bytes().contains(&0)));
         assert_eq!(envar_catalog(true)[2].1.len(), 65536);
@@ -846,7 +774,6 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples")
     }
 
-    /// An experiment over `/items/{id}` with a declared `X-Level` header.
     fn http_experiment(mutators: &str) -> Experiment {
         let directory = std::env::temp_dir().join(format!("nadir-http-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
@@ -925,7 +852,6 @@ experiment:
         let path = variants_for(&experiment, "path.id");
         assert!(path.contains(&(VariantId::OverMaxLength, ReplacementValue::JsonString("aaaaa".into()))));
         assert_eq!(variants_for(&experiment, "header.X-Gone"), vec![(VariantId::Absent, ReplacementValue::Absent)]);
-        // Both bound values are mutated: one plan per variant.
         let plans = VariantGenerator::enumerate_with(&experiment, |_, _| None);
         assert_eq!(plans.len(), level.len() + path.len() + 1);
     }
@@ -949,7 +875,6 @@ experiment:
             vec![ReplacementValue::Absent],
             vec![ReplacementValue::HeaderAscii("kept".into())],
         ]);
-        // Enumeration runs both, once each.
         let plans = VariantGenerator::enumerate_with(&experiment, |_, _| None);
         assert_eq!(plans.len(), 2);
     }
@@ -1009,7 +934,6 @@ experiment:
         let contract = create_record_contract();
         let plans = VariantGenerator::enumerate(&exp, Some(&contract));
 
-        // post_record has a json mutator on "title" — should generate variants
         let has_title_variant = plans.iter().any(|p| {
             p.descriptors
                 .iter()
@@ -1027,7 +951,6 @@ experiment:
         let contract = create_record_contract();
         let plans = VariantGenerator::enumerate(&exp, Some(&contract));
 
-        // get_template has a header mutator on Accept-Language with values [en, es]
         let has_header_variant = plans.iter().any(|p| {
             p.descriptors
                 .iter()
@@ -1042,8 +965,6 @@ experiment:
         let contract = create_record_contract();
         let plans = VariantGenerator::enumerate(&exp, Some(&contract));
 
-        // template_id is bound (not in mutators), reference is bound too
-        // Verify no descriptor targets bound fields
         for plan in &plans {
             for desc in &plan.descriptors {
                 assert!(
@@ -1073,7 +994,6 @@ experiment:
     fn test_token_dictionary_contains_expected() {
         let exp = load_experiment("create-record");
         let tokens = build_token_dictionary(&exp);
-        // Should contain header values from Accept-Language mutator
         let has_en = tokens.iter().any(|t| t == b"en");
         let has_es = tokens.iter().any(|t| t == b"es");
         assert!(has_en || has_es, "dictionary should contain header values");
@@ -1096,7 +1016,6 @@ experiment:
         };
         assert_eq!(title_variants(&exp), 5);
 
-        // The baseline request now sends "RESERVED", so that variant is unchanged.
         let step = exp.steps.iter_mut().find(|step| step.id == "post_record")
             .unwrap();
         step.body_example = Some(serde_json::json!({"title": "RESERVED"}));
@@ -1107,7 +1026,7 @@ experiment:
     fn unconstrained_values_round_trip_through_stable_names() {
         let experiment = load_experiment("fuzz-probe");
         let descriptor = build_descriptors(&experiment).remove(0);
-        assert_eq!(descriptor.mutation_mode, Some(JsonMutatorMode::Unconstrained));
+        assert_eq!(descriptor.mutation_mode, Some(ValueMode::Unconstrained));
         let step = &experiment.steps[0];
         let values = enumerate_values_for_descriptor(step, &descriptor);
         assert_eq!(values.len(), 8);
@@ -1127,7 +1046,6 @@ experiment:
                 "script_tag", "sql_quote", "template_syntax", "null_string"
             ]
         );
-        // A name from the other catalog does not resolve for this step.
         let foreign: RegressionVariant = serde_json::from_value(serde_json::json!({
             "step_id": "probe", "selector": "body.value",
             "variant_id": { "kind": "unicode" }
@@ -1180,7 +1098,6 @@ experiment:
             ReplacementValue::JsonString("not-a-valid-email".into())
         );
 
-        // Optional, nullable, enum-restricted.
         let status = field(serde_json::json!({"type": ["string", "null"], "enum": ["a", "b"]}), false);
         let names = names(status.clone());
         assert!(!names.contains(&"missing_field".to_string()));
@@ -1201,7 +1118,6 @@ experiment:
         assert_eq!(value_of(count.clone(), "integer_overflow"), json(Value::from(u64::MAX)));
         assert!(!names(count).contains(&"negative_one".to_string()));
 
-        // OpenAPI 3.1 numeric exclusive bounds are themselves out of range.
         let ratio = field(serde_json::json!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}), false);
         assert_eq!(value_of(ratio.clone(), "below_minimum"), json(Value::from(0)));
         assert_eq!(value_of(ratio.clone(), "above_maximum"), json(Value::from(1)));
@@ -1217,7 +1133,6 @@ experiment:
         let metadata = field(serde_json::json!({"type": "object", "required": ["source"]}), false);
         assert_eq!(value_of(metadata, "empty_object"), json(serde_json::json!({})));
 
-        // Without a declared type, only the requirement can be probed.
         assert_eq!(names(field(serde_json::json!({}), true)), ["missing_field"]);
     }
 
@@ -1225,13 +1140,13 @@ experiment:
     fn schema_mode_reads_nested_field_schemas_and_custom_values() {
         let mut experiment = load_experiment("create-record");
         let step = experiment.steps.iter_mut().find(|step| step.id == "post_record").unwrap();
-        // Replace the edge_cases mutator with a schema one on a nested field.
         step.bindings.retain(|binding| binding.selector.to_string() != "body.metadata.source");
         step.mutators = vec![MutatorDecl::Json {
             fields: Some(vec!["metadata.source".into()]),
-            mode: JsonMutatorMode::Schema,
+            mode: ValueMode::Schema,
             values: vec![Value::from("custom"), serde_json::json!({"k": 1})],
             lines: None,
+            file: None,
             field_schemas: [(
                 "metadata.source".to_string(),
                 field(serde_json::json!({"type": "string", "minLength": 1}), true),
@@ -1262,8 +1177,6 @@ experiment:
         let contract = create_record_contract();
         let plans = VariantGenerator::enumerate(&exp, Some(&contract));
 
-        // The baseline title is "Default Record" — none of the generated
-        // values should match this exactly
         for plan in &plans {
             for (idx, replacement) in plan.replacements.iter().enumerate() {
                 if let Some(ReplacementValue::JsonString(ref s)) = replacement {

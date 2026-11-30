@@ -1,16 +1,8 @@
-//! Enumeration engine: execute baseline, validate setup checks, generate
-//! variants, execute each non-discarded variant, enforce budgets.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `run_enumeration()` orchestrates the full enumeration phase.
-//! It returns `EnumerationResult` with baseline, cases, discards, findings,
-//! and stop reason.
-
 use crate::evaluation::case::{EvaluatedCase, ExecutedPlan, RunStatus};
 use std::time::{Duration, Instant};
 
-use crate::execution::runner::{RunError, WorkflowRunner};
+use crate::execution::runner::{ExecutionTotals, RunError, WorkflowRunner};
+use crate::execution::deadline::Deadline;
 use crate::experiment::types::{Experiment, ExplorationStrategy};
 use crate::exploration::fuzz::{random_seed, run_random_phase, FuzzSummary};
 use crate::exploration::RunProgress;
@@ -24,20 +16,16 @@ mod plan;
 pub(crate) use plan::envar_enumerated_cases;
 use plan::DeterministicPlan;
 
-/// Result of the enumeration phase.
 pub struct EnumerationResult {
+    pub totals: ExecutionTotals,
     pub baseline_case: EvaluatedCase,
     pub cases: Vec<EvaluatedCase>,
     pub discards: Vec<DiscardRecord>,
     pub findings: DedupMap,
     pub stop_reason: RunStopReason,
     pub phase_completed: bool,
-    /// The random phase of `strategy: fuzz`, when it ran.
     pub fuzz: Option<FuzzSummary>,
-    /// Enumerated cases the experiment declares (without the baseline).
     pub planned_cases: usize,
-    /// `max_cases` stopped the enumeration before all of them ran (the
-    /// random phase may still have run, and set `stop_reason`).
     pub capped_by_max_cases: bool,
 }
 
@@ -49,16 +37,21 @@ pub struct DiscardRecord {
 
 #[derive(Debug, Clone)]
 pub enum DiscardReason {
-    /// Candidate rejected before first mutated step was submitted.
     Encoding(String),
-    /// Duplicate or unchanged value.
     Duplicate,
 }
 
 impl EnumerationResult {
+    pub(crate) fn saved_cases(&self) -> impl Iterator<Item = &EvaluatedCase> {
+        std::iter::once(&self.baseline_case)
+            .filter(|case| case.execution.was_executed)
+            .chain(&self.cases)
+    }
+
     pub(crate) fn status(&self) -> RunStatus {
-        // A confirmed target exit is a finding; the run failed regardless of
-        // setup failures or incomplete cases.
+        if !self.baseline_case.execution.was_executed {
+            return RunStatus::Incomplete;
+        }
         if self.stop_reason == RunStopReason::ProcessExit {
             return RunStatus::Failed;
         }
@@ -79,7 +72,6 @@ impl EnumerationResult {
     }
 }
 
-/// Run the enumeration phase for an experiment.
 pub fn run_enumeration(
     runner: &mut WorkflowRunner,
     experiment: &Experiment,
@@ -95,39 +87,59 @@ pub(crate) fn run_with_progress(
     on_progress: &mut impl FnMut(&RunProgress),
     on_case_evidence: &mut impl FnMut(&EvaluatedCase, u32, bool),
 ) -> Result<EnumerationResult, RunError> {
+    runner.with_run(budget.deadline(), |runner| {
+        run_with_budget(runner, experiment, budget, on_progress, on_case_evidence)
+    })
+}
+
+fn run_with_budget(
+    runner: &mut WorkflowRunner,
+    experiment: &Experiment,
+    budget: &mut RunBudget,
+    on_progress: &mut impl FnMut(&RunProgress),
+    on_case_evidence: &mut impl FnMut(&EvaluatedCase, u32, bool),
+) -> Result<EnumerationResult, RunError> {
     let mut progress = RunProgress::default();
     on_progress(&progress);
-    // 1. Execute the baseline case
-    // Stopping during the baseline leaves nothing to record: the caller reports it.
-    let baseline = runner.execute_baseline()?;
+    if budget.deadline().expired() {
+        budget.stop(RunStopReason::DeadlineExpired);
+        return Err(RunError::DeadlineExpired);
+    }
+    let baseline = runner.execute_baseline_for_run()?;
+    if !baseline.was_executed && baseline.requests_sent == 0 {
+        return Err(RunError::StoppedByUser);
+    }
     let mut baseline = EvaluatedCase::new(experiment, baseline, ExecutedPlan::Baseline, &runner.schema_cache);
-    budget.record_case();
     let mut findings = DedupMap::new();
-    let setup_failed = baseline.setup_failure().is_some();
-    if !setup_failed {
-        collect_findings(&mut findings, &baseline, runner);
-    }
-    // A confirmed exit takes precedence over setup-check or incomplete-baseline reasons.
-    let process_exit_diag = record_process_exit(&mut findings, &baseline, runner);
-    if let Some(diag) = &process_exit_diag {
-        baseline.process_exit = Some(diag.clone());
-    }
-    report_case(on_case_evidence, &baseline, 0, true);
-    progress.deterministic_completed = budget.cases_executed();
-    progress.findings = findings.len();
-    on_progress(&progress);
-    let baseline_stop = if process_exit_diag.is_some() {
-        Some(RunStopReason::ProcessExit)
-    } else if setup_failed {
-        Some(RunStopReason::SetupCheckFailed)
-    } else if baseline.is_incomplete() {
-        Some(RunStopReason::BaselineIncomplete)
+    let baseline_stop = if !baseline.execution.was_executed {
+        Some(RunStopReason::StoppedByUser)
     } else {
-        None
+        budget.record_case();
+        let setup_failed = baseline.setup_failure().is_some();
+        if !setup_failed {
+            collect_findings(&mut findings, &baseline, runner);
+        }
+        baseline.process_exit = record_process_exit(&mut findings, &baseline, runner, budget.deadline());
+        report_case(on_case_evidence, &baseline, 0, true);
+        progress.deterministic_completed = budget.cases_executed();
+        progress.findings = findings.len();
+        on_progress(&progress);
+        if baseline.process_exit.is_some() {
+            Some(RunStopReason::ProcessExit)
+        } else if setup_failed {
+            Some(RunStopReason::SetupCheckFailed)
+        } else if baseline.deadline_expired() {
+            Some(RunStopReason::DeadlineExpired)
+        } else if baseline.is_incomplete() {
+            Some(RunStopReason::BaselineIncomplete)
+        } else {
+            None
+        }
     };
     if let Some(stop_reason) = baseline_stop {
         budget.stop(stop_reason.clone());
         return Ok(EnumerationResult {
+            totals: runner.totals(),
             baseline_case: baseline,
             cases: Vec::new(),
             discards: Vec::new(),
@@ -186,8 +198,9 @@ pub(crate) fn run_with_progress(
         };
         budget.record_case();
         collect_findings(&mut findings, &case, runner);
-        case.process_exit = record_process_exit(&mut findings, &case, runner);
+        case.process_exit = record_process_exit(&mut findings, &case, runner, budget.deadline());
         let exited = case.process_exit.is_some();
+        let deadline_expired = case.deadline_expired();
         report_case(on_case_evidence, &case, cases.len() as u32 + 1, true);
         progress.deterministic_completed = budget.cases_executed();
         progress.findings = findings.len();
@@ -199,18 +212,18 @@ pub(crate) fn run_with_progress(
             interruption = Some(RunStopReason::ProcessExit);
             break;
         }
+        if deadline_expired {
+            budget.stop(RunStopReason::DeadlineExpired);
+            interruption = Some(RunStopReason::DeadlineExpired);
+            break;
+        }
     }
     let phase_completed = interruption.is_none();
     let mut stop_reason = interruption.unwrap_or(selected_sequence_stop);
 
-    // Before the random phase replaces it, note whether `max_cases` cut the
-    // enumeration short.
     let capped_by_max_cases = matches!(stop_reason, RunStopReason::MaxCasesReached);
-    // `strategy: fuzz` continues with random cases until its budget runs out,
-    // unless the enumeration already stopped the run.
     let mut fuzz = None;
     if let ExplorationStrategy::Fuzz { seed, .. } = &experiment.exploration.strategy {
-        // `max_cases` bounds the enumeration only; the random phase has its own budget.
         if matches!(
             stop_reason,
             RunStopReason::EnumerationComplete | RunStopReason::MaxCasesReached
@@ -239,7 +252,12 @@ pub(crate) fn run_with_progress(
         }
     }
 
+    if stop_reason == RunStopReason::DeadlineExpired {
+        budget.stop(RunStopReason::DeadlineExpired);
+    }
+
     Ok(EnumerationResult {
+        totals: runner.totals(),
         baseline_case: baseline,
         cases,
         discards: Vec::new(),
@@ -264,8 +282,6 @@ pub(crate) fn report_case(
     }
 }
 
-/// `Ok(None)` when the user stopped the run during this case: the case was
-/// not completed and is discarded.
 pub(crate) fn unless_stopped<T>(result: Result<T, RunError>) -> Result<Option<T>, RunError> {
     match result {
         Err(RunError::StoppedByUser) => Ok(None),
@@ -273,17 +289,13 @@ pub(crate) fn unless_stopped<T>(result: Result<T, RunError>) -> Result<Option<T>
     }
 }
 
-/// How long to wait for a target to finish exiting after a transport error.
-/// A crashing server usually closes its socket a moment before it is reaped.
 const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(500);
 
-/// If a step lost its connection because the monitored target exited, record
-/// a process-exit finding and return the diagnostic data. Returns `None` when
-/// the target did not exit or the exit could not be confirmed.
 pub(crate) fn record_process_exit(
     findings: &mut DedupMap,
     case: &EvaluatedCase,
     runner: &mut WorkflowRunner,
+    run_deadline: Deadline,
 ) -> Option<crate::artifacts::ProcessExitDiagnostic> {
     let Some(failed_step) = case
         .execution
@@ -293,12 +305,12 @@ pub(crate) fn record_process_exit(
     else {
         return None;
     };
-    let deadline = Instant::now() + PROCESS_EXIT_GRACE;
+    let (deadline, _) = run_deadline.limit(PROCESS_EXIT_GRACE);
     let (exit_code, signal) = loop {
         match runner.process_status() {
             Some(ProcessStatus::Exited { code, signal }) => break (code, signal),
             Some(ProcessStatus::Running) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
             }
             _ => return None,
         }
@@ -348,5 +360,103 @@ pub(crate) fn collect_findings(findings: &mut DedupMap, case: &EvaluatedCase, ru
             None,
             None,
         );
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_baseline_writes_totals_without_case_evidence() {
+        use crate::experiment::types::Step;
+        use crate::inspect::{Control, RequestInspector, RequestView, ResponseView};
+        use crate::storage::RunDirectory;
+
+        struct StopAfter(usize);
+        impl RequestInspector for StopAfter {
+            fn before_send(&mut self, _: &Step, _: &RequestView, _: &[String]) -> Control {
+                if self.0 == 0 {
+                    Control::Stop
+                } else {
+                    self.0 -= 1;
+                    Control::Send
+                }
+            }
+
+            fn after_send(&mut self, _: &Step, _: &ResponseView, _: &[String]) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("nadir-baseline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("experiment.yaml");
+        std::fs::write(&path, r#"
+version: 1
+experiment:
+  name: baseline
+  max_cases: 1
+  protocols: {}
+  steps:
+    - {id: first, protocol: cli, command: [/bin/true], debug: true}
+    - {id: second, protocol: cli, command: [/bin/true], debug: true}
+"#).unwrap();
+        let configuration = crate::config::load_resolved(&path).unwrap();
+        let mut runner = WorkflowRunner::from_resolved(&configuration).unwrap();
+        runner.set_inspector(Some(Box::new(StopAfter(0))));
+        let result = run_enumeration(&mut runner, &configuration.experiment, &mut RunBudget::new(1, None, None));
+        assert!(matches!(result, Err(RunError::StoppedByUser)));
+
+        runner.set_inspector(Some(Box::new(StopAfter(1))));
+        let result = run_enumeration(&mut runner, &configuration.experiment, &mut RunBudget::new(1, None, None)).unwrap();
+        let written = RunDirectory::reserve(&dir).unwrap()
+            .write(&configuration, &result, &[], 0, Duration::ZERO).unwrap();
+        assert_eq!(result.stop_reason, RunStopReason::StoppedByUser);
+        assert_eq!(written.record.status, Some(RunStatus::Incomplete));
+        assert_eq!(written.record.counters.cases_executed, 1);
+        assert_eq!(written.record.counters.requests_sent, 1);
+        assert_eq!(written.record.counters.cases_saved, Some(0));
+        assert!(written.record.baseline_case.is_none());
+        assert!(written.run_file.is_file());
+        assert!(written.case_path(0).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expiry_between_cases_preserves_the_completed_baseline() {
+        let path = std::env::temp_dir().join(format!("nadir-budget-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, r#"
+version: 1
+experiment:
+  name: deadline
+  max_cases: 2
+  protocols: {}
+  steps:
+    - id: command
+      protocol: cli
+      command: [/bin/true]
+      env: {TEST: base}
+      cases:
+        mutators:
+          - {use: envar, variables: [TEST], values: [next]}
+"#).unwrap();
+        let configuration = crate::config::load_resolved(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut runner = WorkflowRunner::from_resolved(&configuration).unwrap();
+        let duration = Duration::from_millis(250);
+        let mut budget = RunBudget::new(2, None, Some(duration));
+        let mut paused = false;
+        let result = run_with_progress(
+            &mut runner, &configuration.experiment, &mut budget,
+            &mut |progress| {
+                if progress.deterministic_completed == 1 && !paused {
+                    paused = true;
+                    std::thread::sleep(duration);
+                }
+            },
+            &mut |_, _, _| {},
+        ).unwrap();
+        assert_eq!(result.stop_reason, RunStopReason::DeadlineExpired);
+        assert_eq!(result.status(), RunStatus::Passed);
+        assert!(result.cases.is_empty());
+        assert_eq!(budget.cases_executed(), 1);
     }
 }

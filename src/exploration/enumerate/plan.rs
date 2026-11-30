@@ -194,8 +194,6 @@ impl PlannedCase<'_> {
     }
 }
 
-/// Every enumerated `envar` case, `(step, variable, case, value)`: each
-/// `value`/`values` entry, then each invalid value of each `mode: spec` rule.
 pub(crate) fn envar_enumerated_cases(
     experiment: &Experiment,
 ) -> Vec<(String, String, crate::artifacts::EnvarCase, Option<String>)> {
@@ -248,8 +246,7 @@ pub(crate) fn envar_enumerated_cases(
                             push(EnvarCase::Catalog(name), Some(value));
                         }
                     }
-                    // Generative modes are handled by the fuzz phase.
-                    EnvarVariableRule::Mode(_) | EnvarVariableRule::Text(_) => {}
+                    EnvarVariableRule::Text(_) => {}
                 }
             }
         }

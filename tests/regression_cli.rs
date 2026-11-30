@@ -8,7 +8,6 @@ use serde_json::Value;
 
 const PASSWORD: &str = "fixture-secret-sentinel";
 
-/// Remove an example's `target` block so a test can run its own fixture.
 fn without_target(source: &str) -> String {
     let Some((before, rest)) = source.split_once("  target:\n") else {
         return source.to_owned();
@@ -44,8 +43,6 @@ impl TestDirectory {
         destination
     }
 
-    /// The auth-matrix example against an externally started fixture: the
-    /// `target` block is removed so the test controls the fixture's passwords.
     fn auth_experiment(&self, port: u16) -> String {
         let source = include_str!("../examples/auth-matrix/experiment.yaml");
         let destination = self.0.join("auth-experiment.yaml");
@@ -116,7 +113,6 @@ impl Fixture {
             .filter(|value| value.starts_with("127.0.0.1:"))
             .unwrap_or_else(|| panic!("fixture failed to start: {startup}"));
         let port: u16 = address.split_once(':').unwrap().1.parse().unwrap();
-        // Drain the fixture's request logs while the CLI is active.
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut stderr, &mut std::io::sink());
         });
@@ -213,6 +209,9 @@ fn cli_runs_reports_and_replays_a_local_regression() {
     assert!(output.contains("login-succeeds"), "{output}");
     assert!(output.contains("Enumeration cases: 0"), "{output}");
     assert!(output.lines().any(|line| line == "Cases: 1"), "{output}");
+    let invalid_login = read_record(&path_from_output(&output, "Run record: "));
+    assert_eq!(invalid_login["counters"]["requests_sent"], 1);
+    assert_eq!(invalid_login["counters"]["cases_saved"], 1);
     drop(normal);
 
     let output = stderr(&cli(&["run", experiment], PASSWORD), 2);
@@ -375,7 +374,6 @@ fn cli_checks_configuration_help_and_artifact_errors() {
         stderr(&cli(&["run", experiment, "--corpus", "."], PASSWORD), 2)
             .contains("--corpus is unavailable")
     );
-    // `strategy: fuzz` needs a positive duration and no target block.
     let source = fs::read_to_string(&experiment_file).unwrap();
     let fuzz = |options: &str| {
         fs::write(
@@ -400,16 +398,18 @@ fn cli_checks_configuration_help_and_artifact_errors() {
         "  target:\n    command: [python3]\n    ready: {}\n    coverage:\n      transport: mmap_file\n  adapters:",
     );
     fs::write(&experiment_file, coverage).unwrap();
-    stderr(&cli(&["validate", experiment], PASSWORD), 0);
-    let output = stderr(&cli(&["run", experiment], PASSWORD), 2);
-    assert!(
-        output.contains("target.coverage is unavailable"),
-        "{output}"
-    );
+    for args in [
+        vec!["validate", experiment],
+        vec!["validate", "--runtime", experiment],
+        vec!["run", experiment],
+        vec!["replay", experiment, "--case", "unused.json"],
+    ] {
+        let output = stderr(&cli(&args, PASSWORD), 2);
+        assert!(output.contains("target.coverage is unavailable"), "{output}");
+    }
     assert!(!directory.0.join(".nadir").exists());
     fs::write(&experiment_file, &source).unwrap();
 
-    // A file blocking the artifact directory also works when tests run as root.
     fs::write(directory.0.join(".nadir"), "").unwrap();
     assert!(stderr(&cli(&["run", experiment], PASSWORD), 2).contains(".nadir/runs"));
 
@@ -582,7 +582,6 @@ fn cli_auth_matrix_checks_role_based_access() {
     let admin_password = format!("admin-{}", uuid::Uuid::new_v4().simple());
     let user_password = format!("user-{}", uuid::Uuid::new_v4().simple());
 
-    // 1. Correct fixture: admin creates, user reads, user cannot create
     let (auth_fixture, port) =
         Fixture::auth_start(0, "auth_matrix", &admin_password, &user_password);
     let experiment = directory.auth_experiment(port);
@@ -600,13 +599,11 @@ fn cli_auth_matrix_checks_role_based_access() {
     assert_eq!(statuses, [200, 200, 201, 200, 403, 404]);
     drop(auth_fixture);
 
-    // 2. Policy discrepancy: user can also create in auth_matrix_open mode
     let experiment = directory.auth_experiment(port);
     let (open_fixture, _) =
         Fixture::auth_start(port, "auth_matrix_open", &admin_password, &user_password);
     let output = stderr(&auth_run(&experiment, &admin_password, &user_password), 1);
     assert!(output.contains("user-create-rejected"), "{output}");
-    // Both findings are in the baseline case, so its record is listed once.
     assert_eq!(output.matches("case record: ").count(), 1, "{output}");
     assert!(!output.contains("Findings: 0"), "{output}");
     assert!(!output.contains(&admin_password), "{output}");
@@ -630,7 +627,6 @@ fn cli_auth_matrix_checks_role_based_access() {
     let saved = path_from_output(&output, "case record: ");
     let saved_case = read_record(&saved);
     assert_eq!(saved_case["artifact_version"], 2);
-    // Verify tokens and credentials are redacted from JSON
     let raw = fs::read_to_string(&saved).unwrap();
     assert!(!raw.contains(&admin_password));
     assert!(!raw.contains(&user_password));
@@ -652,7 +648,6 @@ fn cli_auth_matrix_checks_role_based_access() {
     assert!(!output.contains(&user_password));
     drop(open_fixture);
 
-    // 3. The shipped example starts its own fixture through `target`.
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/auth-matrix/experiment.yaml");
     let managed = directory.0.join("managed-auth-experiment.yaml");
     let managed_port = free_port();
@@ -679,7 +674,6 @@ fn cli_auth_matrix_checks_role_based_access() {
     assert!(output.contains("Findings: 0"), "{output}");
     assert!(TcpStream::connect(("127.0.0.1", managed_port)).is_err());
 
-    // 4. Setup failure: wrong admin password → exit 2
     let experiment = directory.auth_experiment(port);
     let (_auth_fixture, _) =
         Fixture::auth_start(port, "auth_matrix", &admin_password, &user_password);
@@ -706,7 +700,6 @@ fn cli_auth_matrix_checks_role_based_access() {
 fn cli_transport_diagnostics_show_reason_and_phase() {
     let directory = TestDirectory::new();
 
-    // 1. Timeout: slow mode with very short client timeout
     let (slow, port) = Fixture::start(0, "slow");
     let source = without_target(CREATE_RECORD)
         .replace("timeout_ms: 2000", "timeout_ms: 10")
@@ -734,7 +727,6 @@ fn cli_transport_diagnostics_show_reason_and_phase() {
     assert!(output.contains("transport_error"), "{output}");
     drop(slow);
 
-    // 2. Normal response retains oracle results
     let (normal, port) = Fixture::start(port, "corrected");
     let experiment_file = directory.experiment(port);
     let output = stderr(
@@ -749,7 +741,6 @@ fn cli_transport_diagnostics_show_reason_and_phase() {
     let run = read_record(&path_from_output(&output, "Run record: "));
     assert_eq!(run["status"], "passed");
 
-    // Verify transport_reason is absent on normal runs
     let baseline = run["baseline_case"]["step_results"].as_array().unwrap();
     for step in baseline {
         assert!(step.get("transport_reason").is_none_or(|v| v.is_null()));
@@ -765,8 +756,6 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Write the create-record experiment with a `target` block. Paths in
-/// `command` are relative to the experiment file.
 fn target_experiment(directory: &TestDirectory, port: u16, command: &str, ready: &str) -> PathBuf {
     let source = without_target(CREATE_RECORD)
         .replace("127.0.0.1:8080", &format!("127.0.0.1:{port}"))
@@ -784,7 +773,6 @@ fn target_experiment(directory: &TestDirectory, port: u16, command: &str, ready:
     destination
 }
 
-/// Run the CLI from `/` so relative target paths must resolve against the experiment.
 fn cli_elsewhere(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nadir"))
         .args(args)
@@ -796,6 +784,177 @@ fn cli_elsewhere(args: &[&str]) -> Output {
 
 fn fixture_command(mode: &str) -> String {
     format!(r#"["python3", "-I", "server.py", "--port", "${{target.port}}", "--mode", "{mode}"]"#)
+}
+
+#[test]
+fn target_startup_uses_the_run_deadline() {
+    let directory = TestDirectory::new();
+    let port = free_port();
+    fs::write(
+        directory.0.join("slow.py"),
+        "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nopen('started', 'w').close()\ntime.sleep(10)\n",
+    ).unwrap();
+    let file = target_experiment(
+        &directory, port, r#"["python3", "slow.py"]"#,
+        "{path: /health, timeout_ms: 8000}",
+    );
+    let source = fs::read_to_string(&file).unwrap()
+        .replace("strategy: enumerate", "strategy: fuzz\n    duration_s: 1");
+    fs::write(&file, source).unwrap();
+    let start = std::time::Instant::now();
+    let output = stderr(&cli_elsewhere(&["run", file.to_str().unwrap()]), 2);
+    assert!(output.contains("DeadlineExpired while starting the target"), "{output}");
+    assert!(start.elapsed() < std::time::Duration::from_millis(2800), "{output}");
+    assert!(directory.0.join("started").exists());
+    assert_eq!(fs::read_dir(directory.0.join(".nadir/runs")).unwrap().count(), 0);
+}
+
+#[test]
+fn baseline_spends_the_time_remaining_after_readiness() {
+    let directory = TestDirectory::new();
+    let script = r#"
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Ready(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+time.sleep(0.9)
+HTTPServer(('127.0.0.1', int(sys.argv[1])), Ready).serve_forever()
+"#;
+    fs::write(directory.0.join("ready.py"), script).unwrap();
+    let file = target_experiment(
+        &directory, free_port(), r#"["python3", "ready.py", "${target.port}"]"#,
+        "{path: /health, timeout_ms: 5000}",
+    );
+    let source = fs::read_to_string(&file).unwrap()
+        .replace("  hidden: [NADIR_FIXTURE_PASSWORD]\n", "")
+        .replace("strategy: enumerate", "strategy: fuzz\n    duration_s: 2");
+    let prefix = source.split_once("\n  steps:").unwrap().0;
+    fs::write(&file, format!("{prefix}\n  steps:\n    - id: local\n      protocol: cli\n      command: [/bin/sleep, '1.3']\n")).unwrap();
+
+    let output = stderr(&cli_elsewhere(&["run", file.to_str().unwrap()]), 2);
+    assert!(output.contains("Target ready:") && output.contains("Stop reason: DeadlineExpired"), "{output}");
+    let record = read_record(&path_from_output(&output, "Run record: "));
+    assert_eq!(record["baseline_case"]["step_results"][0]["outcome"], "deadline_expired");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_interrupt_stops_the_owned_target_group() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    let directory = TestDirectory::new();
+    let marker = directory.0.join("target.pid");
+    fs::write(
+        directory.0.join("slow.py"),
+        "import os, time\nwith open('target.pid', 'w') as out: out.write(str(os.getpid()))\ntime.sleep(10)\n",
+    ).unwrap();
+    let file = target_experiment(
+        &directory, free_port(), r#"["python3", "slow.py"]"#,
+        "{path: /health, timeout_ms: 8000}",
+    );
+    let mut nadir = Command::new(env!("CARGO_BIN_EXE_nadir"))
+        .arg("run").arg(&file)
+        .env("NADIR_FIXTURE_PASSWORD", PASSWORD)
+        .stderr(Stdio::null()).spawn().unwrap();
+    let wait_until = Instant::now() + Duration::from_secs(3);
+    let pid: u32 = loop {
+        if let Some(pid) = fs::read_to_string(&marker).ok().and_then(|text| text.parse().ok()) {
+            break pid;
+        }
+        assert!(Instant::now() < wait_until, "target did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let pid_of_nadir = nix::unistd::Pid::from_raw(nadir.id() as i32);
+    nix::sys::signal::kill(pid_of_nadir, nix::sys::signal::Signal::SIGINT).unwrap();
+    assert_eq!(nadir.wait().unwrap().signal(), Some(2));
+    let proc_stat = format!("/proc/{pid}/stat");
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while fs::read_to_string(&proc_stat).is_ok_and(|stat| {
+        stat.rsplit_once(") ").is_some_and(|(_, tail)| !tail.starts_with('Z'))
+    }) {
+        assert!(Instant::now() < wait_until, "target still running after SIGINT");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn validation_and_unusable_destinations_leave_the_target_unstarted() {
+    let directory = TestDirectory::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let file = target_experiment(
+        &directory,
+        port,
+        r#"["sh", "-c", "touch started; exit 3"]"#,
+        "{}",
+    );
+    let experiment = file.to_str().unwrap();
+    let source = fs::read_to_string(&file).unwrap();
+    let marker = directory.0.join("started");
+    let nadir = directory.0.join(".nadir");
+    let artifacts = directory.0.join("artifacts");
+    let run = || cli_elsewhere(&["run", experiment]);
+    let validate_runtime = || cli_elsewhere(&["validate", "--runtime", experiment]);
+
+    fs::write(&file, r#"version: 1
+experiment:
+  name: cli
+  max_cases: 1
+  target:
+    command: [sh, -c, "touch started"]
+    ready: {}
+  protocols: {}
+  steps:
+    - id: probe
+      protocol: cli
+      command: [/bin/true]
+"#).unwrap();
+    let validation = stderr(&cli_elsewhere(&["validate", experiment]), 2);
+    assert!(validation.contains("target requires protocols.http"), "{validation}");
+    let execution = stderr(&run(), 2);
+    assert!(execution.contains("target requires protocols.http"), "{execution}");
+
+    let variable = format!("NADIR_UNSET_{}", uuid::Uuid::new_v4().simple());
+    let target_env = format!("    env: {{REQUIRED: '${{env.{variable}}}'}}\n");
+    fs::write(&file, source.replace("    ready: {}", &format!("{target_env}    ready: {{}}"))).unwrap();
+    stderr(&cli_elsewhere(&["validate", experiment]), 0);
+    assert!(stderr(&validate_runtime(), 2).contains(&variable));
+    assert!(stderr(&run(), 2).contains(&variable));
+
+    fs::write(directory.0.join("not-a-directory"), "").unwrap();
+    fs::write(&file, source.replace("    ready: {}", "    cwd: not-a-directory\n    ready: {}")).unwrap();
+    assert!(stderr(&validate_runtime(), 2).contains("target.cwd"));
+    assert!(stderr(&run(), 2).contains("target.cwd"));
+
+    fs::write(&file, source).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    stderr(&validate_runtime(), 0);
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    drop(listener);
+    assert!(!marker.exists());
+    assert!(!nadir.exists());
+    assert!(!artifacts.exists());
+
+    fs::write(&nadir, "").unwrap();
+    assert!(stderr(&run(), 2).contains(".nadir/runs"));
+    fs::remove_file(&nadir).unwrap();
+
+    fs::create_dir(&artifacts).unwrap();
+    fs::write(artifacts.join("transport-errors"), "").unwrap();
+    assert!(stderr(&run(), 2).contains("artifacts/transport-errors"));
+    assert!(!marker.exists());
+    assert_eq!(fs::read_dir(nadir.join("runs")).unwrap().count(), 0);
+
+    fs::remove_file(artifacts.join("transport-errors")).unwrap();
+    assert!(stderr(&run(), 2).contains("target exited during readiness check"));
+    assert!(marker.exists());
+    assert_eq!(fs::read_dir(nadir.join("runs")).unwrap().count(), 0);
 }
 
 #[test]
@@ -871,7 +1030,6 @@ fn cli_starts_watches_and_stops_the_target_process() {
     let port = free_port();
     let ready = "{ path: /health }";
 
-    // 1. A healthy target is started, used, and stopped.
     let experiment_file = target_experiment(&directory, port, &fixture_command("corrected"), ready);
     let experiment = experiment_file.to_str().unwrap();
     let output = stderr(&cli_elsewhere(&["run", experiment]), 0);
@@ -882,8 +1040,6 @@ fn cli_starts_watches_and_stops_the_target_process() {
         "target still listening after the run"
     );
 
-    // 2. A target that crashes on a variant is a process-exit finding,
-    //    and replay restarts it and reproduces the crash.
     target_experiment(&directory, port, &fixture_command("exit_on_reserved"), ready);
     let output = stderr(&cli_elsewhere(&["run", experiment]), 1);
     assert!(output.contains("Stop reason: ProcessExit"), "{output}");
@@ -914,15 +1070,12 @@ fn cli_starts_watches_and_stops_the_target_process() {
     assert!(output.contains("target process exited unexpectedly"), "{output}");
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
-    // 3. Nadir refuses to start a target when something already owns the port.
     target_experiment(&directory, port, &fixture_command("corrected"), ready);
     let (existing, _) = Fixture::start(port, "corrected");
     let output = stderr(&cli_elsewhere(&["run", experiment]), 2);
     assert!(output.contains("is already accepting connections"), "{output}");
     drop(existing);
 
-    // 4. A target that exits during startup shows its stderr, with hidden values replaced,
-    //    and no run directory is created.
     fs::remove_dir_all(directory.0.join(".nadir")).unwrap();
     fs::write(
         directory.0.join("crash.py"),
@@ -936,12 +1089,10 @@ fn cli_starts_watches_and_stops_the_target_process() {
     let output = stderr(&cli_elsewhere(&["run", experiment]), 2);
     assert!(output.contains("target exited during readiness check"), "{output}");
     assert!(output.contains("boom-marker"), "{output}");
-    // `hidden` lists the password: only its value is replaced, not the line.
     assert!(output.contains("password=[hidden]"), "{output}");
     assert!(!output.contains(PASSWORD), "{output}");
-    assert!(!directory.0.join(".nadir").exists());
+    assert_eq!(fs::read_dir(directory.0.join(".nadir/runs")).unwrap().count(), 0);
 
-    // 5. A target that never becomes ready is stopped after ready.timeout_ms.
     target_experiment(
         &directory,
         port,
@@ -969,7 +1120,6 @@ fn cli_reports_server_errors_as_findings() {
     assert_eq!(finding["violation_category"], "ServerError");
     assert_eq!(finding["step_id"], "post_record");
 
-    // The saved case reproduces the 500 on replay.
     let saved = path_from_output(&output, "case record: ");
     let output = stderr(
         &cli(
@@ -1006,7 +1156,7 @@ os.execv(sys.executable, [sys.executable, "-I", *sys.argv[1:]])
             &format!(r#""launch.py", {}"#, serde_json::to_string(&fixture).unwrap()),
         )
         .replace("../create-record/openapi.yaml", "openapi.yaml")
-        .replace("duration_s: 5", "duration_s: 1");
+        .replace("max_execs: 2000", "max_execs: 5");
     let experiment_file = directory.0.join("probe.yaml");
     fs::write(&experiment_file, source).unwrap();
     fs::write(
@@ -1032,7 +1182,6 @@ os.execv(sys.executable, [sys.executable, "-I", *sys.argv[1:]])
     assert!(output.contains("Replayed case: "), "{output}");
     fs::remove_file(&target_started).unwrap();
 
-    // A record that cannot be replayed fails before any target is started.
     let mut unplayable = case.clone();
     unplayable["regression_plan"] = Value::Null;
     let unplayable_file = directory.0.join("unplayable.json");
@@ -1101,7 +1250,6 @@ fn cli_schema_mode_reports_accepted_invalid_values() {
     for kind in ["null_value", "wrong_type_array", "over_max_length"] {
         assert!(also.contains(kind), "{also}");
     }
-    // A value at the limit and custom values carry no rejection rule.
     assert!(!also.contains("at_max_length") && !also.contains("custom"), "{also}");
 
     let run = read_record(&path_from_output(&output, "Run record: "));
@@ -1110,7 +1258,6 @@ fn cli_schema_mode_reports_accepted_invalid_values() {
     assert_eq!(finding["occurrence_count"], 7);
     assert!(output.lines().any(|line| line == "Findings: 1"), "{output}");
 
-    // The first accepted case (the missing field) replays with the same result.
     let saved = path_from_output(&output, "case record: ");
     assert_eq!(
         read_record(&saved)["regression_plan"]["variant"]["variant_id"]["kind"],
@@ -1145,7 +1292,6 @@ fn cli_fuzz_runs_random_cases_and_replays_them_from_seed_and_iteration() {
     assert!(kept >= 1, "the random phase should hit the 500 at least once: {run}");
     assert_eq!(run["cases"].as_array().unwrap().len() as u64, 7 + kept);
 
-    // Random cases are saved by seed and iteration, and replay regenerates them.
     let random_case = run["cases"]
         .as_array()
         .unwrap()
@@ -1163,7 +1309,6 @@ fn cli_fuzz_runs_random_cases_and_replays_them_from_seed_and_iteration() {
     );
     assert!(output.contains("observed HTTP 500"), "{output}");
 
-    // The same seed produces the same campaign.
     let again = stderr(&cli(&["run", experiment], PASSWORD), 1);
     let again = read_record(&path_from_output(&again, "Run record: "));
     assert_eq!(again["fuzz"]["kept"], run["fuzz"]["kept"]);

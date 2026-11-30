@@ -1,22 +1,11 @@
-//! Finding deduplication and evidence attachment.
-//!
-//! # Design notes
-//!
-//! **Chosen:** deduplication is a pure function of `GroupingKey`. No global
-//! state or side effects. The dedup map is a `HashMap<GroupingKey, FindingGroup>`.
-
 use std::collections::HashMap;
 
 use crate::evaluation::Verdict;
 use crate::exploration::libafl::feedback::CaseSignature;
 use crate::mutation::CasePlan;
 
-// ── Grouping key ───────────────────────────────────────────────────
-
-/// Unique key for deduplicating findings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GroupingKey {
-    /// An oracle failure, grouped by contract fingerprint + violation details.
     OracleFailure {
         contract_fingerprint: [u8; 32],
         kind: FindingKind,
@@ -24,7 +13,6 @@ pub enum GroupingKey {
         oracle_id: String,
         violation_category: String,
     },
-    /// A process exit, grouped by build fingerprint + exit details.
     ProcessExit {
         build_fingerprint: [u8; 32],
         exit_code: Option<i32>,
@@ -38,15 +26,11 @@ pub enum FindingKind {
     ProcessExit,
 }
 
-// ── Finding group ──────────────────────────────────────────────────
-
-/// A deduplicated finding group.
 #[derive(Debug, Clone)]
 pub struct FindingGroup {
     pub key: GroupingKey,
     pub first_occurrence: FindingOccurrence,
     pub occurrence_count: u32,
-    /// At most 16 representative signatures.
     pub representative_signatures: Vec<CaseSignature>,
     pub original_plan: Option<CasePlan>,
     pub minimized_plan: Option<ReductionResult>,
@@ -59,8 +43,6 @@ pub struct FindingOccurrence {
     pub oracle_id: Option<String>,
     pub verdict: Option<Verdict>,
 }
-
-// ── Reduction ──────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct ReductionResult {
@@ -76,9 +58,6 @@ pub enum ReductionStatus {
     BudgetExhausted,
 }
 
-// ── Dedup map ──────────────────────────────────────────────────────
-
-/// Deduplication map: groups findings by their grouping key.
 #[derive(Default)]
 pub struct DedupMap {
     groups: HashMap<GroupingKey, FindingGroup>,
@@ -89,7 +68,6 @@ impl DedupMap {
         Self::default()
     }
 
-    /// Insert or update a finding occurrence.
     pub fn insert(
         &mut self,
         key: GroupingKey,
@@ -125,23 +103,18 @@ impl DedupMap {
         }
     }
 
-    /// Get all finding groups.
     pub fn groups(&self) -> impl Iterator<Item = &FindingGroup> {
         self.groups.values()
     }
 
-    /// Number of distinct finding groups.
     pub fn len(&self) -> usize {
         self.groups.len()
     }
 
-    /// Whether the map is empty.
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

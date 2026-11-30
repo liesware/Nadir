@@ -1,11 +1,3 @@
-//! HTTP request building from resolved operations and case plans.
-//!
-//! # Design notes
-//!
-//! **Chosen:** `build_step_request()` takes a `ResolvedOperation`, bindings,
-//! and a concrete set of replacements, and produces a `ResolvedStepInput`.
-//! This is the bridge between the experiment model and the transport layer.
-
 use serde_json::Value;
 use url::Url;
 
@@ -13,20 +5,12 @@ use super::contract::{request_body_with_example, ResolvedOperation};
 use crate::formats::{json, PayloadFormat};
 use crate::experiment::types::{Binding, BindingValue, CompositePart, JsonExample};
 
-// ── Public types ───────────────────────────────────────────────────
-
-/// A fully resolved HTTP request ready for the transport layer.
 #[derive(Debug, Clone)]
 pub struct ResolvedStepInput {
-    /// Full URL with path parameters substituted.
     pub url: Url,
-    /// HTTP method.
     pub method: String,
-    /// Request headers (including auth, content-type).
     pub headers: Vec<(String, String)>,
-    /// Serialized JSON body, if any.
     pub body: Option<Vec<u8>>,
-    /// Content-Type header value.
     pub content_type: Option<String>,
 }
 
@@ -66,7 +50,6 @@ pub(crate) fn request_diagnostic(
     }
 }
 
-/// Errors during input building.
 #[derive(Debug, thiserror::Error)]
 pub enum InputBuildError {
     #[error("unsupported content type: {0}")]
@@ -83,15 +66,8 @@ pub enum InputBuildError {
     JsonRename(&'static str),
 }
 
-// Re-export from experiment types
 pub use crate::experiment::types::ReplacementValue;
 
-// ── Builder ────────────────────────────────────────────────────────
-
-/// Build a fully resolved HTTP request for a step.
-///
-/// Bindings are applied first (overriding example values), then
-/// replacements (from mutation) are applied on top.
 pub fn build_step_request(
     operation: &ResolvedOperation,
     bindings: &[Binding],
@@ -114,7 +90,6 @@ pub(crate) fn build_step_request_with_example(
     let mut headers = build_headers(operation, bindings, replacements, format);
     let (body_bytes, content_type) = match json_example {
         Some(JsonExample::Syntax { fixture }) => {
-            // Named syntax fixtures must reach the JSON parser as JSON.
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
             headers.push(("Content-Type".into(), format.media_type().into()));
             (Some(fixture.bytes().to_vec()), Some(format.media_type().into()))
@@ -129,7 +104,6 @@ pub(crate) fn build_step_request_with_example(
                 (None, None)
             } else {
                 let mut bytes = format.encode(&body)?;
-                // `use: body`: break the serialized text; Content-Type stays.
                 if let Some(JsonExample::Edits { edits }) = json_example {
                     bytes = crate::mutation::body::apply(&String::from_utf8_lossy(&bytes), edits).into_bytes();
                 }
@@ -146,8 +120,6 @@ pub(crate) fn build_step_request_with_example(
         content_type,
     })
 }
-
-// ── Replacements ───────────────────────────────────────────────────
 
 fn apply_replacements(mut body: Value, replacements: &[(String, ReplacementValue)]) -> Value {
     for (selector, value) in replacements {
@@ -175,9 +147,6 @@ fn apply_replacements(mut body: Value, replacements: &[(String, ReplacementValue
     body
 }
 
-// ── URL construction ───────────────────────────────────────────────
-
-/// Characters a mutated path value keeps as they are: RFC 3986 unreserved.
 const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -192,8 +161,6 @@ fn build_url(
 ) -> Result<Url, InputBuildError> {
     let mut path = operation.path_template.clone();
 
-    // A mutated path value replaces the bound one, encoded as one segment so
-    // `../` or `?` stay inside it. `Absent` leaves the segment empty.
     for (selector, value) in replacements {
         let Some(name) = selector.strip_prefix("path.") else {
             continue;
@@ -208,7 +175,6 @@ fn build_url(
         path = path.replace(&format!("{{{name}}}"), &encoded);
     }
 
-    // Substitute path parameters from bindings
     for binding in bindings {
         if let crate::experiment::selectors::InputSelector::PathParam(ref name) = binding.selector {
             let value_str = binding_value_to_string(&binding.value);
@@ -239,8 +205,6 @@ fn binding_value_to_string(value: &BindingValue) -> String {
     }
 }
 
-// ── Headers ────────────────────────────────────────────────────────
-
 fn build_headers(
     operation: &ResolvedOperation,
     bindings: &[Binding],
@@ -249,7 +213,6 @@ fn build_headers(
 ) -> Vec<(String, String)> {
     let mut headers = Vec::new();
 
-    // Apply header bindings
     for binding in bindings {
         if let crate::experiment::selectors::InputSelector::HeaderParam(ref name) = binding.selector
         {
@@ -258,9 +221,6 @@ fn build_headers(
         }
     }
 
-    // Apply header replacements: a mutated header replaces the bound one
-    // (names compare case-insensitively), so it is never sent twice.
-    // `Absent` leaves it out.
     for (selector, value) in replacements {
         if let Some(name) = selector.strip_prefix("header.") {
             headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
@@ -275,7 +235,6 @@ fn build_headers(
         }
     }
 
-    // Add Content-Type for JSON bodies
     if operation.request_body.is_some()
         && !headers
             .iter()
@@ -286,8 +245,6 @@ fn build_headers(
 
     headers
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -347,7 +304,6 @@ mod tests {
         assert_eq!(path(ReplacementValue::Absent), "/templates/");
         assert_eq!(path(ReplacementValue::JsonString("ok-1._~".into())), "/templates/ok-1._~");
 
-        // A path selector never touches the body.
         let create = contract.operation_by_id("createRecord").unwrap();
         let plain = build_step_request(create, &[], &[], &base_url).unwrap();
         let with_path = build_step_request(
@@ -396,7 +352,6 @@ mod tests {
         )]);
         assert_eq!(typed["title"], serde_json::json!([1, 2]));
 
-        // Removing a field that is not there leaves the body unchanged.
         let untouched = body(&[("body.nope.deeper".into(), ReplacementValue::Absent)]);
         assert_eq!(untouched, body(&[]));
     }

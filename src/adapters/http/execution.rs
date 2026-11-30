@@ -1,5 +1,3 @@
-//! Execution and workflow metadata for the HTTP adapter.
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +12,6 @@ use super::template;
 use super::transport::HttpClient;
 use crate::inspect::{Control, RequestTemplate, ResponseView};
 
-/// Response bytes passed to `debug`; the display shows one row anyway.
 const INSPECTED_BODY_BYTES: usize = 4096;
 use crate::adapters::{AdapterExecution, StepProtocol, StepInput};
 use crate::execution::runner::{PrepareError, RunError, StepOutcome};
@@ -66,8 +63,6 @@ impl HttpStepProtocol {
     }
 }
 
-/// The step's bindings plus `Authorization: Bearer <token>` when the step
-/// authenticates. Shared with `http_raw`.
 pub(crate) fn bindings_with_auth<'a>(
     bindings: &'a [Binding],
     authorization: Option<&Value>,
@@ -117,15 +112,24 @@ impl StepProtocol for HttpStepProtocol {
                 return Err(RunError::StoppedByUser);
             }
         }
+        let (at, run_limited) = input.deadline.limit(self.client.timeout());
+        if input.deadline.expired() {
+            return Ok(AdapterExecution::deadline_expired());
+        }
         let before = self.client.requests_sent();
         let result = self
             .client
-            .execute(&request)
+            .execute_until(&request, at)
             .map(StepObservation::Http)
-            .map_err(|error| StepOutcome::TransportError {
-                error: error.to_string(),
-                transport_reason: Some(error.reason()),
-                transport_phase: error.phase(),
+            .map_err(|error| {
+                if run_limited && matches!(error, super::transport::TransportError::Timeout(_)) {
+                    return StepOutcome::DeadlineExpired;
+                }
+                StepOutcome::TransportError {
+                    error: error.to_string(),
+                    transport_reason: Some(error.reason()),
+                    transport_phase: error.phase(),
+                }
             });
         if let Some(inspection) = inspection.as_mut() {
             let response = match &result {
@@ -161,10 +165,6 @@ impl StepProtocol for HttpStepProtocol {
             return false;
         };
         match (parse_input_selector(selector), value) {
-            // The header must still be a declared parameter, or one the step
-            // binds (an API key is a security scheme, not a parameter). Values
-            // are not checked against the enum: mutated values leave it on
-            // purpose.
             (Ok(InputSelector::HeaderParam(header)), ReplacementValue::HeaderAscii(_) | ReplacementValue::Absent) => {
                 operation.header_params.iter().any(|param| param.name.eq_ignore_ascii_case(&header))
                     || step.bindings.iter().any(|binding| matches!(
@@ -172,12 +172,9 @@ impl StepProtocol for HttpStepProtocol {
                         InputSelector::HeaderParam(bound) if bound.eq_ignore_ascii_case(&header)
                     ))
             }
-            // A path value needs its parameter in the path template.
             (Ok(InputSelector::PathParam(name)), ReplacementValue::JsonString(_) | ReplacementValue::Absent) => {
                 operation.path_params.iter().any(|param| param.name == name)
             }
-            // Typed values and removals come from the field's schema or the
-            // experiment itself, so the field only has to still exist.
             (Ok(InputSelector::BodyField(path)), ReplacementValue::JsonValue(_))
             | (Ok(InputSelector::BodyField(path)), ReplacementValue::Absent) => {
                 operation.request_body.as_ref().is_some_and(|body| {
@@ -216,7 +213,6 @@ impl StepProtocol for HttpStepProtocol {
         let operation = self.contract()?.operation(&step.operation_key)?;
         template::request_template(operation, step, self.client.base_url())
     }
-
 }
 
 pub(crate) fn baseline_value(
@@ -224,7 +220,6 @@ pub(crate) fn baseline_value(
     step: &Step,
     selector: &str,
 ) -> Option<ReplacementValue> {
-    // Header and path values: the literal `bind`, when there is one.
     if let Ok(target @ (InputSelector::HeaderParam(_) | InputSelector::PathParam(_))) =
         parse_input_selector(selector)
     {
@@ -258,4 +253,3 @@ pub(crate) fn baseline_value(
         .map_or_else(|| value.to_string(), str::to_owned);
     Some(ReplacementValue::JsonString(text))
 }
-

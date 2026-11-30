@@ -1,15 +1,7 @@
-//! On-disk artifact storage and corpus import/export.
-//!
-//! # Design notes
-//!
-//! **Chosen:** artifacts are stored under `.nadir/runs/<run-id>/` in the
-//! experiment directory. Each case gets `cases/<NNNN>.json`, findings get
-//! `findings/<NNNN>.json`, and the corpus uses SHA-256 filenames.
-
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::Duration;
 
 use crate::artifacts::{FuzzCaseRef, FuzzRecord, 
     regression_record, CaseRecord, CorpusEntryRecord, FindingRecord, RegressionPlan, RunRecord,
@@ -20,7 +12,8 @@ use crate::execution::diagnostic::{ExecutionDiagnostic, ExecutionOutcome};
 use crate::exploration::EnumerationResult;
 use crate::finding::{DedupMap, GroupingKey};
 
-/// Errors during storage operations.
+mod incident;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("I/O error: {0}")]
@@ -43,18 +36,21 @@ pub enum StorageError {
         path: PathBuf,
         source: serde_yaml::Error,
     },
+    #[error("{publication}. Could not recover incident at {path}: {source}")]
+    IncidentRecovery {
+        path: PathBuf,
+        publication: Box<StorageError>,
+        source: io::Error,
+    },
 }
 
-/// Generates a run ID in the format `YYYYMMDDTHHMMSSZ-XXXXXX`.
 pub fn generate_run_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let secs = now.as_secs();
-    // Simple format: timestamp + random suffix
     let suffix = (uuid::Uuid::new_v4().as_u128() & 0xff_ffff) as u32;
-    // Use chrono-like formatting manually for zero deps
     let total_days = secs / 86400;
     let mut y = 1970u64;
     let mut d = total_days;
@@ -94,11 +90,9 @@ fn is_leap(y: u64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-/// A reserved destination for a run; reservation succeeds before any requests are sent.
 pub(crate) struct RunDirectory {
     id: String,
     path: PathBuf,
-    started: Instant,
 }
 
 pub(crate) struct WrittenRun {
@@ -122,14 +116,14 @@ impl RunDirectory {
             let path = root.join(&id);
             match fs::create_dir(&path) {
                 Ok(()) => {
-                    let cases = path.join("cases");
+                    let reserved = Self { id, path };
+                    let cases = reserved.path.join("cases");
                     fs::create_dir(&cases)
                         .map_err(|source| path_error("creating", &cases, source))?;
-                    return Ok(Self {
-                        id,
-                        path,
-                        started: Instant::now(),
-                    });
+                    probe_directory(&reserved.path, |temporary, destination| fs::rename(temporary, destination))?;
+                    probe_directory(&cases, |temporary, destination| fs::rename(temporary, destination))?;
+                    incident::prepare_destinations(experiment_directory)?;
+                    return Ok(reserved);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(source) => return Err(path_error("creating", &path, source)),
@@ -143,11 +137,12 @@ impl RunDirectory {
         result: &EnumerationResult,
         diagnostic_secrets: &[String],
         transport_errors: u64,
+        elapsed: Duration,
     ) -> Result<WrittenRun, StorageError> {
         let mut record = RunRecord::new(
             configuration.experiment.name.clone(),
             result.stop_reason.clone(),
-            self.started.elapsed().as_millis() as u64,
+            elapsed.as_millis() as u64,
         );
         record.provenance.started_at = self.id.split('-').next().unwrap_or_default().into();
         record.experiment_fingerprint = Some(configuration.sha256.clone());
@@ -164,23 +159,21 @@ impl RunDirectory {
             incomplete: summary.incomplete,
         });
         record.findings = finding_records(&result.findings);
+        record.counters.cases_executed = result.totals.cases_executed;
+        record.counters.requests_sent = result.totals.requests_sent;
         record.counters.findings_count = result.findings.len() as u32;
         record.counters.transport_errors = transport_errors;
         let mut case_paths = Vec::new();
-        for (index, evaluated) in std::iter::once(&result.baseline_case)
-            .chain(&result.cases)
-            .enumerate()
-        {
+        for (index, evaluated) in result.saved_cases().enumerate() {
             let case = case_record(configuration, evaluated, index as u32, diagnostic_secrets);
             case_paths.push(write_case_record(&self.path, &case)?);
-            record.counters.cases_executed += 1;
-            record.counters.requests_sent += evaluated.execution.requests_sent;
             if index == 0 {
                 record.baseline_case = Some(case);
             } else {
                 record.cases.push(case);
             }
         }
+        record.counters.cases_saved = Some(case_paths.len() as u64);
         let run_file = self.path.join("run.json");
         write_json(&run_file, &record)?;
         Ok(WrittenRun {
@@ -188,6 +181,13 @@ impl RunDirectory {
             run_file,
             case_paths,
         })
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(self.path.join("cases"));
+        let _ = fs::remove_dir(&self.path);
     }
 }
 
@@ -250,7 +250,6 @@ fn finding_records(findings: &DedupMap) -> Vec<FindingRecord> {
     records
 }
 
-/// The record of one executed case, with the plan `replay` needs.
 pub(crate) fn case_record(
     configuration: &ResolvedExperiment,
     evaluated: &EvaluatedCase,
@@ -295,8 +294,13 @@ pub(crate) fn case_record(
                 case: case.clone(),
             });
         }
-        ExecutedPlan::EnvFile { step_id, name } => {
-            plan.envfile = Some(crate::artifacts::EnvFileRef { step_id: step_id.clone(), name: name.clone() });
+        ExecutedPlan::EnvFile { step_id, name, file, base_sha256 } => {
+            plan.envfile = Some(crate::artifacts::EnvFileRef {
+                step_id: step_id.clone(),
+                name: name.clone(),
+                file: Some(file.clone()),
+                base_sha256: Some(base_sha256.clone()),
+            });
         }
         ExecutedPlan::Malform { step_id, malformation } => {
             plan.malform = Some(crate::artifacts::MalformRef {
@@ -311,7 +315,6 @@ pub(crate) fn case_record(
     case
 }
 
-/// Folder for crash records, next to the experiment file.
 pub const CRASHES_DIR: &str = "artifacts/crashes";
 pub const TRANSPORT_ERRORS_DIR: &str = "artifacts/transport-errors";
 
@@ -328,7 +331,21 @@ pub(crate) fn write_crash_record(
     experiment_directory: &Path,
     record: &CaseRecord,
 ) -> Result<PathBuf, StorageError> {
-    write_case_artifact(&experiment_directory.join(CRASHES_DIR), record, None)
+    let directory = experiment_directory.join(CRASHES_DIR);
+    fs::create_dir_all(&directory).map_err(|source| path_error("creating", &directory, source))?;
+    let json = serde_json::to_vec_pretty(record)?;
+    loop {
+        let path = directory.join(crash_file_name());
+        let yaml = path.with_extension("yaml");
+        if yaml.try_exists().map_err(|source| path_error("checking", &yaml, source))? {
+            continue;
+        }
+        match publish_file(&path, &json, |temporary| fs::hard_link(temporary, &path)) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(path_error("publishing", &path, source)),
+        }
+    }
 }
 
 pub(crate) fn write_execution_diagnostic(
@@ -342,46 +359,9 @@ pub(crate) fn write_execution_diagnostic(
         ExecutionOutcome::ProcessExit { .. } => CRASHES_DIR,
         ExecutionOutcome::TransportError { .. } => TRANSPORT_ERRORS_DIR,
     };
-    write_case_artifact(&experiment_directory.join(folder), &evidence, Some(diagnostic))
+    incident::write_pair(experiment_directory, folder, &evidence, diagnostic)
 }
 
-fn write_case_artifact(
-    directory: &Path,
-    record: &CaseRecord,
-    diagnostic: Option<&ExecutionDiagnostic<'_>>,
-) -> Result<PathBuf, StorageError> {
-    fs::create_dir_all(directory).map_err(|source| path_error("creating", directory, source))?;
-    let json = serde_json::to_vec_pretty(record)?;
-    loop {
-        let name = crash_file_name();
-        let json_path = directory.join(&name);
-        let yaml_path = json_path.with_extension("yaml");
-        if yaml_path.try_exists().map_err(|source| path_error("checking", &yaml_path, source))? {
-            continue;
-        }
-        match publish_file(&json_path, &json, |temporary| fs::hard_link(temporary, &json_path)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(source) => return Err(path_error("publishing", &json_path, source)),
-        }
-        let Some(diagnostic) = diagnostic else {
-            return Ok(json_path);
-        };
-        let artifact = DiagnosticArtifact {
-            artifact_version: 1,
-            case_id: &record.case_id,
-            case_record: &name,
-            diagnostic,
-        };
-        let yaml = serde_yaml::to_string(&artifact)
-            .map_err(|source| StorageError::SerializeYaml { path: yaml_path.clone(), source })?;
-        publish_file(&yaml_path, yaml.as_bytes(), |temporary| fs::hard_link(temporary, &yaml_path))
-            .map_err(|source| path_error("publishing", &yaml_path, source))?;
-        return Ok(yaml_path);
-    }
-}
-
-/// `27-11-2026-184512-a3f9c1.json`: local time, then six random hex digits.
 fn crash_file_name() -> String {
     let suffix = (uuid::Uuid::new_v4().as_u128() & 0xff_ffff) as u32;
     let now = jiff::ZonedDateTime::now();
@@ -419,15 +399,34 @@ fn publish_file(
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| publish(&temporary));
-    let _ = fs::remove_file(&temporary);
-    result
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let result = write_and_sync(file, bytes).and_then(|()| publish(&temporary));
+    let cleanup = remove_file_if_present(&temporary);
+    result.and(cleanup)
 }
 
-/// Write a finding record to `findings/<NNNN>.json`.
+fn write_and_sync(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn remove_file_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn probe_directory(
+    directory: &Path,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), StorageError> {
+    let path = directory.join(format!(".nadir-probe-{}", uuid::Uuid::new_v4()));
+    publish_file(&path, b"nadir", |temporary| publish(temporary, &path))
+        .map_err(|source| path_error("checking write access at", &path, source))?;
+    fs::remove_file(&path).map_err(|source| path_error("removing write probe", &path, source))
+}
+
 pub fn write_finding_record(
     run_dir: &Path,
     index: usize,
@@ -442,7 +441,6 @@ pub fn write_finding_record(
     Ok(())
 }
 
-/// Write a corpus entry to `corpus/<sha256>.json`.
 pub fn write_corpus_entry(run_dir: &Path, entry: &CorpusEntryRecord) -> Result<(), StorageError> {
     let corpus_dir = run_dir.join("corpus");
     fs::create_dir_all(&corpus_dir)?;
@@ -453,34 +451,29 @@ pub fn write_corpus_entry(run_dir: &Path, entry: &CorpusEntryRecord) -> Result<(
     Ok(())
 }
 
-/// Load a case record from a saved JSON file.
 pub fn load_case_record(path: &Path) -> Result<CaseRecord, StorageError> {
     let json = fs::read_to_string(path)?;
     let record: CaseRecord = serde_json::from_str(&json)?;
     Ok(record)
 }
 
-/// Load a finding record from a saved JSON file.
 pub fn load_finding_record(path: &Path) -> Result<FindingRecord, StorageError> {
     let json = fs::read_to_string(path)?;
     let record: FindingRecord = serde_json::from_str(&json)?;
     Ok(record)
 }
 
-// ── Tests ──────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir() -> PathBuf {
+    pub(super) fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("nadir_storage_{}", uuid::Uuid::new_v4()))
     }
 
     #[test]
     fn test_run_id_format() {
         let id = generate_run_id();
-        // Should match YYYYMMDDTHHMMSSZ-XXXXXX
         assert!(id.contains('T'), "missing T separator: {}", id);
         assert!(id.contains('Z'), "missing Z: {}", id);
         assert!(id.contains('-'), "missing dash: {}", id);
@@ -593,7 +586,6 @@ mod tests {
 
     #[test]
     fn test_case_numbering() {
-        // Baseline is 0000, subsequent cases increment
         assert_eq!(format!("{:04}.json", 0u32), "0000.json");
         assert_eq!(format!("{:04}.json", 5u32), "0005.json");
         assert_eq!(format!("{:04}.json", 9999u32), "9999.json");

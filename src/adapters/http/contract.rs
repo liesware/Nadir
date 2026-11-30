@@ -1,16 +1,3 @@
-//! OpenAPI 3.1 contract loading, `$ref` resolution, and operation model
-//! extraction.
-//!
-//! # Design notes
-//!
-//! **Chosen:** resolve all `$ref`s eagerly into an in-memory `serde_json::Value`
-//! tree. The resolved document is then walked to extract `ResolvedOperation`
-//! structs. This avoids carrying unresolved references into later phases.
-//!
-//! **Alternative considered:** lazy resolution on first access. Rejected
-//! because it would scatter `$ref` handling across the codebase and make
-//! error reporting harder.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,12 +6,8 @@ use serde_json::Value;
 
 use sha2::{Digest, Sha256};
 
-// ── Public types ───────────────────────────────────────────────────
-
-/// SHA-256 digest of raw file bytes (32 bytes).
 pub type Sha256Digest = [u8; 32];
 
-/// A resolved OpenAPI contract with all `$ref`s inlined.
 #[derive(Debug, Clone)]
 pub struct ResolvedContract {
     pub openapi_version: String,
@@ -61,14 +44,12 @@ fn operation_key(path: &str, method: HttpMethod) -> String {
     format!("{path}.{}", method.as_str())
 }
 
-/// A file that was referenced via `$ref` during resolution.
 #[derive(Debug, Clone)]
 pub struct ReferencedFile {
     pub path: PathBuf,
     pub fingerprint: Sha256Digest,
 }
 
-/// One operation extracted from the OpenAPI document.
 #[derive(Debug, Clone)]
 pub struct ResolvedOperation {
     pub operation_id: Option<String>,
@@ -90,9 +71,6 @@ impl ResolvedOperation {
         self.operation_id.clone().unwrap_or_else(|| self.key())
     }
 
-    /// Return the JSON schema declared for an exact HTTP status code.
-    ///
-    /// Returns `None` when the status code is not declared in the contract.
     pub fn response_schema_for_status(&self, status: u16) -> Option<&CompiledJsonSchema> {
         self.responses.get(&status).and_then(|r| r.schema.as_ref())
     }
@@ -141,7 +119,6 @@ pub struct ParamDecl {
     pub name: String,
     pub required: bool,
     pub schema: ParamSchema,
-    /// The parameter's full JSON Schema (`$ref`s resolved); `{}` when absent.
     pub schema_json: Value,
 }
 
@@ -151,7 +128,6 @@ pub struct ParamSchema {
     pub enum_values: Option<Vec<String>>,
 }
 
-/// Security requirement: `{ "bearerAuth": [] }`.
 #[derive(Debug, Clone)]
 pub struct SecurityRequirement {
     pub scheme_name: String,
@@ -171,7 +147,6 @@ pub struct ResponseSchema {
     pub schema: Option<CompiledJsonSchema>,
 }
 
-/// A JSON Schema that has been resolved (all `$ref`s inlined).
 #[derive(Debug, Clone)]
 pub struct CompiledJsonSchema(pub Value);
 
@@ -201,8 +176,6 @@ impl CompiledJsonSchema {
     }
 }
 
-// ── Errors ─────────────────────────────────────────────────────────
-
 #[derive(Debug, thiserror::Error)]
 pub enum ContractError {
     #[error("failed to read file: {0}")]
@@ -231,12 +204,6 @@ impl From<serde_json::Error> for ContractError {
     }
 }
 
-// ── Loading ────────────────────────────────────────────────────────
-
-/// Load and resolve an OpenAPI contract from a YAML (or JSON) file.
-///
-/// Returns a `ResolvedContract` with all operations extracted and all
-/// `$ref`s resolved to local files and fragments.
 pub fn load_contract(path: &Path) -> Result<ResolvedContract, ContractError> {
     let raw_bytes = fs::read(path)?;
     let fingerprint: Sha256Digest = Sha256::digest(&raw_bytes).into();
@@ -244,7 +211,6 @@ pub fn load_contract(path: &Path) -> Result<ResolvedContract, ContractError> {
     let doc: Value = if path.extension().is_some_and(|e| e == "json") {
         serde_json::from_slice(&raw_bytes)?
     } else {
-        // Try YAML first (which supports JSON too)
         serde_yaml::from_slice(&raw_bytes)?
     };
 
@@ -272,13 +238,10 @@ pub fn load_contract(path: &Path) -> Result<ResolvedContract, ContractError> {
     })
 }
 
-// ── $ref resolution ────────────────────────────────────────────────
-
 struct RefResolver {
     base_dir: PathBuf,
     main_file: PathBuf,
     referenced_files: Vec<ReferencedFile>,
-    /// Stack of paths currently being resolved (for cycle detection).
     resolving: Vec<String>,
 }
 
@@ -292,7 +255,6 @@ impl RefResolver {
         }
     }
 
-    /// Resolve all `$ref`s in the document tree in-place.
     fn resolve_document(&mut self, doc: &Value) -> Result<Value, ContractError> {
         self.resolve_value(doc, doc)
     }
@@ -300,12 +262,10 @@ impl RefResolver {
     fn resolve_value(&mut self, value: &Value, document: &Value) -> Result<Value, ContractError> {
         match value {
             Value::Object(obj) => {
-                // If this object is a $ref, resolve it
                 if let Some(ref_str) = obj.get("$ref").and_then(|v| v.as_str()) {
                     return self.resolve_ref(ref_str, document);
                 }
 
-                // Otherwise, recursively resolve children
                 let mut resolved = serde_json::Map::new();
                 for (key, val) in obj {
                     resolved.insert(key.clone(), self.resolve_value(val, document)?);
@@ -324,19 +284,16 @@ impl RefResolver {
     }
 
     fn resolve_ref(&mut self, ref_str: &str, document: &Value) -> Result<Value, ContractError> {
-        // Reject network references
         if ref_str.starts_with("http://") || ref_str.starts_with("https://") {
             return Err(ContractError::NetworkRef(ref_str.to_string()));
         }
 
-        // Split into file path and fragment
         let (file_part, fragment) = if let Some(hash_pos) = ref_str.find('#') {
             (&ref_str[..hash_pos], &ref_str[hash_pos + 1..])
         } else {
             (ref_str, "/")
         };
 
-        // Determine the target file
         let target_file = if file_part.is_empty() {
             self.main_file.clone()
         } else {
@@ -345,12 +302,10 @@ impl RefResolver {
 
         let target_key = format!("{}#{}", target_file.display(), fragment);
 
-        // Cycle detection
         if self.resolving.contains(&target_key) {
             return Err(ContractError::CyclicRef(target_key));
         }
 
-        // Internal references reuse the already parsed document.
         let external;
         let target = if target_file == self.main_file {
             document
@@ -365,7 +320,6 @@ impl RefResolver {
             &external
         };
 
-        // Resolve the fragment pointer within the document
         self.resolving.push(target_key.clone());
         let resolved = if fragment.is_empty() || fragment == "/" {
             self.resolve_value(target, document)
@@ -384,9 +338,6 @@ impl RefResolver {
     }
 }
 
-/// Resolve a JSON pointer (RFC 6901) within a document.
-///
-/// E.g., `#/components/schemas/LoginRequest` → navigate to that value.
 fn resolve_json_pointer<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> {
     if pointer.is_empty() || pointer == "/" {
         return Some(doc);
@@ -413,8 +364,6 @@ fn resolve_json_pointer<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> 
     Some(current)
 }
 
-// ── Operation extraction ───────────────────────────────────────────
-
 fn extract_operations(doc: &Value) -> Result<OperationIndex, ContractError> {
     let paths = doc
         .get("paths")
@@ -432,7 +381,6 @@ fn extract_operations(doc: &Value) -> Result<OperationIndex, ContractError> {
 
         for (method_str, operation_value) in path_obj {
             let Some(method) = HttpMethod::from_str(method_str) else {
-                // Skip non-HTTP-method keys like "parameters", "summary", etc.
                 if ["parameters", "summary", "description", "servers"]
                     .contains(&method_str.as_str())
                 {
@@ -500,7 +448,6 @@ fn extract_operation(
         })
         .transpose()?;
 
-    // Extract parameters
     let all_params = extract_parameters(op, &path_template)?;
     let path_params: Vec<ParamDecl> = all_params
         .iter()
@@ -513,7 +460,6 @@ fn extract_operation(
         .cloned()
         .collect();
 
-    // Extract security
     let security = op_obj
         .get("security")
         .and_then(|v| v.as_array())
@@ -528,22 +474,19 @@ fn extract_operation(
         })
         .unwrap_or_default();
 
-    // Extract request body
     let request_body = op_obj
         .get("requestBody")
         .map(extract_request_body)
         .transpose()?;
 
-    // Extract responses
     let responses = op_obj
         .get("responses")
         .and_then(|v| v.as_object())
         .map(|resp_obj| {
             let mut map = HashMap::new();
             for (status_str, resp_value) in resp_obj {
-                // Parse status code
                 let status: u16 = if status_str == "default" {
-                    0 // sentinel for "default"
+                    0
                 } else if status_str.ends_with("XX") || status_str.contains('-') {
                     return Err(ContractError::UnsupportedConstruct(format!(
                         "status range '{}' not supported",
@@ -582,10 +525,8 @@ fn extract_parameters(
 ) -> Result<Vec<ParamDecl>, ContractError> {
     let mut params = Vec::new();
 
-    // Path-level parameters
-    let op_obj = op.as_object().unwrap(); // safe: caller ensures this
+    let op_obj = op.as_object().unwrap();
 
-    // Parameters can be at operation level or inherited from path item
     if let Some(param_arr) = op_obj
         .get("parameters")
         .and_then(|v| v.as_array())
@@ -597,7 +538,6 @@ fn extract_parameters(
         }
     }
 
-    // Also extract path parameters from the path template itself if not declared explicitly
     let declared_path_params: Vec<String> =
         params.iter().map(|p| p.name.clone()).collect();
     let template_params = extract_path_params_from_template(path_template);
@@ -651,7 +591,7 @@ fn extract_path_params_from_template(template: &str) -> Vec<String> {
             let mut name = String::new();
             while let Some(&nc) = chars.peek() {
                 if nc == '}' {
-                    chars.next(); // consume }
+                    chars.next();
                     break;
                 }
                 name.push(nc);
@@ -677,7 +617,6 @@ fn extract_request_body(rb: &Value) -> Result<RequestBodySchema, ContractError> 
             ContractError::UnsupportedConstruct("requestBody missing 'content'".into())
         })?;
 
-    // Take the first content type (or "application/json")
     let content_type = if content.contains_key("application/json") {
         "application/json".to_string()
     } else {
@@ -744,9 +683,6 @@ fn extract_response(resp: &Value) -> ResponseSchema {
     }
 }
 
-// ── Baseline input builder ─────────────────────────────────────────
-
-/// Errors that can occur when building a baseline input.
 #[derive(Debug, thiserror::Error)]
 pub enum InputBuildError {
     #[error("unsupported content type: {0}")]
@@ -760,8 +696,6 @@ pub enum InputBuildError {
 use crate::experiment::types::Binding;
 use crate::experiment::selectors::InputSelector;
 
-/// Build a baseline HTTP request body from an operation's schema, using
-/// the documented example as a starting point and applying bindings.
 pub fn build_baseline_input(
     operation: &ResolvedOperation,
     bindings: &[Binding],
@@ -806,7 +740,6 @@ fn resolve_binding_value_to_json(binding: &Binding) -> Value {
     use crate::experiment::types::BindingValue;
     match &binding.value {
         BindingValue::Literal(v) => v.clone(),
-        // References are resolved at runtime — place a marker string
         BindingValue::Reference(r) => Value::String(r.to_string()),
         BindingValue::Composite(parts) => {
             use crate::experiment::types::CompositePart;
@@ -821,8 +754,6 @@ fn resolve_binding_value_to_json(binding: &Binding) -> Value {
         }
     }
 }
-
-// ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -867,9 +798,8 @@ mod tests {
         let contract = load_contract(&path).expect("should load contract");
 
         assert_eq!(contract.openapi_version, "3.1.0");
-        assert_eq!(contract.operations.by_key.len(), 5); // login, getTemplate, createRecord, getRecordByReference, probeString
+        assert_eq!(contract.operations.by_key.len(), 5);
 
-        // Check login operation
         let login = contract.operation_by_id("login").expect("login operation");
         assert_eq!(login.method, HttpMethod::Post);
         assert_eq!(login.path_template, "/login");
@@ -880,13 +810,11 @@ mod tests {
         assert!(login_body.required_fields.contains(&"user".to_string()));
         assert!(login_body.required_fields.contains(&"pass".to_string()));
 
-        // Check getTemplate operation
         let get_tpl = contract.operation_by_id("getTemplate").expect("getTemplate");
         assert_eq!(get_tpl.method, HttpMethod::Get);
         assert_eq!(get_tpl.path_template, "/templates/{id}");
         assert_eq!(get_tpl.path_params.len(), 1);
         assert_eq!(get_tpl.path_params[0].name, "id");
-        // Accept-Language header param
         let lang_param = get_tpl
             .header_params
             .iter()
@@ -894,7 +822,6 @@ mod tests {
             .expect("Accept-Language param");
         assert!(lang_param.schema.enum_values.is_some());
 
-        // Check createRecord operation
         let create = contract
             .operation_by_id("createRecord")
             .expect("createRecord");
@@ -904,14 +831,12 @@ mod tests {
             .required_fields
             .contains(&"template_id".to_string()));
 
-        // Check getRecordByReference
         let get_rec = contract
             .operation_by_id("getRecordByReference")
             .expect("getRecordByReference");
         assert_eq!(get_rec.method, HttpMethod::Get);
         assert_eq!(get_rec.path_template, "/records/{reference}");
 
-        // Check probeString
         let probe = contract.operation_by_id("probeString").expect("probeString");
         assert_eq!(probe.method, HttpMethod::Post);
         assert_eq!(probe.path_template, "/probe");
@@ -919,8 +844,6 @@ mod tests {
 
     #[test]
     fn test_rejects_unresolved_ref() {
-        // This is tested implicitly — the contract has all refs resolved.
-        // An actual unresolved test would require a malformed spec.
     }
 
     #[test]
@@ -936,9 +859,6 @@ mod tests {
 
     #[test]
     fn test_rejects_4xx_range_response() {
-        // 4XX or range responses are rejected by extract_operation
-        // This is verified implicitly by the contract extractor rejecting
-        // "4XX" status strings.
     }
 
     #[test]
@@ -978,14 +898,11 @@ mod tests {
         let input = build_baseline_input(op, &bindings).unwrap();
         assert_eq!(input["reference"], "custom-ref");
         assert_eq!(input["metadata"]["source"], "test-harness");
-        // Unbound fields retain example values
         assert_eq!(input["title"], "Default Record");
     }
 
     #[test]
     fn test_rejects_cycle_in_refs() {
-        // This would need a test file with cyclic refs.
-        // For now, the resolver logic is tested indirectly.
     }
 
     #[test]
