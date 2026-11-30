@@ -309,12 +309,20 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
 }
 
 const MAX_FLIPS: u16 = 4096;
+const MAX_FLIP_REPEATS: u16 = 100;
 
 fn validate_flips(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
-    let Some(count) = mutator.flips else { return Ok(()) };
+    let Some(flips) = mutator.flips else { return Ok(()) };
     let id = &step.id;
-    if count == 0 || count > MAX_FLIPS {
+    let (min, max, each) = flips.bounds();
+    if min == 0 || max > MAX_FLIPS {
         return Err(format!("step '{id}': flips must be between 1 and {MAX_FLIPS}"));
+    }
+    if min > max {
+        return Err(format!("step '{id}': flips min ({min}) must not exceed max ({max})"));
+    }
+    if each.is_some_and(|each| each == 0 || each > MAX_FLIP_REPEATS) {
+        return Err(format!("step '{id}': flips each must be between 1 and {MAX_FLIP_REPEATS}"));
     }
     match mutator.r#use.as_str() {
         "body" if mutator.edits.is_some() => Err(format!("step '{id}': use: body takes flips or edits, not both")),
@@ -1122,6 +1130,7 @@ mod tests {
             openapi: "openapi.yaml".into(),
             timeout_ms: 2000,
             max_path_chars: None,
+            remote: false,
         });
         let mut step = make_step("http-step");
         step.cases = Some(RawStepCases {

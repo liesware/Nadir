@@ -104,6 +104,7 @@ enum VariantId {
     Header(usize),
     Absent,
     Line { line: usize, file: u64 },
+    Flips { count: usize, repeat: usize },
 }
 
 const EDGE_CASES_V1: [VariantId; 5] = [
@@ -175,14 +176,39 @@ pub(crate) fn envar_catalog(unconstrained: bool) -> Vec<(String, String)> {
 const MAX_GENERATED_LENGTH: u64 = 1 << 20;
 const MAX_GENERATED_ITEMS: u64 = 1000;
 
-fn field_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, ReplacementValue)> {
+fn field_variants(
+    step: &Step,
+    descriptor: &PartDescriptor,
+    baseline: Option<&ReplacementValue>,
+) -> Vec<(VariantId, ReplacementValue)> {
     if descriptor.input_kind != InputKind::JsonField {
-        return http_variants(step, descriptor);
+        return http_variants(step, descriptor, baseline);
     }
-    json_variants(step, descriptor)
+    json_variants(step, descriptor, baseline)
 }
 
-fn http_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, ReplacementValue)> {
+fn sweep_variants(
+    generator: crate::mutation::text::TextGenerator,
+    step: &Step,
+    descriptor: &PartDescriptor,
+    baseline: Option<&ReplacementValue>,
+) -> Vec<(VariantId, ReplacementValue)> {
+    let original = match baseline {
+        Some(ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text)) => text.as_str(),
+        _ => "",
+    };
+    generator
+        .flip_sweep(original, &format!("{}/{}", step.id, descriptor.canonical_selector))
+        .into_iter()
+        .map(|(count, repeat, text)| (VariantId::Flips { count, repeat }, ReplacementValue::JsonString(text)))
+        .collect()
+}
+
+fn http_variants(
+    step: &Step,
+    descriptor: &PartDescriptor,
+    baseline: Option<&ReplacementValue>,
+) -> Vec<(VariantId, ReplacementValue)> {
     let header = descriptor.input_kind == InputKind::HeaderField;
     let as_text = |value: ReplacementValue| -> Option<ReplacementValue> {
         let text = match value {
@@ -219,7 +245,8 @@ fn http_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
                 .map(schema_variants)
                 .unwrap_or_default(),
             ValueMode::Absent => vec![(VariantId::Absent, ReplacementValue::Absent)],
-            ValueMode::Values | ValueMode::Lines | ValueMode::Text(_) => Vec::new(),
+            ValueMode::Text(generator) => sweep_variants(*generator, step, descriptor, baseline),
+            ValueMode::Values | ValueMode::Lines => Vec::new(),
         };
         let custom = values
             .iter()
@@ -248,7 +275,11 @@ fn line_variants(lines: Option<&crate::experiment::types::ValueLines>) -> Vec<(V
         .collect()
 }
 
-fn json_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, ReplacementValue)> {
+fn json_variants(
+    step: &Step,
+    descriptor: &PartDescriptor,
+    baseline: Option<&ReplacementValue>,
+) -> Vec<(VariantId, ReplacementValue)> {
     let target = match crate::experiment::types::parse_file_selector(&descriptor.canonical_selector) {
         Some((file, field)) => Some((Some(file), field)),
         None => descriptor.canonical_selector.strip_prefix("body.").map(|field| (None, field)),
@@ -290,7 +321,8 @@ fn json_variants(step: &Step, descriptor: &PartDescriptor) -> Vec<(VariantId, Re
                 .get(field)
                 .map(schema_variants)
                 .unwrap_or_default(),
-            ValueMode::Text(_) | ValueMode::Absent | ValueMode::Values | ValueMode::Lines => Vec::new(),
+            ValueMode::Text(generator) => sweep_variants(*generator, step, descriptor, baseline),
+            ValueMode::Absent | ValueMode::Values | ValueMode::Lines => Vec::new(),
         };
         variants.extend(line_variants(lines.as_ref()));
         variants.extend(values.iter().enumerate().map(|(index, value)| {
@@ -440,6 +472,9 @@ impl RegressionVariant {
     pub(crate) fn name(&self) -> String {
         match &self.identity {
             VariantIdentity::Stable { variant_id: VariantId::Line { line, .. } } => format!("line {line}"),
+            VariantIdentity::Stable { variant_id: VariantId::Flips { count, repeat } } => {
+                crate::mutation::text::sweep_case_name(*count, *repeat)
+            }
             VariantIdentity::Stable { variant_id: VariantId::Custom(index) | VariantId::Header(index) } => {
                 format!("value {}", index + 1)
             }
@@ -462,12 +497,13 @@ impl RegressionVariant {
         experiment: &Experiment,
         descriptor: &PartDescriptor,
         value: &ReplacementValue,
+        baseline: Option<&ReplacementValue>,
     ) -> Option<Self> {
         let step = experiment
             .steps
             .iter()
             .find(|step| step.id == descriptor.step_id)?;
-        let variant_id = field_variants(step, descriptor)
+        let variant_id = field_variants(step, descriptor, baseline)
             .into_iter()
             .find(|(_, candidate)| candidate == value)?
             .0;
@@ -511,6 +547,7 @@ impl RegressionVariant {
         &self,
         experiment: &Experiment,
         artifact_version: u32,
+        baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
     ) -> Option<ReplacementValue> {
         let step = experiment
             .steps
@@ -533,7 +570,7 @@ impl RegressionVariant {
                     }
                     _ => return None,
                 };
-                field_variants(step, &descriptor)
+                field_variants(step, &descriptor, baseline(step, &descriptor.canonical_selector).as_ref())
                     .into_iter()
                     .find(|(candidate, _)| *candidate == id)
                     .map(|(_, value)| value)
@@ -569,7 +606,7 @@ impl VariantGenerator {
                 .find(|s| s.id == descriptor.step_id)
                 .expect("descriptor references unknown step");
 
-            let values = enumerate_values_for_descriptor(step, descriptor);
+            let values = enumerate_values_for_descriptor(step, descriptor, baseline_values.get(&desc_idx));
 
             for value in values {
                 if !seen.insert((desc_idx, value.clone())) {
@@ -681,8 +718,9 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
 fn enumerate_values_for_descriptor(
     step: &Step,
     descriptor: &PartDescriptor,
+    baseline: Option<&ReplacementValue>,
 ) -> Vec<ReplacementValue> {
-    field_variants(step, descriptor).into_iter().map(|(_, value)| value).collect()
+    field_variants(step, descriptor, baseline).into_iter().map(|(_, value)| value).collect()
 }
 
 fn collect_baseline_values(
@@ -815,7 +853,7 @@ experiment:
             .into_iter()
             .find(|descriptor| descriptor.canonical_selector == selector)
             .unwrap();
-        field_variants(&experiment.steps[0], &descriptor)
+        field_variants(&experiment.steps[0], &descriptor, None)
     }
 
     #[test]
@@ -869,7 +907,7 @@ experiment:
         let catalogs: Vec<Vec<ReplacementValue>> = build_descriptors(&experiment)
             .iter()
             .filter(|descriptor| descriptor.canonical_selector == "header.X-Trace")
-            .map(|descriptor| enumerate_values_for_descriptor(&experiment.steps[0], descriptor))
+            .map(|descriptor| enumerate_values_for_descriptor(&experiment.steps[0], descriptor, None))
             .collect();
         assert_eq!(catalogs, vec![
             vec![ReplacementValue::Absent],
@@ -888,11 +926,11 @@ experiment:
         let saved: RegressionVariant = serde_json::from_value(serde_json::json!({
             "step_id": "item", "selector": "header.X-Old", "variant_id": {"kind": "header", "option": 1}
         })).unwrap();
-        assert_eq!(saved.resolve(&experiment, 2), Some(ReplacementValue::HeaderAscii("b".into())));
+        assert_eq!(saved.resolve(&experiment, 2, |_, _| None), Some(ReplacementValue::HeaderAscii("b".into())));
         let legacy: RegressionVariant = serde_json::from_value(serde_json::json!({
             "step_id": "item", "selector": "header.X-Old", "choice": 0
         })).unwrap();
-        assert_eq!(legacy.resolve(&experiment, 1), Some(ReplacementValue::HeaderAscii("a".into())));
+        assert_eq!(legacy.resolve(&experiment, 1, |_, _| None), Some(ReplacementValue::HeaderAscii("a".into())));
     }
 
     fn load_experiment(name: &str) -> Experiment {
@@ -923,9 +961,9 @@ experiment:
         }))
         .unwrap();
         let expected = Some(ReplacementValue::JsonString("A".repeat(200)));
-        assert_eq!(v2.resolve(&experiment, 2), expected);
-        assert_eq!(v1.resolve(&experiment, 1), expected);
-        assert_eq!(v1.resolve(&experiment, 2), None);
+        assert_eq!(v2.resolve(&experiment, 2, |_, _| None), expected);
+        assert_eq!(v1.resolve(&experiment, 1, |_, _| None), expected);
+        assert_eq!(v1.resolve(&experiment, 2, |_, _| None), None);
     }
 
     #[test]
@@ -1028,16 +1066,16 @@ experiment:
         let descriptor = build_descriptors(&experiment).remove(0);
         assert_eq!(descriptor.mutation_mode, Some(ValueMode::Unconstrained));
         let step = &experiment.steps[0];
-        let values = enumerate_values_for_descriptor(step, &descriptor);
+        let values = enumerate_values_for_descriptor(step, &descriptor, None);
         assert_eq!(values.len(), 8);
         let mut names = Vec::new();
         for value in &values {
-            let variant = RegressionVariant::from_replacement(&experiment, &descriptor, value)
+            let variant = RegressionVariant::from_replacement(&experiment, &descriptor, value, None)
                 .unwrap_or_else(|| panic!("no stable name for {value:?}"));
             let saved = serde_json::to_value(&variant).unwrap();
             names.push(saved["variant_id"]["kind"].as_str().unwrap().to_owned());
             let loaded: RegressionVariant = serde_json::from_value(saved).unwrap();
-            assert_eq!(loaded.resolve(&experiment, 2).as_ref(), Some(value));
+            assert_eq!(loaded.resolve(&experiment, 2, |_, _| None).as_ref(), Some(value));
         }
         assert_eq!(
             names,
@@ -1051,7 +1089,7 @@ experiment:
             "variant_id": { "kind": "unicode" }
         }))
         .unwrap();
-        assert_eq!(foreign.resolve(&experiment, 2), None);
+        assert_eq!(foreign.resolve(&experiment, 2, |_, _| None), None);
     }
 
     fn names(field: FieldSchema) -> Vec<String> {
@@ -1159,13 +1197,13 @@ experiment:
             .find(|d| d.canonical_selector == "body.metadata.source")
             .unwrap();
         let step = experiment.steps.iter().find(|step| step.id == "post_record").unwrap();
-        let values = enumerate_values_for_descriptor(step, &descriptor);
+        let values = enumerate_values_for_descriptor(step, &descriptor, None);
         assert_eq!(values.first(), Some(&ReplacementValue::Absent));
         assert_eq!(values[values.len() - 2], ReplacementValue::JsonString("custom".into()));
         assert_eq!(values.last(), Some(&ReplacementValue::JsonValue(serde_json::json!({"k": 1}))));
         for value in &values {
-            let variant = RegressionVariant::from_replacement(&experiment, &descriptor, value).unwrap();
-            assert_eq!(variant.resolve(&experiment, 2).as_ref(), Some(value));
+            let variant = RegressionVariant::from_replacement(&experiment, &descriptor, value, None).unwrap();
+            assert_eq!(variant.resolve(&experiment, 2, |_, _| None).as_ref(), Some(value));
             let saved = serde_json::to_value(&variant).unwrap();
             let rejects = !matches!(saved["variant_id"]["kind"].as_str(), Some("custom"));
             assert_eq!(variant.expects_rejection(), rejects, "{saved}");

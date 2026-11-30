@@ -63,7 +63,7 @@ pub(crate) fn transport_failure(
 ) -> Option<(Option<TransportReason>, Option<FailurePhase>)> {
     match outcome {
         StepOutcome::TransportError {
-            transport_reason: Some(TransportReason::InvalidUrl | TransportReason::NonLoopback | TransportReason::Unsendable),
+            transport_reason: Some(TransportReason::InvalidUrl | TransportReason::DestinationRejected | TransportReason::Unsendable),
             ..
         } => None,
         StepOutcome::TransportError {
@@ -190,6 +190,7 @@ mod tests {
                 record_observation_on_pass: true,
             }]],
             process_exit: None,
+            changes: Vec::new(),
         }
     }
 

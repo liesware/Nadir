@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{CaseRecord, EnvFileRef, EnvarRef, FuzzCaseRef, MalformRef, RegressionPlan};
+use super::{BodyFlipsRef, CaseRecord, EnvFileRef, EnvarRef, FuzzCaseRef, MalformRef, RegressionPlan};
 use crate::experiment::types::JsonExample;
 use crate::mutation::{text::CorpusCaseRef, RegressionVariant};
 
@@ -20,6 +20,7 @@ pub(crate) enum SavedCase {
     Fuzz(FuzzCaseRef),
     Corpus(CorpusCaseRef),
     Malform(MalformRef),
+    BodyFlips(BodyFlipsRef),
     Envar(EnvarRef),
     EnvFile(SavedEnvFile),
 }
@@ -77,6 +78,7 @@ impl SavedCase {
             Self::Fuzz(_) => "fuzz",
             Self::Corpus(_) => "corpus",
             Self::Malform(_) => "malform",
+            Self::BodyFlips(_) => "body flips",
             Self::Envar(_) => "envar",
             Self::EnvFile(_) => "envfile",
         }
@@ -95,6 +97,7 @@ impl CaseRecord {
                 | Self::ENVAR_VERSION
                 | Self::LEGACY_ENVFILE_VERSION
                 | Self::ENVFILE_VERSION
+                | Self::BODY_FLIPS_VERSION
         ) {
             return Err(format!("unsupported case record version {version}"));
         }
@@ -111,6 +114,7 @@ impl CaseRecord {
             malform,
             envar,
             envfile,
+            body_flips,
         } = self
             .regression_plan
             .ok_or("record has no replayable regression plan")?;
@@ -125,6 +129,11 @@ impl CaseRecord {
                 Self::MALFORM_VERSION,
                 malform.is_some(),
                 "invalid malform case record version",
+            ),
+            (
+                Self::BODY_FLIPS_VERSION,
+                body_flips.is_some(),
+                "invalid body flips case record version",
             ),
             (
                 Self::CORPUS_VERSION,
@@ -166,6 +175,7 @@ impl CaseRecord {
             fuzz.map(SavedCase::Fuzz),
             corpus.map(SavedCase::Corpus),
             malform.map(SavedCase::Malform),
+            body_flips.map(SavedCase::BodyFlips),
             envar.map(SavedCase::Envar),
             envfile.map(SavedCase::EnvFile),
         ]

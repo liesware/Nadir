@@ -46,17 +46,36 @@ const CHARACTERS: &[char] = &[
     '\u{202e}', '\u{feff}', '\u{7f}', 'é', '测', '😀',
 ];
 
+fn body_flips(step: &crate::experiment::types::Step) -> Option<(Alphabet, super::text::FlipCount)> {
+    step.mutators.iter().find_map(|mutator| match mutator {
+        crate::experiment::types::MutatorDecl::Body { alphabet, plan: super::body::EditPlan::Flips(flips), .. }
+            if flips.each.is_some() => Some((*alphabet, *flips)),
+        _ => None,
+    })
+}
+
+pub(crate) fn body_sweep(step: &crate::experiment::types::Step) -> Vec<(usize, usize)> {
+    body_flips(step).map_or_else(Vec::new, |(_, flips)| flips.sweep())
+}
+
+pub(crate) fn body_sweep_case(step: &crate::experiment::types::Step, count: usize, repeat: usize) -> Option<FuzzCase> {
+    let (alphabet, flips) = body_flips(step)?;
+    if !flips.sweep().contains(&(count, repeat)) {
+        return None;
+    }
+    let edits = super::body::flip_edits(alphabet, count, repeat, &format!("{}/body", step.id));
+    Some(FuzzCase {
+        step_id: step.id.clone(),
+        replacements: Vec::new(),
+        key_rename: Some(KeyRenameCase { action: JsonExample::Edits { edits }, expect_status: None }),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuzzCase {
     pub step_id: String,
     pub replacements: Vec<(String, ReplacementValue)>,
     pub key_rename: Option<KeyRenameCase>,
-}
-
-impl FuzzCase {
-    pub(crate) fn edits_body(&self) -> bool {
-        self.key_rename.as_ref().is_some_and(|change| matches!(change.action, JsonExample::Edits { .. }))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +228,7 @@ fn generate_v2(
         .map(|part| {
             let index = parts[part][rng.below(parts[part].len())];
             let descriptor = &descriptors[index];
-            let catalog = enumerate_values_for_descriptor(step, descriptor);
+            let catalog = enumerate_values_for_descriptor(step, descriptor, None);
             let mut value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
             if crate::experiment::types::parse_file_selector(&descriptor.canonical_selector).is_some() {
                 for _ in 0..16 {
@@ -290,7 +309,7 @@ fn generate_v1(
         .into_iter()
         .map(|index| {
             let descriptor = &descriptors[index];
-            let catalog = enumerate_values_for_descriptor(step, descriptor);
+            let catalog = enumerate_values_for_descriptor(step, descriptor, None);
             let value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
             (descriptor.canonical_selector.clone(), value)
         })

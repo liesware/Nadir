@@ -159,11 +159,47 @@ pub enum TextLength {
     Bounds { below: usize, above: usize, max: usize },
     NearBaseline,
     Short,
-    Flips(usize),
+    Flips(FlipCount),
 }
 
-pub(crate) fn flips_description(count: usize) -> String {
-    format!("replaces {count} character{}", if count == 1 { "" } else { "s" })
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlipCount {
+    pub(crate) min: usize,
+    pub(crate) max: usize,
+    pub(crate) each: Option<usize>,
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+impl FlipCount {
+    pub(crate) fn draw(self, rng: &mut Rng) -> usize {
+        if self.min == self.max { self.min } else { self.min + rng.below(self.max - self.min + 1) }
+    }
+
+    pub(crate) fn sweep(self) -> Vec<(usize, usize)> {
+        let Some(each) = self.each else { return Vec::new() };
+        (self.min..=self.max).flat_map(|count| (1..=each).map(move |repeat| (count, repeat))).collect()
+    }
+
+    pub(crate) fn sweep_rng(key: &str, count: usize, repeat: usize) -> Rng {
+        let seed = key.bytes().fold(FNV_OFFSET, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME));
+        Rng::for_case(seed, ((count as u64) << 16) | repeat as u64)
+    }
+
+    pub(crate) fn description(self, scope: &str) -> String {
+        let plural = if self.max == 1 { "" } else { "s" };
+        let count = if self.min == self.max { self.min.to_string() } else { format!("{} to {}", self.min, self.max) };
+        let replaces = format!("replaces {count} character{plural} {scope}");
+        match self.each {
+            Some(each) => format!("{replaces}, {each} case{} each", if each == 1 { "" } else { "s" }),
+            None => replaces,
+        }
+    }
+}
+
+pub(crate) fn sweep_case_name(count: usize, repeat: usize) -> String {
+    format!("flips {count} #{repeat}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,16 +238,28 @@ impl TextGenerator {
                 }
             }
             TextLength::Short => 1 + rng.below(SHORT_MAX_CHARS),
-            TextLength::Flips(count) => return self.flip(rng, baseline.unwrap_or_default(), count),
+            TextLength::Flips(flips) => {
+                let count = flips.draw(rng);
+                return self.flip(rng, baseline.unwrap_or_default(), count);
+            }
         };
         (0..length).map(|_| self.alphabet.pick(rng)).collect()
     }
 
-    pub(crate) fn flips(self) -> Option<usize> {
+    pub(crate) fn flips(self) -> Option<FlipCount> {
         match self.length {
-            TextLength::Flips(count) => Some(count),
+            TextLength::Flips(flips) => Some(flips),
             _ => None,
         }
+    }
+
+    pub(crate) fn flip_sweep(self, original: &str, key: &str) -> Vec<(usize, usize, String)> {
+        let Some(flips) = self.flips() else { return Vec::new() };
+        flips
+            .sweep()
+            .into_iter()
+            .map(|(count, repeat)| (count, repeat, self.flip(&mut FlipCount::sweep_rng(key, count, repeat), original, count)))
+            .collect()
     }
 
     fn flip(self, rng: &mut Rng, original: &str, count: usize) -> String {
@@ -428,9 +476,37 @@ mod tests {
     }
 
     #[test]
+    fn a_flip_range_draws_every_count_and_a_sweep_walks_them_in_order() {
+        let original = "0123456789abcdef";
+        let changed = |value: &str| value.chars().zip(original.chars()).filter(|(a, b)| a != b).count();
+        let range = TextGenerator { alphabet: Alphabet::Hex, length: TextLength::Flips(FlipCount { min: 2, max: 4, each: None }) };
+        let counts: std::collections::BTreeSet<usize> =
+            (0..300).map(|iteration| changed(&range.generate(&mut Rng::for_case(5, iteration), "", Some(original)))).collect();
+        assert_eq!(counts.into_iter().collect::<Vec<_>>(), [2, 3, 4]);
+
+        let sweep = TextGenerator { alphabet: Alphabet::Hex, length: TextLength::Flips(FlipCount { min: 1, max: 3, each: Some(2) }) };
+        let cases = sweep.flip_sweep(original, "step/body.token");
+        let shape: Vec<(usize, usize)> = cases.iter().map(|(count, repeat, _)| (*count, *repeat)).collect();
+        assert_eq!(shape, [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1), (3, 2)]);
+        for (count, _, value) in &cases {
+            assert_eq!(changed(value), *count, "{value}");
+        }
+        assert_eq!(cases, sweep.flip_sweep(original, "step/body.token"));
+        assert_ne!(cases, sweep.flip_sweep(original, "step/body.other"));
+        assert!(range.flip_sweep(original, "k").is_empty());
+
+        assert_eq!(FlipCount { min: 2, max: 2, each: None }.description("of the original"), "replaces 2 characters of the original");
+        assert_eq!(FlipCount { min: 1, max: 1, each: None }.description("per case"), "replaces 1 character per case");
+        assert_eq!(
+            FlipCount { min: 1, max: 5, each: Some(3) }.description("of the original"),
+            "replaces 1 to 5 characters of the original, 3 cases each"
+        );
+    }
+
+    #[test]
     fn flips_replace_that_many_characters_of_the_original_with_different_ones() {
         let flip = |alphabet, count, original: &str, iteration| {
-            TextGenerator { alphabet, length: TextLength::Flips(count) }
+            TextGenerator { alphabet, length: TextLength::Flips(FlipCount { min: count, max: count, each: None }) }
                 .generate(&mut Rng::for_case(9, iteration), "", Some(original))
         };
         let changed = |left: &str, right: &str| left.chars().zip(right.chars()).filter(|(a, b)| a != b).count();

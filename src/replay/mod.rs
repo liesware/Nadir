@@ -78,6 +78,10 @@ enum PendingCase<'a> {
         step_id: String,
         malformation: crate::adapters::http_raw::Malformation,
     },
+    BodyFlips {
+        case: crate::mutation::fuzz::FuzzCase,
+        reference: crate::artifacts::BodyFlipsRef,
+    },
     Envar {
         reference: crate::artifacts::EnvarRef,
         value: Option<String>,
@@ -168,6 +172,17 @@ pub(crate) fn prepare_replay<'a>(
             }
             PendingCase::EnvFile { declaration, legacy: base.is_none() }
         }
+        SavedCase::BodyFlips(reference) => {
+            let case = runner.experiment().steps.iter()
+                .find(|step| step.id == reference.step_id)
+                .and_then(|step| crate::mutation::fuzz::body_sweep_case(step, reference.count, reference.repeat))
+                .ok_or_else(|| ReplayError::InputError(format!(
+                    "step '{}' no longer runs body {}",
+                    reference.step_id,
+                    crate::mutation::text::sweep_case_name(reference.count, reference.repeat)
+                )))?;
+            PendingCase::BodyFlips { case, reference }
+        }
         SavedCase::Malform(reference) => {
             let malformation = crate::adapters::http_raw::Malformation::from_name(&reference.name)
                 .ok_or_else(|| ReplayError::InputError(format!("unknown malformation '{}'", reference.name)))?;
@@ -228,7 +243,7 @@ pub(crate) fn prepare_replay<'a>(
         }
         SavedCase::Variant(variant) => {
             let value = variant
-                .resolve(runner.experiment(), version)
+                .resolve(runner.experiment(), version, |step, selector| runner.baseline_value(step, selector))
                 .ok_or_else(|| {
                     ReplayError::InputError(match variant.saved_line() {
                         Some(line) => format!(
@@ -328,7 +343,7 @@ pub(crate) fn execute_replay(
         PendingCase::Fuzz { case, reference } => {
             let execution = runner.execute_fuzz_case(&case)?;
             let key_expectation = case.key_rename.as_ref().and_then(|rename| rename.expectation());
-            let body_edits = case.edits_body();
+            let json_example = case.key_rename.as_ref().map(|rename| rename.action.clone());
             let plan = ExecutedPlan::Fuzz {
                 step_id: case.step_id,
                 replacements: case.replacements,
@@ -337,7 +352,7 @@ pub(crate) fn execute_replay(
                 generator: reference.generator,
                 max_fields: reference.max_fields,
                 key_expectation,
-                body_edits,
+                json_example,
             };
             (execution, plan)
         }
@@ -371,14 +386,20 @@ pub(crate) fn execute_replay(
             let execution = runner.execute_malform(&step_id, malformation)?;
             (execution, ExecutedPlan::Malform { step_id, malformation })
         }
+        PendingCase::BodyFlips { case, reference } => {
+            let execution = runner.execute_fuzz_case(&case)?;
+            let crate::artifacts::BodyFlipsRef { step_id, count, repeat } = reference;
+            (execution, ExecutedPlan::BodyFlips { step_id, count, repeat })
+        }
         PendingCase::Baseline => (runner.execute_baseline()?, ExecutedPlan::Baseline),
     };
-    let case = EvaluatedCase::new(
+    let mut case = EvaluatedCase::new(
         runner.experiment(),
         execution,
         replayed_plan,
         &runner.schema_cache,
     );
+    case.changes = runner.describe_changes(&case.plan);
     Ok(RegressionReplay { case, contract })
 }
 
@@ -482,8 +503,10 @@ paths:
                 malform: None,
                 envar: None,
                 envfile: None,
+                body_flips: None,
             }),
             process_exit: None,
+            changes: Vec::new(),
         };
         fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
         let prepared = prepare_replay(&record_path, &configuration, &runner).unwrap();

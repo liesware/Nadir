@@ -16,7 +16,7 @@ pub enum BodyEdit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditPlan {
     Mixed { max: usize },
-    Flips(usize),
+    Flips(super::text::FlipCount),
 }
 
 fn character(rng: &mut Rng, alphabet: Alphabet) -> char {
@@ -30,7 +30,10 @@ fn character(rng: &mut Rng, alphabet: Alphabet) -> char {
 pub(crate) fn generate(rng: &mut Rng, alphabet: Alphabet, plan: EditPlan) -> Vec<BodyEdit> {
     let max_edits = match plan {
         EditPlan::Mixed { max } => max,
-        EditPlan::Flips(count) => return flips(rng, alphabet, count),
+        EditPlan::Flips(plan) => {
+            let count = plan.draw(rng);
+            return flips(rng, alphabet, count);
+        }
     };
     let count = 1 + rng.below(max_edits.max(1));
     (0..count)
@@ -44,6 +47,10 @@ pub(crate) fn generate(rng: &mut Rng, alphabet: Alphabet, plan: EditPlan) -> Vec
             }
         })
         .collect()
+}
+
+pub(crate) fn flip_edits(alphabet: Alphabet, count: usize, repeat: usize, key: &str) -> Vec<BodyEdit> {
+    flips(&mut super::text::FlipCount::sweep_rng(key, count, repeat), alphabet, count)
 }
 
 fn flips(rng: &mut Rng, alphabet: Alphabet, count: usize) -> Vec<BodyEdit> {
@@ -126,14 +133,27 @@ mod tests {
     fn flips_replace_exactly_that_many_distinct_characters() {
         let text = "0123456789abcdef";
         for iteration in 0..200 {
-            let edits = generate(&mut Rng::for_case(3, iteration), Alphabet::Hex, EditPlan::Flips(3));
+            let edits = generate(&mut Rng::for_case(3, iteration), Alphabet::Hex, EditPlan::Flips(super::super::text::FlipCount { min: 3, max: 3, each: None }));
             let flipped = apply(text, &edits);
             assert_eq!(flipped.chars().count(), text.chars().count());
             assert_eq!(flipped.chars().zip(text.chars()).filter(|(new, old)| new != old).count(), 3, "{flipped}");
             assert!(flipped.chars().all(|character| Alphabet::Hex.contains(character)));
         }
-        let all = generate(&mut Rng::for_case(1, 1), Alphabet::Num, EditPlan::Flips(9));
+        let all = generate(&mut Rng::for_case(1, 1), Alphabet::Num, EditPlan::Flips(super::super::text::FlipCount { min: 9, max: 9, each: None }));
         assert_eq!(apply("ab", &all).chars().filter(char::is_ascii_digit).count(), 2);
         assert_eq!(apply("", &all), "");
+    }
+
+    #[test]
+    fn swept_flip_edits_replace_exactly_their_count_and_repeat_from_their_name() {
+        let text = "0123456789abcdef";
+        for count in 1..=4 {
+            for repeat in 1..=3 {
+                let edits = flip_edits(Alphabet::Hex, count, repeat, "app/body");
+                let flipped = apply(text, &edits);
+                assert_eq!(flipped.chars().zip(text.chars()).filter(|(new, old)| new != old).count(), count);
+                assert_eq!(edits, flip_edits(Alphabet::Hex, count, repeat, "app/body"));
+            }
+        }
     }
 }

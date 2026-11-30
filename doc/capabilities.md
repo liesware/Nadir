@@ -24,10 +24,10 @@ Común a los tres: [`print` y `debug`](output.md), [`hidden`](experiment.md#hidd
 
 | Mutador | Qué cambia | Opciones | Tipo de caso | Lo juzga |
 |---|---|---|---|---|
-| [`json`](cases.md#mutators-catálogos-de-valores) | Valores de campos del cuerpo JSON | `fields`, `mode`, `values`, `length` (un campo) o `flips`, `path` | Enumerado (catálogos, `values`, `path`) y aleatorio (generadores; con `fuzz`, todos sus campos) | Tus oráculos; con `mode: schema`, también `schema:rejects-invalid` |
+| [`json`](cases.md#mutators-catálogos-de-valores) | Valores de campos del cuerpo JSON | `fields`, `mode`, `values`, `length` (un campo) o `flips`, `path` | Enumerado (catálogos, `values`, `path`, recorrido de `flips` con `each`) y aleatorio (generadores; con `fuzz`, todos sus campos) | Tus oráculos; con `mode: schema`, también `schema:rejects-invalid` |
 | [`http`](cases.md#http-cabeceras-y-parámetros-de-ruta) | Cabeceras (`header.X`) y parámetros de ruta (`path.x`); reemplaza el `bind` | `fields`, `mode`, `values`, `length` (un campo) o `flips`, `path` | Igual que `json` | Tus oráculos; con `mode: schema`, también `schema:rejects-invalid` |
 | `headers` | Alias anterior de `http` para cabeceras | `fields`, `values` | Enumerado | Tus oráculos |
-| [`body`](cases.md#use-body-caracteres-aleatorios-en-el-cuerpo-json) | El texto del cuerpo JSON ya serializado: inserta, borra, reemplaza o duplica caracteres | `mode` (los alfabetos de los generadores), `edits: {max}` o `flips` | Aleatorio | `body:handled` |
+| [`body`](cases.md#use-body-caracteres-aleatorios-en-el-cuerpo-json) | El texto del cuerpo JSON ya serializado: inserta, borra, reemplaza o duplica caracteres | `mode` (los alfabetos de los generadores), `edits: {max}` o `flips` | Aleatorio; enumerado con `flips` y `each` | `body:handled` |
 | [`file`](cases.md#corpus-de-texto-por-líneas) | Un campo del cuerpo, desde las líneas de un archivo, en ciclo hasta `repetitions` (solo letras, dígitos y espacios) | `fields` (uno), `path`, `repetitions` | Enumerado | Tus oráculos |
 | [`file_fuzz`](cases.md#corpus-de-texto-por-líneas) | Lo mismo, usando cada línea como semilla de un generador | `fields` (uno), `path`, `repetitions`, `mode`, `seed`, `length` | Enumerado, con semilla fija | Tus oráculos |
 | [Renombrar claves](cases.md#nombres-de-claves-y-sintaxis-json) | Nombres de propiedades del cuerpo (`use: json` con `keys`) | `keys`, `mode` (`alpha`, `alphanum`, `num`, `raw`), o `rename_to` con `expect_status` | Aleatorio (`mode`) o enumerado (`rename_to`) | Tus oráculos; con `expect_status`, también `fuzz:key:<clave>` o `example:<id>` |
@@ -45,11 +45,11 @@ Catálogo de `malform`: `bad_method`, `lowercase_method`, `bad_version`, `missin
 
 | Mutador | Qué cambia | Opciones | Tipo de caso | Lo juzga |
 |---|---|---|---|---|
-| [`envar`](cli.md#use-envar-variar-variables-de-entorno) | Una variable de entorno por caso (o la quita) | `variables` (lista, mapa, `all` o `spec`), `mode`, `values`/`value`, `path`, `length` o `flips` | Enumerado (catálogos, `values`, `path`, `absent`) y aleatorio (generadores) | Tus oráculos |
+| [`envar`](cli.md#use-envar-variar-variables-de-entorno) | Una variable de entorno por caso (o la quita) | `variables` (lista, mapa, `all` o `spec`), `mode`, `values`/`value`, `path`, `length` o `flips` | Enumerado (catálogos, `values`, `path`, `absent`, recorrido de `flips` con `each`) y aleatorio (generadores) | Tus oráculos |
 | [`envar`, `mode: spec`](cli.md#mode-spec-valores-que-violan-la-especificación) | Cada variable de un archivo de especificación, con los valores que la documentación prohíbe | `spec`, `only`; en la especificación: tipo, `used_when`, `skip`, `required`, `max_mode`, `max_size` | Enumerado | `startup:refuses`; el caso `unset`, `startup:refuses` o `startup:defaults` |
 | [`envfile`](cli.md#use-envfile-romper-el-archivo-env) | El archivo `.env` que copia `workdir`, roto de una forma por caso | `file`, `limits`, `prohibited`, `only` | Enumerado (14 casos, más `prohibited` y `limits`) | `envfile:refuses` |
-| [`json` con `file`](cli.md#use-json-y-use-body-con-file-mutar-un-archivo-json) | Un campo por caso de un archivo JSON que copia `workdir` | `file`, `fields` (con índices: `routes.0.path`), `mode`, `values`, `path`, `length` o `flips`, `expect` | Enumerado (catálogos, `schema` con el tipo de cada valor, `values`, `path`) y aleatorio (generadores) | Tus oráculos y `file:handled`; con `expect`, `file:refuses` o `file:expect` |
-| [`body` con `file`](cli.md#use-json-y-use-body-con-file-mutar-un-archivo-json) | El texto de un archivo que copia `workdir`, con ediciones aleatorias | `file`, `mode`, `edits.max` o `flips`, `expect` | Aleatorio (`strategy: fuzz`) | `file:handled`; con `expect`, `file:refuses` o `file:expect` |
+| [`json` con `file`](cli.md#use-json-y-use-body-con-file-mutar-un-archivo-json) | Un campo por caso de un archivo JSON que copia `workdir` | `file`, `fields` (con índices: `routes.0.path`), `mode`, `values`, `path`, `length` o `flips`, `expect` | Enumerado (catálogos, `schema` con el tipo de cada valor, `values`, `path`, recorrido de `flips` con `each`) y aleatorio (generadores) | Tus oráculos y `file:handled`; con `expect`, `file:refuses` o `file:expect` |
+| [`body` con `file`](cli.md#use-json-y-use-body-con-file-mutar-un-archivo-json) | El texto de un archivo que copia `workdir`, con ediciones aleatorias | `file`, `mode`, `edits.max` o `flips`, `expect` | Aleatorio (`strategy: fuzz`); enumerado con `flips` y `each` | `file:handled`; con `expect`, `file:refuses` o `file:expect` |
 
 Para arrancar el programa en cada caso: [`env_file`, `workdir` y `service`](cli.md#env_file-workdir-y-service-arrancar-un-servicio-en-cada-caso).
 
@@ -62,7 +62,7 @@ La regla es que todo modo funcione en todo mutador. Si un transporte no puede ll
 | `edge_cases` | ✓ | ✓ | ✓ | `""`, `"a"×200`, `"A"×200`, `"测试"`, `"RESERVED"` |
 | `unconstrained` | ✓ | ✓ (cabeceras sin `nul_byte`) | ✓ (sin `nul_byte`; más `non_unicode`) | Incluye `</script>`, `' OR '1'='1`, `${}`, 65 536 caracteres |
 | `alpha` / `alphanum` / `num` / `raw` / `hex` / `base64url` | ✓ | ✓ (`raw` sin controles en cabeceras) | ✓ (`raw` sin NUL) | Aleatorios; con `length: {reference, max}` o con `flips` |
-| `flips: N` (con uno de los anteriores) | ✓ (campos de texto) | ✓ (con un valor literal) | ✓ (con un valor literal) | Reemplaza exactamente N caracteres del valor original por otros del alfabeto; también en `body`, sobre el texto completo |
+| `flips` (con uno de los anteriores) | ✓ (campos de texto) | ✓ (con un valor literal) | ✓ (con un valor literal) | Reemplaza N caracteres del valor original (`flips: N`), entre `min` y `max` (`{min, max}`), o en un recorrido enumerado de `min` a `max` con `each` casos por cantidad; también en `body`, sobre el texto completo |
 | `values` | ✓ (después del catálogo) | ✓ (`mode: values`: solo la lista) | ✓ | Enumerados |
 | `path` | ✓ | ✓ (cabeceras sin líneas con controles) | ✓ | Un caso por línea; replay se niega si el archivo cambió |
 | `absent` | — | ✓ (sin la cabecera o con el segmento vacío) | ✓ (sin la variable) | En `json`, quitar una clave lo cubre renombrar claves |
@@ -132,7 +132,7 @@ No todo lo que sale mal es un hallazgo de una regla. Esto es lo que Nadir regist
 | `process_exit` | El servicio que arrancó `target` terminó durante la ejecución | `artifacts/crashes/` |
 | `transport_error`: `connection_failed`, `timeout`, `reset`, `connection_closed`, `body_read_failed` | La petición salió y la conexión falló | `artifacts/transport-errors/`, una captura por paso, motivo y fase |
 | `transport_error (unsendable)` | El cliente HTTP no pudo armar la petición (URL de más de 65 534 bytes, cabecera inválida): no llegó nada al servicio | Solo en el caso; los oráculos del paso quedan `inconclusive` |
-| `invalid_url`, `non_loopback` | La configuración apunta a una URL inválida o fuera de loopback | Error de preparación |
+| `invalid_url`, `destination_rejected` | La configuración apunta a una URL inválida, o fuera de loopback sin `protocols.http.remote: true` (los registros viejos dicen `non_loopback`) | Error de preparación |
 | Enumeración cortada por `max_cases` | Quedaron casos enumerados sin correr (los últimos del orden: `malform`, `envar`) | Solo en la salida: el progreso (`Enumeration cases: 40/185 · max_cases runs 99`) y el resumen (`99 of 185 (max_cases reached: …)`); no cambia el código de salida |
 
 En los casos que juzgan `wire:handled` y `body:handled`, un timeout o un cierre de conexión es parte de la regla (falla o pasa según cada una), no un error de transporte. Detalles en [`output.md`](output.md#diagnósticos-fuera-de-los-oráculos).

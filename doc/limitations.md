@@ -9,6 +9,6 @@
 | `nadir run --corpus` | No disponible. |
 | Parámetros de *query string* | No hay selector de entrada para ellos. |
 | Cuerpos que no son JSON | Solo se admiten cuerpos JSON. |
-| Hosts que no son loopback | Se rechazan por diseño. |
+| Hosts que no son loopback | Requieren `protocols.http.remote: true`; `target` y `service` siguen siendo locales. |
 
 El paquete Rust prohíbe el código `unsafe` (`unsafe_code = "forbid"`).

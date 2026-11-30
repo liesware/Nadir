@@ -67,7 +67,7 @@ pub(crate) fn run_random_phase(
         };
         budget.record_request();
         let key_expectation = case.key_rename.as_ref().and_then(|rename| rename.expectation());
-        let body_edits = case.edits_body();
+        let json_example = case.key_rename.as_ref().map(|rename| rename.action.clone());
         let mut evaluated = EvaluatedCase::new(
             experiment,
             execution,
@@ -79,10 +79,11 @@ pub(crate) fn run_random_phase(
                 generator: GeneratorVersion::CURRENT.number(),
                 max_fields,
                 key_expectation,
-                body_edits,
+                json_example,
             },
             &runner.schema_cache,
         );
+        evaluated.changes = runner.describe_changes(&evaluated.plan);
         summary.executed += 1;
         collect_findings(findings, &evaluated, runner);
 

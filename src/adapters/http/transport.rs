@@ -1,5 +1,4 @@
 use std::io::Read;
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use url::Url;
@@ -30,7 +29,8 @@ pub enum TransportReason {
     Reset,
     ConnectionClosed,
     BodyReadFailed,
-    NonLoopback,
+    #[serde(alias = "non_loopback")]
+    DestinationRejected,
     InvalidUrl,
     Unsendable,
 }
@@ -43,7 +43,7 @@ impl std::fmt::Display for TransportReason {
             Self::Reset => "reset",
             Self::ConnectionClosed => "connection_closed",
             Self::BodyReadFailed => "body_read_failed",
-            Self::NonLoopback => "non_loopback",
+            Self::DestinationRejected => "destination_rejected",
             Self::InvalidUrl => "invalid_url",
             Self::Unsendable => "unsendable",
         })
@@ -72,8 +72,8 @@ pub enum TransportError {
     Closed(FailurePhase),
     #[error("reading response body failed")]
     BodyRead,
-    #[error("non-loopback destination rejected: {0}")]
-    NonLoopback(String),
+    #[error("destination rejected: {0}")]
+    DestinationRejected(String),
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
     #[error("the HTTP client cannot send this request: {0}")]
@@ -99,7 +99,7 @@ impl TransportError {
             Self::Reset(_) => TransportReason::Reset,
             Self::Closed(_) => TransportReason::ConnectionClosed,
             Self::BodyRead => TransportReason::BodyReadFailed,
-            Self::NonLoopback(_) => TransportReason::NonLoopback,
+            Self::DestinationRejected(_) => TransportReason::DestinationRejected,
             Self::InvalidUrl(_) => TransportReason::InvalidUrl,
             Self::Unsendable(_) => TransportReason::Unsendable,
         }
@@ -118,8 +118,8 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    pub fn new(base_url: Url, timeout: Duration) -> Result<Self, TransportError> {
-        validate_loopback(&base_url)?;
+    pub fn new(base_url: Url, timeout: Duration, remote: bool) -> Result<Self, TransportError> {
+        check_destination(&base_url, remote)?;
 
         let config = ureq::Agent::config_builder()
             .proxy(None)
@@ -154,7 +154,7 @@ impl HttpClient {
     ) -> Result<HttpObservation, TransportError> {
         let url = &request.url;
         if url.origin() != self.base_url.origin() {
-            return Err(TransportError::NonLoopback(
+            return Err(TransportError::DestinationRejected(
                 "request left the configured origin".into(),
             ));
         }
@@ -323,31 +323,29 @@ fn read_body_truncated(body: ureq::Body) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((bytes, truncated))
 }
 
-pub(crate) fn validate_loopback(url: &Url) -> Result<(), TransportError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| TransportError::NonLoopback("missing host".into()))?;
-
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-
-    let ip: IpAddr = match clean_host.parse() {
-        Ok(ip) => ip,
-        Err(_) => {
-            return Err(TransportError::NonLoopback(format!(
-                "hostname '{}' rejected — only IP literals allowed",
-                host
-            )));
-        }
-    };
-
-    match ip {
-        IpAddr::V4(v4) if v4.octets()[0] == 127 => Ok(()),
-        IpAddr::V6(v6) if v6.is_loopback() => Ok(()),
-        _ => Err(TransportError::NonLoopback(format!(
-            "{} is not a loopback address (only 127.0.0.0/8 and ::1 allowed)",
-            ip
-        ))),
+pub(crate) fn check_destination(url: &Url, remote: bool) -> Result<(), TransportError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(TransportError::DestinationRejected(format!(
+            "{url}: the scheme must be http or https"
+        )));
     }
+    let host = url
+        .host()
+        .ok_or_else(|| TransportError::DestinationRejected(format!("{url}: missing host")))?;
+    if remote {
+        return Ok(());
+    }
+    let loopback = match host {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(_) => false,
+    };
+    if loopback {
+        return Ok(());
+    }
+    Err(TransportError::DestinationRejected(format!(
+        "{host} is not a loopback address (127.0.0.0/8 or [::1]); set protocols.http.remote: true to reach other hosts"
+    )))
 }
 
 #[cfg(test)]
@@ -355,37 +353,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_loopback_passes_unless_remote_is_declared() {
+        let check = |url: &str, remote: bool| check_destination(&Url::parse(url).unwrap(), remote);
+        for url in ["http://127.0.0.1:8080", "http://127.5.0.9:1", "http://[::1]:8080", "https://127.0.0.1:8443"] {
+            assert!(check(url, false).is_ok(), "{url}");
+        }
+        for url in ["http://10.0.0.5:8080", "http://localhost:8080", "https://api.example.com"] {
+            let error = check(url, false).unwrap_err().to_string();
+            assert!(error.contains("set protocols.http.remote: true"), "{url}: {error}");
+            assert!(check(url, true).is_ok(), "{url}");
+        }
+        assert!(check("http://[2001:db8::1]:8080", true).is_ok());
+        assert!(check("ftp://127.0.0.1/", true).unwrap_err().to_string().contains("scheme must be http or https"));
+        assert!(check("unix:/tmp/socket", true).is_err());
+    }
+
+    #[test]
     fn test_rejects_non_loopback() {
         let url = Url::parse("http://192.168.1.1:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5));
-        assert!(matches!(result, Err(TransportError::NonLoopback(_))));
+        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        assert!(matches!(result, Err(TransportError::DestinationRejected(_))));
     }
 
     #[test]
     fn test_rejects_localhost() {
         let url = Url::parse("http://localhost:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5));
-        assert!(matches!(result, Err(TransportError::NonLoopback(_))));
+        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        assert!(matches!(result, Err(TransportError::DestinationRejected(_))));
     }
 
     #[test]
     fn test_accepts_loopback_v4() {
         let url = Url::parse("http://127.0.0.1:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5));
+        let result = HttpClient::new(url, Duration::from_secs(5), false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_accepts_loopback_v6() {
         let url = Url::parse("http://[::1]:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5));
+        let result = HttpClient::new(url, Duration::from_secs(5), false);
         assert!(result.is_ok(), "failed: {:?}", result.err());
     }
 
     #[test]
     fn rejects_a_prepared_request_for_a_different_origin_before_dispatch() {
         let base = Url::parse("http://127.0.0.1:8080").unwrap();
-        let client = HttpClient::new(base, Duration::from_millis(500)).unwrap();
+        let client = HttpClient::new(base, Duration::from_millis(500), false).unwrap();
         let request = ResolvedStepInput {
             url: Url::parse("http://127.0.0.1:8081/reports?view=summary").unwrap(),
             method: "GET".into(),
@@ -395,7 +409,7 @@ mod tests {
         };
         assert!(matches!(
             client.execute(&request),
-            Err(TransportError::NonLoopback(_))
+            Err(TransportError::DestinationRejected(_))
         ));
         assert_eq!(client.requests_sent(), 0);
     }
@@ -403,7 +417,7 @@ mod tests {
     #[test]
     fn a_request_the_client_cannot_build_is_unsendable_not_a_connection_failure() {
         let base = Url::parse("http://127.0.0.1:19998").unwrap();
-        let client = HttpClient::new(base, Duration::from_millis(500)).unwrap();
+        let client = HttpClient::new(base, Duration::from_millis(500), false).unwrap();
         let mut url = client.base_url().clone();
         url.set_path(&"a".repeat(70_000));
         let result = client.execute(&ResolvedStepInput {
@@ -423,7 +437,7 @@ mod tests {
     #[test]
     fn test_connection_refused() {
         let url = Url::parse("http://127.0.0.1:19999").unwrap();
-        let client = HttpClient::new(url, Duration::from_millis(500)).unwrap();
+        let client = HttpClient::new(url, Duration::from_millis(500), false).unwrap();
         let result = client.execute(&ResolvedStepInput {
             url: client.base_url().clone(),
             method: "GET".into(),
@@ -438,14 +452,14 @@ mod tests {
     #[test]
     fn test_accepts_127_0_0_2() {
         let url = Url::parse("http://127.0.0.2:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5));
+        let result = HttpClient::new(url, Duration::from_secs(5), false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_rejects_non_loopback_v6() {
         let url = Url::parse("http://[::2]:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5));
-        assert!(matches!(result, Err(TransportError::NonLoopback(_))));
+        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        assert!(matches!(result, Err(TransportError::DestinationRejected(_))));
     }
 }

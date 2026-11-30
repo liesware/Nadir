@@ -129,6 +129,7 @@ pub struct HttpProtocolConfig {
     pub openapi_path: String,
     pub timeout_ms: u64,
     pub max_path_chars: usize,
+    pub remote: bool,
 }
 
 pub const DEFAULT_MAX_PATH_CHARS: usize = 4096;

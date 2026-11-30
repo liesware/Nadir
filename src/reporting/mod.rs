@@ -175,6 +175,9 @@ pub(crate) fn print_regression_run(
                 }
             }
         }
+        for change in &case.changes {
+            eprintln!("change: {change}");
+        }
         if let Some(location) = written.case_path(case.case_number) {
             eprintln!("case record: {}", location.display());
             if case.regression_plan.is_some() {
@@ -259,6 +262,9 @@ fn case_label(case: &CaseRecord) -> String {
 
 pub(crate) fn print_replayed_case(evaluated: &EvaluatedCase, record: &CaseRecord) {
     eprintln!("Replayed case: {}", record.case_id);
+    for change in &evaluated.changes {
+        eprintln!("change: {change}");
+    }
     print_case_diagnostics(evaluated, record, true);
 }
 

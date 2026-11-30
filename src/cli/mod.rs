@@ -186,6 +186,9 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
         let change = match case {
             crate::artifacts::EnvarCase::Spec(name) => Some(format!("{variable}={name}")),
             crate::artifacts::EnvarCase::Unset => Some(format!("{variable} unset")),
+            crate::artifacts::EnvarCase::Flips { count, repeat } => {
+                Some(format!("{variable}={}", crate::mutation::text::sweep_case_name(*count, *repeat)))
+            }
             _ => None,
         };
         let rules = [crate::evaluation::case::STARTUP_REFUSES_RULE, crate::evaluation::case::STARTUP_DEFAULTS_RULE];
@@ -228,8 +231,14 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
                 variant.selector.strip_prefix(crate::experiment::types::FILE_SELECTOR_PREFIX).unwrap_or(&variant.selector),
                 variant.name()
             ),
-            (None, Some(fuzz)) => format!("random case (seed {}, iteration {})", fuzz.seed, fuzz.iteration),
-            (None, None) => "file changed".into(),
+            (None, Some(fuzz)) => match changes_summary(record) {
+                Some(changes) => format!("random case (seed {}, iteration {}): {changes}", fuzz.seed, fuzz.iteration),
+                None => format!("random case (seed {}, iteration {})", fuzz.seed, fuzz.iteration),
+            },
+            (None, None) => match &plan.body_flips {
+                Some(flips) => format!("body {}", crate::mutation::text::sweep_case_name(flips.count, flips.repeat)),
+                None => "file changed".into(),
+            },
         };
         return format!("{rule} · {step_id} · {change} · {observed}");
     }
@@ -250,13 +259,27 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
         let check = step.oracle_verdicts.iter().find(|check| check.verdict == "fail")?;
         Some((check.oracle_id.as_str(), step))
     });
+    let changes = changes_summary(record).map(|changes| format!(" · {changes}")).unwrap_or_default();
     match failed {
         Some((rule, step)) => match step.status {
-            Some(status) => format!("{rule} · {} · HTTP {status}", step.step_id),
-            None => format!("{rule} · {}", step.step_id),
+            Some(status) => format!("{rule} · {}{changes} · HTTP {status}", step.step_id),
+            None => format!("{rule} · {}{changes}", step.step_id),
         },
         None => "failed rule".into(),
     }
+}
+
+const CRASH_CHANGES_CHARS: usize = 100;
+
+fn changes_summary(record: &crate::artifacts::CaseRecord) -> Option<String> {
+    if record.changes.is_empty() {
+        return None;
+    }
+    let joined = record.changes.join("; ");
+    if joined.chars().count() <= CRASH_CHANGES_CHARS {
+        return Some(joined);
+    }
+    Some(format!("{}…", joined.chars().take(CRASH_CHANGES_CHARS).collect::<String>()))
 }
 
 fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {

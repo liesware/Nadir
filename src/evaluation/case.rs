@@ -42,6 +42,7 @@ pub struct EvaluatedCase {
     pub plan: ExecutedPlan,
     pub(crate) checks: Vec<Vec<CaseCheck>>,
     pub process_exit: Option<crate::artifacts::ProcessExitDiagnostic>,
+    pub changes: Vec<String>,
 }
 
 pub enum ExecutedPlan {
@@ -61,7 +62,7 @@ pub enum ExecutedPlan {
         generator: u32,
         max_fields: Option<u16>,
         key_expectation: Option<(String, u16)>,
-        body_edits: bool,
+        json_example: Option<crate::experiment::types::JsonExample>,
     },
     Envar {
         step_id: String,
@@ -78,6 +79,11 @@ pub enum ExecutedPlan {
     Malform {
         step_id: String,
         malformation: crate::adapters::http_raw::Malformation,
+    },
+    BodyFlips {
+        step_id: String,
+        count: usize,
+        repeat: usize,
     },
     Example {
         example_id: String,
@@ -151,7 +157,12 @@ impl EvaluatedCase {
                 };
                 let malformed = matches!(&plan, ExecutedPlan::Malform { step_id, .. } if step_id == &result.step_id);
                 let cli = step.is_some_and(|step| step.protocol == crate::experiment::types::ProtocolKind::Cli);
-                let edited = matches!(&plan, ExecutedPlan::Fuzz { step_id, body_edits: true, .. } if step_id == &result.step_id);
+                let edited = matches!(
+                    &plan,
+                    ExecutedPlan::Fuzz { step_id, json_example: Some(crate::experiment::types::JsonExample::Edits { .. }), .. }
+                        | ExecutedPlan::BodyFlips { step_id, .. }
+                        if step_id == &result.step_id
+                );
                 let body_broken = edited && !cli;
                 let (file_changed, expectations) = match (cli, step) {
                     (true, Some(step)) => crate::adapters::cli::jsonfile::case_expectations(step, &result.step_id, &plan),
@@ -357,6 +368,7 @@ impl EvaluatedCase {
             plan,
             checks,
             process_exit: None,
+            changes: Vec::new(),
         }
     }
 

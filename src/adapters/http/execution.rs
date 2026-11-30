@@ -36,7 +36,7 @@ impl HttpStepProtocol {
             .as_ref()
             .ok_or(PrepareError::NoHttpProtocol)?;
         let base_url = Url::parse(&config.base_url).map_err(|_| PrepareError::InvalidBaseUrl)?;
-        let client = HttpClient::new(base_url, Duration::from_millis(config.timeout_ms))
+        let client = HttpClient::new(base_url, Duration::from_millis(config.timeout_ms), config.remote)
             .map_err(PrepareError::HttpClient)?;
         Ok(Self {
             client,

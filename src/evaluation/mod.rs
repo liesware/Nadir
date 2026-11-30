@@ -9,6 +9,7 @@ use crate::observation::{ObservationError, SelectedValue};
 
 use serde_json::Value;
 pub mod case;
+pub(crate) mod changes;
 pub mod schema_validator;
 
 use schema_validator::{ResponseCheck, SchemaValidatorCache};

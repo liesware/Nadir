@@ -31,16 +31,14 @@ pub(crate) fn changes(
     for (file, field, replacement) in fields {
         let base = json_file(step, file).ok_or_else(|| format!("{file} is not a json file of step '{}'", step.id))?;
         let (value, notes) = edited.entry(file).or_insert_with(|| (base.clone(), Vec::new()));
-        let old = crate::formats::json::get_indexed(value, field).map_or("(absent)".to_owned(), short);
+        let old = crate::formats::json::get_indexed(value, field).map_or("(absent)".to_owned(), crate::inspect::short_value);
         let new = match replacement {
             ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => Some(Value::String(text.clone())),
             ReplacementValue::JsonValue(value) => Some(value.clone()),
             ReplacementValue::Absent => None,
         };
-        notes.push(match &new {
-            Some(new) => format!("{field} = {}   (was: {old})", short(new)),
-            None => format!("{field} removed   (was: {old})"),
-        });
+        let shown = new.as_ref().map(crate::inspect::short_value);
+        notes.push(crate::inspect::change_line(field, shown.as_deref(), Some(&old), "removed"));
         if !crate::formats::json::replace_indexed(value, field, new) {
             let note = notes.pop().unwrap_or_default();
             notes.push(format!("{note}   (skipped: its parent changed)"));
@@ -82,8 +80,10 @@ pub(crate) fn case_expectations<'a>(
         ExecutedPlan::Variant { step_id: case_step, selector, .. } if case_step == step_id => {
             (vec![selector.as_str()], false)
         }
-        ExecutedPlan::Fuzz { step_id: case_step, replacements, body_edits, .. } if case_step == step_id => {
-            (replacements.iter().map(|(selector, _)| selector.as_str()).collect(), *body_edits)
+        ExecutedPlan::BodyFlips { step_id: case_step, .. } if case_step == step_id => (Vec::new(), true),
+        ExecutedPlan::Fuzz { step_id: case_step, replacements, json_example, .. } if case_step == step_id => {
+            let edits = matches!(json_example, Some(crate::experiment::types::JsonExample::Edits { .. }));
+            (replacements.iter().map(|(selector, _)| selector.as_str()).collect(), edits)
         }
         _ => return (false, Vec::new()),
     };
@@ -132,7 +132,7 @@ pub(crate) fn template_lines(step: &Step) -> Vec<String> {
                     details.push(format!("length ~{below}, max {max}"));
                 }
                 if let Some(count) = crate::adapters::http::template::text_flips(mode) {
-                    details.push(format!("{} of the original", crate::mutation::text::flips_description(count)));
+                    details.push(count.description("of the original"));
                 }
                 if let Some(value_lines) = value_lines {
                     details.push(format!("{} lines from {}", value_lines.lines.len(), value_lines.path));
@@ -146,7 +146,7 @@ pub(crate) fn template_lines(step: &Step) -> Vec<String> {
             MutatorDecl::Body { alphabet, plan, file: Some(file) } => {
                 let details = match plan {
                     crate::mutation::body::EditPlan::Mixed { max } => format!("random edits, 1 to {max} per case"),
-                    crate::mutation::body::EditPlan::Flips(count) => format!("{} per case", crate::mutation::text::flips_description(*count)),
+                    crate::mutation::body::EditPlan::Flips(flips) => flips.description("per case"),
                 };
                 lines.push(format!("{}: {{{{body {}}}}}   ({details})", file.file, alphabet.name()));
             }
@@ -166,16 +166,6 @@ fn json_file<'a>(step: &'a Step, file: &str) -> Option<&'a Value> {
         MutatorDecl::Json { file: Some(json), .. } if json.file == file => Some(&json.base),
         _ => None,
     })
-}
-
-fn short(value: &Value) -> String {
-    let text = value.to_string();
-    let count = text.chars().count();
-    if count <= 120 {
-        text
-    } else {
-        format!("{}… ({count} characters)", text.chars().take(120).collect::<String>())
-    }
 }
 
 #[cfg(test)]

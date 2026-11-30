@@ -88,6 +88,8 @@ pub struct CaseRecord {
     pub regression_plan: Option<RegressionPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_exit: Option<ProcessExitDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +115,8 @@ pub struct RegressionPlan {
     pub envar: Option<EnvarRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envfile: Option<EnvFileRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_flips: Option<BodyFlipsRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +137,7 @@ pub enum EnvarCase {
     Line { line: usize, sha256: String },
     Unset,
     Catalog(String),
+    Flips { count: usize, repeat: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +151,13 @@ pub struct EnvarRef {
 pub struct MalformRef {
     pub step_id: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyFlipsRef {
+    pub step_id: String,
+    pub count: usize,
+    pub repeat: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +281,7 @@ impl CaseRecord {
     pub(crate) const ENVAR_VERSION: u32 = 6;
     pub(crate) const LEGACY_ENVFILE_VERSION: u32 = 7;
     pub(crate) const ENVFILE_VERSION: u32 = 8;
+    pub(crate) const BODY_FLIPS_VERSION: u32 = 9;
 }
 
 #[cfg(test)]
@@ -324,6 +337,7 @@ mod tests {
             coverage_snapshot_sha256: None,
             regression_plan: None,
             process_exit: None,
+            changes: Vec::new(),
         };
         let json = serde_json::to_string(&record).unwrap();
         let parsed: CaseRecord = serde_json::from_str(&json).unwrap();
@@ -370,6 +384,7 @@ mod tests {
             coverage_snapshot_sha256: None,
             regression_plan: None,
             process_exit: Some(diag),
+            changes: Vec::new(),
         };
         let json = serde_json::to_string(&record).unwrap();
         let parsed: CaseRecord = serde_json::from_str(&json).unwrap();

@@ -20,7 +20,8 @@ experiment:
 
   protocols:
     http:
-      base_url: http://127.0.0.1:8080   # solo IPs loopback
+      base_url: http://127.0.0.1:8080   # sin remote, solo IPs loopback
+      # remote: true                    # opcional: permite cualquier host (nombre o IP)
       openapi: ./openapi.yaml           # ruta relativa al YAML del experimento
       timeout_ms: 2000                  # opcional, por defecto 2000
       max_path_chars: 4096              # opcional: largo máximo de un parámetro de ruta aleatorio
@@ -49,7 +50,7 @@ experiment:
 
 **Campos desconocidos.** Un campo que Nadir no conoce, o uno mal escrito, es un error al validar: nunca se ignora en silencio.
 
-**`base_url`.** Tiene que ser una IP literal de loopback (`127.0.0.0/8` o `[::1]`) con puerto explícito; un nombre, incluido `localhost`, se rechaza. Nadir no sigue redirecciones: un 3xx se registra como la respuesta de ese paso. El cuerpo de una respuesta se lee hasta 256 KiB y lo que pasa de ahí se corta.
+**`base_url` y `remote`.** Sin `remote`, `base_url` tiene que ser una IP literal de loopback (`127.0.0.0/8` o `[::1]`); un nombre, incluido `localhost`, o cualquier otra IP se rechaza al validar, con un mensaje que lo dice. Con `protocols.http.remote: true` se acepta cualquier host, por nombre o por IP: `http://api.ejemplo.com:8080`, `http://10.0.0.5:3000`, o `https://…` con un certificado público. La línea existe porque Nadir envía casos agresivos (`malform`, `unconstrained`, firmas alteradas): salir de tu máquina tiene que ser una decisión escrita, no un error de tipeo. Dos cosas siguen siendo locales aunque haya `remote`: el bloque `target`, porque Nadir arranca ese proceso en tu máquina (con un `base_url` fuera de loopback, la validación lo rechaza), y `service.ready` de los pasos `cli`. `http_raw` habla solo `http` plano; resuelve el nombre una vez al empezar y prueba cada dirección que obtiene. Nadir no sigue redirecciones: un 3xx se registra como la respuesta de ese paso. El cuerpo de una respuesta se lee hasta 256 KiB y lo que pasa de ahí se corta.
 
 `protocol` selecciona cómo se comunica Nadir con el objetivo y `format` cómo procesa el contenido. Los nombres anteriores `adapters` y `adapter` siguen siendo válidos como alias de `protocols` y `protocol`. En cada nivel se escribe un solo nombre.
 

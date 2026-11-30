@@ -135,6 +135,40 @@ fn clip(text: &str, width: usize) -> String {
     clipped
 }
 
+const SHORT_VALUE_CHARS: usize = 120;
+
+pub fn short_value(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    let count = text.chars().count();
+    if count <= SHORT_VALUE_CHARS {
+        text
+    } else {
+        format!("{}… ({count} characters)", text.chars().take(SHORT_VALUE_CHARS).collect::<String>())
+    }
+}
+
+pub fn replacement_text(value: &crate::experiment::types::ReplacementValue) -> Option<String> {
+    use crate::experiment::types::ReplacementValue;
+    match value {
+        ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => {
+            Some(short_value(&serde_json::Value::String(text.clone())))
+        }
+        ReplacementValue::JsonValue(value) => Some(short_value(value)),
+        ReplacementValue::Absent => None,
+    }
+}
+
+pub fn change_line(target: &str, new: Option<&str>, old: Option<&str>, removed: &str) -> String {
+    let change = match new {
+        Some(new) => format!("{target} = {new}"),
+        None => format!("{target} {removed}"),
+    };
+    match old {
+        Some(old) => format!("{change}   (was: {old})"),
+        None => change,
+    }
+}
+
 pub fn show(text: &str, secrets: &[String]) -> String {
     escape(&redact(text, secrets))
 }
@@ -200,6 +234,13 @@ pub fn percent_decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_line_shows_the_new_value_and_the_old_one_when_known() {
+        assert_eq!(change_line("limit", Some("-1"), Some("5"), "removed"), "limit = -1   (was: 5)");
+        assert_eq!(change_line("VAR", None, Some("\"dev\""), "unset"), "VAR unset   (was: \"dev\")");
+        assert_eq!(change_line("header.X", Some("\"k\""), None, "removed"), "header.X = \"k\"");
+    }
 
     fn options(secrets: &[String]) -> RenderOptions<'_> {
         RenderOptions { secrets, template: false, width: 40, max_body_rows: 3 }

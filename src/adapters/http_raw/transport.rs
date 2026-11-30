@@ -1,40 +1,62 @@
 use std::io::{ErrorKind, Read};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use url::Url;
 
 use crate::adapters::http::transport::{
-    validate_loopback, FailurePhase, HttpObservation, TransportError, MAX_RESPONSE_BODY,
+    check_destination, FailurePhase, HttpObservation, TransportError, MAX_RESPONSE_BODY,
 };
 
 const MAX_HEAD: usize = 64 * 1024;
 
 pub struct RawClient {
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
     host: String,
     timeout: Duration,
     requests_sent: AtomicU32,
 }
 
 impl RawClient {
-    pub fn new(base_url: &Url, timeout: Duration) -> Result<Self, TransportError> {
-        validate_loopback(base_url)?;
+    pub fn new(base_url: &Url, timeout: Duration, remote: bool) -> Result<Self, TransportError> {
+        check_destination(base_url, remote)?;
+        if base_url.scheme() != "http" {
+            return Err(TransportError::DestinationRejected(format!(
+                "{base_url}: http_raw speaks plain HTTP; https comes with TLS support"
+            )));
+        }
         let host = base_url.host_str().unwrap_or_default();
-        let ip: IpAddr = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse()
-            .map_err(|_| TransportError::InvalidUrl(base_url.to_string()))?;
         let port = base_url
             .port_or_known_default()
             .ok_or_else(|| TransportError::InvalidUrl(base_url.to_string()))?;
+        let addresses: Vec<SocketAddr> = (host.trim_start_matches('[').trim_end_matches(']'), port)
+            .to_socket_addrs()
+            .map_err(|error| TransportError::InvalidUrl(format!("{base_url}: {error}")))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(TransportError::InvalidUrl(format!("{base_url}: the host has no address")));
+        }
         let host = match base_url.port() {
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
         };
-        Ok(Self { address: SocketAddr::new(ip, port), host, timeout, requests_sent: AtomicU32::new(0) })
+        Ok(Self { addresses, host, timeout, requests_sent: AtomicU32::new(0) })
+    }
+
+    fn connect(&self, timeout: Duration) -> Result<TcpStream, TransportError> {
+        let mut last = None;
+        for address in &self.addresses {
+            match TcpStream::connect_timeout(address, timeout) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(match last {
+            Some(error) if error.kind() == ErrorKind::TimedOut => TransportError::Timeout(FailurePhase::BeforeHeaders),
+            Some(error) => TransportError::ConnectionFailed(error.to_string(), FailurePhase::BeforeHeaders),
+            None => TransportError::ConnectionFailed("the host has no address".into(), FailurePhase::BeforeHeaders),
+        })
     }
 
     pub fn host(&self) -> &str {
@@ -59,14 +81,7 @@ impl RawClient {
         use crate::execution::deadline::{time_left, write_until};
         let timeout = time_left(deadline).map_err(|_| TransportError::Timeout(FailurePhase::BeforeHeaders))?;
         self.requests_sent.fetch_add(1, Ordering::Relaxed);
-        let mut stream = TcpStream::connect_timeout(&self.address, timeout)
-            .map_err(|error| {
-                if error.kind() == ErrorKind::TimedOut {
-                    TransportError::Timeout(FailurePhase::BeforeHeaders)
-                } else {
-                    TransportError::ConnectionFailed(error.to_string(), FailurePhase::BeforeHeaders)
-                }
-            })?;
+        let mut stream = self.connect(timeout)?;
         let _ = stream.set_nodelay(true);
         let _ = write_until(&mut stream, bytes, deadline);
         let patience = Instant::now() + self.timeout / 2;
@@ -237,7 +252,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         drop(listener);
-        let client = RawClient::new(&url, Duration::from_millis(500)).unwrap();
+        let client = RawClient::new(&url, Duration::from_millis(500), false).unwrap();
         let bytes = b"GET / HTTP/1.1\r\n\r\n";
         assert!(matches!(
             client.send_until(bytes, Instant::now(), true),
@@ -257,7 +272,7 @@ mod tests {
             let _ = stream.read_to_end(&mut request);
             reply(&mut stream, request);
         });
-        (RawClient::new(&url, Duration::from_millis(500)).unwrap(), worker)
+        (RawClient::new(&url, Duration::from_millis(500), false).unwrap(), worker)
     }
 
     #[test]
@@ -296,7 +311,7 @@ mod tests {
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
             }
         });
-        let client = RawClient::new(&url, Duration::from_millis(500)).unwrap();
+        let client = RawClient::new(&url, Duration::from_millis(500), false).unwrap();
         assert_eq!(client.send(b"GET / HTTP/1.1\r\n\r\n").unwrap().status, 200);
         worker.join().unwrap();
 
@@ -325,7 +340,7 @@ mod tests {
             thread::sleep(Duration::from_millis(900));
             drop(stream);
         });
-        let client = RawClient::new(&url, Duration::from_millis(300)).unwrap();
+        let client = RawClient::new(&url, Duration::from_millis(300), false).unwrap();
         let started = Instant::now();
         assert!(matches!(client.send(b"GET / HTTP/1.1\r\n\r\n"), Err(TransportError::Timeout(FailurePhase::BeforeHeaders))));
         assert!(started.elapsed() < Duration::from_millis(800));
@@ -338,17 +353,42 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             drop(stream);
         });
-        let client = RawClient::new(&url, Duration::from_millis(500)).unwrap();
+        let client = RawClient::new(&url, Duration::from_millis(500), false).unwrap();
         let result = client.send(&vec![b'x'; 1 << 20]);
         assert!(matches!(result, Err(TransportError::Reset(_) | TransportError::Closed(_))), "{result:?}");
         worker.join().unwrap();
     }
 
     #[test]
+    fn a_remote_client_resolves_names_tries_each_address_and_keeps_the_host_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            request
+        });
+        let url = Url::parse(&format!("http://localhost:{port}")).unwrap();
+        assert!(RawClient::new(&url, Duration::from_secs(1), false).is_err());
+        let client = RawClient::new(&url, Duration::from_secs(1), true).unwrap();
+        assert_eq!(client.host(), format!("localhost:{port}"));
+        let request = format!("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", client.host());
+        assert_eq!(client.send(request.as_bytes()).unwrap().status, 204);
+        assert!(String::from_utf8(worker.join().unwrap()).unwrap().contains(&format!("Host: localhost:{port}")));
+
+        let unknown = Url::parse("http://nadir-no-such-host.invalid:80").unwrap();
+        assert!(matches!(RawClient::new(&unknown, Duration::from_secs(1), true), Err(TransportError::InvalidUrl(_))));
+        let tls = Url::parse("https://127.0.0.1:8443").unwrap();
+        assert!(matches!(RawClient::new(&tls, Duration::from_secs(1), true), Err(TransportError::DestinationRejected(_))));
+    }
+
+    #[test]
     fn refuses_non_loopback_and_reports_refused_connections() {
-        assert!(RawClient::new(&Url::parse("http://10.0.0.1:80").unwrap(), Duration::from_secs(1)).is_err());
+        assert!(RawClient::new(&Url::parse("http://10.0.0.1:80").unwrap(), Duration::from_secs(1), false).is_err());
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let client = RawClient::new(&Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(), Duration::from_secs(1)).unwrap();
+        let client = RawClient::new(&Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(), Duration::from_secs(1), false).unwrap();
         assert_eq!(client.host(), format!("127.0.0.1:{port}"));
         assert!(matches!(client.send(b"GET / HTTP/1.1\r\n\r\n"), Err(TransportError::ConnectionFailed(..))));
     }

@@ -111,7 +111,7 @@ pub enum PrepareError {
     NoHttpProtocol,
     #[error("invalid HTTP base URL")]
     InvalidBaseUrl,
-    #[error("HTTP client requires a valid loopback base URL")]
+    #[error("the HTTP client rejected the base URL")]
     HttpClient(#[source] crate::adapters::http::transport::TransportError),
     #[error(
         "step '{step_id}': missing or invalid environment variable '{name}' \
@@ -311,6 +311,15 @@ impl WorkflowRunner {
             .map(|step| step.operation_key.as_str())
             .collect::<std::collections::HashSet<_>>()
             .len()
+    }
+
+    pub(crate) fn describe_changes(&self, plan: &crate::evaluation::case::ExecutedPlan) -> Vec<String> {
+        crate::evaluation::changes::describe(
+            self.experiment(),
+            plan,
+            |step, selector| self.baseline_value(step, selector),
+            self.hidden_values(),
+        )
     }
 
     pub(crate) fn hidden_values(&self) -> &[String] {

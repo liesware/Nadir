@@ -70,6 +70,8 @@ pub enum ResolutionError {
     MissingMutatorType { step_id: String },
     #[error("{0}")]
     InvalidHidden(String),
+    #[error("protocols.http.base_url: {0}")]
+    InvalidBaseUrl(String),
 }
 
 pub fn resolve_experiment(
@@ -95,7 +97,12 @@ pub fn resolve_experiment(
                 detail: "generated key renames require strategy: fuzz".into(),
             });
         }
-        if let Some(step) = steps.iter().find(|step| step.mutators.iter().any(|m| matches!(m, MutatorDecl::Body { .. }))) {
+        let random_body = |mutator: &MutatorDecl| matches!(
+            mutator,
+            MutatorDecl::Body { plan, .. }
+                if !matches!(plan, crate::mutation::body::EditPlan::Flips(flips) if flips.each.is_some())
+        );
+        if let Some(step) = steps.iter().find(|step| step.mutators.iter().any(random_body)) {
             return Err(ResolutionError::UnsupportedConstruct {
                 step_id: step.id.clone(),
                 detail: "use: body makes random cases and requires strategy: fuzz".into(),
@@ -244,8 +251,21 @@ fn resolve_protocols(
             openapi_path: http_adapter.openapi.clone(),
             timeout_ms: http_adapter.timeout_ms,
             max_path_chars: http_adapter.max_path_chars.unwrap_or(crate::experiment::types::DEFAULT_MAX_PATH_CHARS),
+            remote: http_adapter.remote,
         }
     });
+    if let Some(http) = &http {
+        use crate::adapters::http::transport::check_destination;
+        let url = url::Url::parse(&http.base_url)
+            .map_err(|error| ResolutionError::InvalidBaseUrl(format!("{}: {error}", http.base_url)))?;
+        check_destination(&url, http.remote).map_err(|error| ResolutionError::InvalidBaseUrl(error.to_string()))?;
+        if block.target.is_some() && check_destination(&url, false).is_err() {
+            return Err(ResolutionError::InvalidBaseUrl(format!(
+                "{}: target starts a local process; base_url must be a loopback address",
+                http.base_url
+            )));
+        }
+    }
     if let Some(http) = &http {
         if !(1..=crate::experiment::types::MAX_PATH_CHARS_LIMIT).contains(&http.max_path_chars) {
             return Err(ResolutionError::UnsupportedConstruct {
@@ -746,7 +766,7 @@ fn text_mode(
     if let ModeSite::Envar = site {
         let alphabet = Alphabet::parse(name, Transport::Env).ok_or_else(unknown)?;
         if let Some(count) = raw.flips {
-            return Ok(TextGenerator { alphabet, length: TextLength::Flips(usize::from(count)) });
+            return Ok(TextGenerator { alphabet, length: TextLength::Flips(flip_count(count)) });
         }
         let Some(length) = raw.length.as_ref() else {
             return Ok(TextGenerator { alphabet, length: TextLength::Short });
@@ -768,7 +788,7 @@ fn text_mode(
             _ => Transport::Text,
         };
         let alphabet = Alphabet::parse(name, transport).ok_or_else(unknown)?;
-        return Ok(TextGenerator { alphabet, length: TextLength::Flips(usize::from(count)) });
+        return Ok(TextGenerator { alphabet, length: TextLength::Flips(flip_count(count)) });
     }
     if raw.length.is_none() && Alphabet::parse(name, Transport::Text) == Some(Alphabet::Alphanum) {
         return Ok(TextGenerator { alphabet: Alphabet::Alphanum, length: TextLength::NearBaseline });
@@ -1395,7 +1415,7 @@ fn resolve_cli_step(
         Some(service) => {
             let url = url::Url::parse(&service.ready.url)
                 .map_err(|error| invalid(format!("service.ready.url: {error}")))?;
-            crate::adapters::http::transport::validate_loopback(&url)
+            crate::adapters::http::transport::check_destination(&url, false)
                 .map_err(|error| invalid(format!("service.ready.url: {error}")))?;
             if service.ready.timeout_ms == 0 {
                 return Err(invalid("service.ready.timeout_ms must be at least 1".into()));
@@ -1699,9 +1719,14 @@ fn resolve_file_expect(
 
 fn body_plan(raw: &crate::config::RawMutator) -> crate::mutation::body::EditPlan {
     match raw.flips {
-        Some(count) => crate::mutation::body::EditPlan::Flips(usize::from(count)),
+        Some(flips) => crate::mutation::body::EditPlan::Flips(flip_count(flips)),
         None => crate::mutation::body::EditPlan::Mixed { max: raw.edits.map_or(4, |edits| edits.max) },
     }
+}
+
+fn flip_count(flips: crate::config::RawFlips) -> crate::mutation::text::FlipCount {
+    let (min, max, each) = flips.bounds();
+    crate::mutation::text::FlipCount { min: usize::from(min), max: usize::from(max), each: each.map(usize::from) }
 }
 
 fn body_alphabet(raw: &crate::config::RawMutator) -> Result<crate::mutation::text::Alphabet, String> {
@@ -2138,6 +2163,7 @@ mod tests {
                     openapi: "./openapi.yaml".into(),
                     timeout_ms: 2000,
                     max_path_chars: None,
+            remote: false,
                 }),
                 cli: None,
             },

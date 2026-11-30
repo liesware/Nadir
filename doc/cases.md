@@ -40,8 +40,20 @@ Con un modo generador (`alpha`, `alphanum`, `num`, `raw`, `hex` o `base64url`), 
 
 - **Cada carácter nuevo es distinto del que reemplaza.** En `hex`, `a` y `A` cuentan como el mismo carácter, así que nunca se cambia uno por el otro.
 - **Un original más corto que N** se cambia entero. Si el campo no tiene un valor de texto conocido (en `http`, sin un `bind` literal ni un ejemplo), se generan N caracteres.
-- **No admite `length`**, porque conserva la del original. Es aleatorio: corre con `strategy: fuzz` y se repite desde la semilla.
-- **En `use: body`**, `flips: N` reemplaza N caracteres del texto completo, sin insertar ni borrar, en lugar de las ediciones de `edits`.
+- **No admite `length`**, porque conserva la del original.
+- **En `use: body`**, `flips` reemplaza caracteres del texto completo, sin insertar ni borrar, en lugar de las ediciones de `edits`.
+
+**Un número, un rango o un recorrido.** `flips` admite tres formas:
+
+```yaml
+      flips: 2                            # aleatorio: exactamente 2 por caso
+      flips: { min: 2, max: 4 }           # aleatorio: cada caso cambia entre 2 y 4
+      flips: { min: 1, max: 5, each: 3 }  # enumerado: 3 casos con 1, 3 con 2, … 3 con 5
+```
+
+- **Sin `each`, es aleatorio:** corre con `strategy: fuzz`, cuenta contra `max_execs` y se repite desde la semilla. Con un rango, cada caso sortea cuántos caracteres cambia y después dónde.
+- **Con `each`, es un recorrido enumerado:** primero `each` casos con `min` caracteres, luego `each` con `min + 1`, hasta `max`. Corre también con `strategy: enumerate`, cuenta contra `max_cases` y cada caso tiene un nombre estable, `flips 3 #2` (3 caracteres, segunda repetición), con el que `replay` lo reconstruye: las posiciones dependen solo de ese nombre, del paso y del campo, no de la semilla. Con `strategy: fuzz`, la fase aleatoria usa además el mismo rango.
+- **Límites:** `min` de 1 a `max`, `max` hasta 4096 y `each` de 1 a 100. En un valor corto, dos repeticiones pueden dar el mismo valor: el duplicado se omite. En `use: body`, el caso se guarda como `body flips 3 #2`.
 
 Ningún modo comprueba antes de enviar si el valor cumple el esquema: los valores se envían tal cual, aunque violen `maxLength` u otras restricciones, y eso es intencional.
 

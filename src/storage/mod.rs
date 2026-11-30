@@ -269,6 +269,7 @@ pub(crate) fn case_record(
         malform: None,
         envar: None,
         envfile: None,
+        body_flips: None,
     };
     match &evaluated.plan {
         ExecutedPlan::Baseline => {}
@@ -306,6 +307,13 @@ pub(crate) fn case_record(
             plan.malform = Some(crate::artifacts::MalformRef {
                 step_id: step_id.clone(),
                 name: malformation.name().into(),
+            });
+        }
+        ExecutedPlan::BodyFlips { step_id, count, repeat } => {
+            plan.body_flips = Some(crate::artifacts::BodyFlipsRef {
+                step_id: step_id.clone(),
+                count: *count,
+                repeat: *repeat,
             });
         }
     }
@@ -498,6 +506,7 @@ mod tests {
             coverage_snapshot_sha256: None,
             regression_plan: None,
             process_exit: None,
+            changes: Vec::new(),
         };
 
         write_case_record(&dir, &record).unwrap();

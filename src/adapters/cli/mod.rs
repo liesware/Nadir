@@ -394,10 +394,8 @@ impl StepProtocol for CliStepProtocol {
             }
             for (name, _) in input.replacements.iter().filter(|(name, _)| !jsonfile::is_file_selector(name)) {
                 let old = before_changes.get(name).map_or("(unset)".to_owned(), |value| format!("{value:?}"));
-                match env.get(name) {
-                    Some(value) => lines.push(format!("{name}={:?}   (was: {old})", osvalue::display(value))),
-                    None => lines.push(format!("{name} unset   (was: {old})")),
-                }
+                let new = env.get(name).map(|value| format!("{:?}", osvalue::display(value)));
+                lines.push(crate::inspect::change_line(name, new.as_deref(), Some(&old), "unset"));
             }
             let view = RequestView {
                 method: String::new(),
@@ -474,7 +472,7 @@ impl StepProtocol for CliStepProtocol {
                             lengths.insert(format!("length ~{below}, max {max}"));
                         }
                         if let Some(count) = generator.flips() {
-                            lengths.insert(format!("{} of the original", crate::mutation::text::flips_description(count)));
+                            lengths.insert(count.description("of the original"));
                         }
                         generator.alphabet.name()
                     }

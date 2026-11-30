@@ -150,8 +150,8 @@ fn notes(step: &Step) -> Vec<String> {
                         "body: random edits ({}, 1 to {max} per case: insert, delete, replace, duplicate)",
                         alphabet.name()
                     ),
-                    crate::mutation::body::EditPlan::Flips(count) => {
-                        format!("body: {} per case ({})", crate::mutation::text::flips_description(*count), alphabet.name())
+                    crate::mutation::body::EditPlan::Flips(flips) => {
+                        format!("body: {} ({})", flips.description("per case"), alphabet.name())
                     }
                 });
             }
@@ -184,7 +184,7 @@ fn notes(step: &Step) -> Vec<String> {
                     note.push_str(&format!(", length 0-{} or {}-{max}", below.saturating_sub(1), above + 1));
                 }
                 if let Some(count) = text_flips(mode) {
-                    note.push_str(&format!(", {} of the original", crate::mutation::text::flips_description(count)));
+                    note.push_str(&format!(", {}", count.description("of the original")));
                 }
                 if let Some(lines) = lines {
                     note.push_str(&format!(", {} lines from {}", lines.lines.len(), lines.path));
@@ -201,7 +201,7 @@ fn notes(step: &Step) -> Vec<String> {
                     note.push_str(&format!(", length 0-{} or {}-{max}", below.saturating_sub(1), above + 1));
                 }
                 if let Some(count) = text_flips(mode) {
-                    note.push_str(&format!(", {} of the original", crate::mutation::text::flips_description(count)));
+                    note.push_str(&format!(", {}", count.description("of the original")));
                 }
                 if let Some(lines) = lines {
                     note.push_str(&format!(", {} lines from {}", lines.lines.len(), lines.path));
@@ -263,7 +263,7 @@ pub(crate) fn mode_name(mode: &ValueMode) -> &'static str {
     }
 }
 
-pub(crate) fn text_flips(mode: &ValueMode) -> Option<usize> {
+pub(crate) fn text_flips(mode: &ValueMode) -> Option<crate::mutation::text::FlipCount> {
     match mode {
         ValueMode::Text(generator) => generator.flips(),
         _ => None,

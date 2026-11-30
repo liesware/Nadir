@@ -221,6 +221,7 @@ pub(crate) fn regression_record<'a>(
         artifact_version: match evaluated.plan {
             crate::evaluation::case::ExecutedPlan::Corpus(_) => CaseRecord::CORPUS_VERSION,
             crate::evaluation::case::ExecutedPlan::Malform { .. } => CaseRecord::MALFORM_VERSION,
+            crate::evaluation::case::ExecutedPlan::BodyFlips { .. } => CaseRecord::BODY_FLIPS_VERSION,
             crate::evaluation::case::ExecutedPlan::EnvFile { .. } => CaseRecord::ENVFILE_VERSION,
             crate::evaluation::case::ExecutedPlan::Envar { .. } => CaseRecord::ENVAR_VERSION,
             crate::evaluation::case::ExecutedPlan::Example { json_example: Some(_), .. } =>
@@ -233,6 +234,7 @@ pub(crate) fn regression_record<'a>(
         coverage_snapshot_sha256: None,
         regression_plan: None,
         process_exit: evaluated.process_exit.clone(),
+        changes: evaluated.changes.clone(),
     }
 }
 

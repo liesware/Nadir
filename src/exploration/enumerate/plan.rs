@@ -14,6 +14,7 @@ pub(super) struct DeterministicPlan<'a> {
     corpora: Vec<(&'a str, usize, &'a Corpus)>,
     envfiles: Vec<envbreak::DeclaredCase<'a>>,
     malformations: Vec<(&'a str, Malformation)>,
+    body_flips: Vec<(&'a Step, usize, usize)>,
     envars: Vec<(String, String, EnvarCase, Option<String>)>,
 }
 
@@ -23,6 +24,7 @@ pub(super) enum PlannedCase<'a> {
     Corpus(&'a str, usize, &'a Corpus, u16),
     EnvFile(envbreak::DeclaredCase<'a>),
     Malform(&'a str, Malformation),
+    BodyFlips(&'a Step, usize, usize),
     Envar(String, String, EnvarCase, Option<String>),
 }
 
@@ -63,6 +65,12 @@ impl<'a> DeterministicPlan<'a> {
             corpora,
             envfiles: envbreak::enumerate_cases(experiment),
             malformations,
+            body_flips: steps
+                .iter()
+                .flat_map(|step| {
+                    crate::mutation::fuzz::body_sweep(step).into_iter().map(move |(count, repeat)| (step, count, repeat))
+                })
+                .collect(),
             envars: envar_enumerated_cases(experiment),
         }
     }
@@ -79,6 +87,7 @@ impl<'a> DeterministicPlan<'a> {
             .saturating_add(corpus_cases)
             .saturating_add(self.envfiles.len())
             .saturating_add(self.malformations.len())
+            .saturating_add(self.body_flips.len())
             .saturating_add(self.envars.len())
     }
 
@@ -111,6 +120,11 @@ impl<'a> DeterministicPlan<'a> {
                     .map(|(step, case)| PlannedCase::Malform(step, case)),
             )
             .chain(
+                self.body_flips
+                    .into_iter()
+                    .map(|(step, count, repeat)| PlannedCase::BodyFlips(step, count, repeat)),
+            )
+            .chain(
                 self.envars
                     .into_iter()
                     .map(|(step, name, case, value)| PlannedCase::Envar(step, name, case, value)),
@@ -126,7 +140,12 @@ impl PlannedCase<'_> {
     ) -> Result<EvaluatedCase, RunError> {
         let (execution, plan) = match self {
             Self::Variant(descriptor, value) => {
-                let replay = RegressionVariant::from_replacement(experiment, &descriptor, &value);
+                let baseline = experiment
+                    .steps
+                    .iter()
+                    .find(|step| step.id == descriptor.step_id)
+                    .and_then(|step| runner.baseline_value(step, &descriptor.canonical_selector));
+                let replay = RegressionVariant::from_replacement(experiment, &descriptor, &value, baseline.as_ref());
                 let execution = runner.execute_variant(
                     &descriptor.step_id,
                     &descriptor.canonical_selector,
@@ -173,6 +192,13 @@ impl PlannedCase<'_> {
                 };
                 (execution, plan)
             }
+            Self::BodyFlips(step, count, repeat) => {
+                let case = crate::mutation::fuzz::body_sweep_case(step, count, repeat)
+                    .expect("planned body flips come from the step's own sweep");
+                let execution = runner.execute_fuzz_case(&case)?;
+                let plan = ExecutedPlan::BodyFlips { step_id: step.id.clone(), count, repeat };
+                (execution, plan)
+            }
             Self::Envar(step_id, variable, case, value) => {
                 let execution =
                     runner.execute_variant(&step_id, &variable, envar_replacement(&value))?;
@@ -185,12 +211,9 @@ impl PlannedCase<'_> {
                 (execution, plan)
             }
         };
-        Ok(EvaluatedCase::new(
-            experiment,
-            execution,
-            plan,
-            &runner.schema_cache,
-        ))
+        let mut evaluated = EvaluatedCase::new(experiment, execution, plan, &runner.schema_cache);
+        evaluated.changes = runner.describe_changes(&evaluated.plan);
+        Ok(evaluated)
     }
 }
 
@@ -246,7 +269,13 @@ pub(crate) fn envar_enumerated_cases(
                             push(EnvarCase::Catalog(name), Some(value));
                         }
                     }
-                    EnvarVariableRule::Text(_) => {}
+                    EnvarVariableRule::Text(generator) => {
+                        let base = step.env_config.as_ref().and_then(|env| env.get(&var.name));
+                        let key = format!("{}/{}", step.id, var.name);
+                        for (count, repeat, value) in generator.flip_sweep(base.map_or("", String::as_str), &key) {
+                            push(EnvarCase::Flips { count, repeat }, Some(value));
+                        }
+                    }
                 }
             }
         }
@@ -354,6 +383,7 @@ experiment:
                 }
                 PlannedCase::EnvFile(case) => format!("envfile {}", case.prepare().evidence().name),
                 PlannedCase::Malform(_, case) => format!("malform {}", case.name()),
+                PlannedCase::BodyFlips(_, count, repeat) => format!("body flips {count}/{repeat}"),
                 PlannedCase::Envar(_, _, EnvarCase::Value(index), Some(value)) => {
                     format!("envar {index}/{value}")
                 }

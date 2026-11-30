@@ -99,6 +99,8 @@ pub struct RawHttpProtocol {
     pub timeout_ms: u64,
     #[serde(default)]
     pub max_path_chars: Option<usize>,
+    #[serde(default)]
+    pub remote: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,7 +284,7 @@ pub struct RawMutator {
     pub prohibited: Option<Vec<String>>,
     #[serde(default)]
     pub edits: Option<RawEdits>,
-    pub flips: Option<u16>,
+    pub flips: Option<RawFlips>,
     #[serde(default)]
     pub sizes: Option<RawMalformSizes>,
     #[serde(default)]
@@ -320,6 +322,31 @@ pub struct RawMalformSizes {
     pub uri: Option<usize>,
     pub header: Option<usize>,
     pub headers: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged)]
+pub enum RawFlips {
+    Count(u16),
+    Range(RawFlipRange),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawFlipRange {
+    pub min: u16,
+    pub max: u16,
+    #[serde(default)]
+    pub each: Option<u16>,
+}
+
+impl RawFlips {
+    pub fn bounds(self) -> (u16, u16, Option<u16>) {
+        match self {
+            Self::Count(count) => (count, count, None),
+            Self::Range(range) => (range.min, range.max, range.each),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

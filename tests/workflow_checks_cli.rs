@@ -1193,7 +1193,7 @@ fn crashes_are_written_next_to_the_experiment_as_they_happen_and_replay() {
     assert!(seconds.parse::<f64>().is_ok() && seconds.contains('.'), "{duration}");
     assert!(text.find("Findings: ").unwrap() < text.find("Duration: ").unwrap());
     assert!(text.find("Duration: ").unwrap() < text.find("Stop reason: ").unwrap());
-    let line = format!("crash: openapi · preview · HTTP 500 → {}", crash.display());
+    let line = format!("crash: openapi · preview · body.title = \"RESERVED\"   (was: \"x\") · HTTP 500 → {}", crash.display());
     assert!(text.contains(&line), "{text}");
     assert!(text.contains("── crashes "), "{text}");
     let record = read_json(crash);
@@ -1551,6 +1551,40 @@ fn a_max_cases_cut_is_reported_even_when_the_random_phase_follows() {
     fs::write(&experiment, document.to_string()).unwrap();
     let text = stderr(call("run", &experiment, None), 0);
     assert!(text.contains("Enumeration cases: 5\n"), "{text}");
+}
+
+#[test]
+fn a_host_outside_loopback_needs_remote_and_target_stays_local() {
+    let workspace = Workspace::new();
+    let service = Service::start(move |_| Some(Reply::json(200, json!({}))));
+    let experiment = workspace.prepare(&service, 1, json!([{
+        "id": "item", "protocol": "http", "operation_id": "getItem", "bind": {"path.id": "abc"}
+    }]), items_operation());
+    let port = service.origin().rsplit(':').next().unwrap().to_owned();
+    let set_http = |base_url: String, remote: Option<bool>, target: bool| {
+        let mut document = read_json(&experiment);
+        document["experiment"]["adapters"]["http"]["base_url"] = json!(base_url);
+        if let Some(remote) = remote {
+            document["experiment"]["adapters"]["http"]["remote"] = json!(remote);
+        }
+        if target {
+            document["experiment"]["target"] = json!({"command": ["/bin/true"], "ready": {"path": "/"}});
+        }
+        fs::write(&experiment, document.to_string()).unwrap();
+    };
+
+    set_http(format!("http://localhost:{port}"), None, false);
+    let refused = stderr(call("validate", &experiment, None), 2);
+    assert!(refused.contains("set protocols.http.remote: true"), "{refused}");
+
+    set_http(format!("http://localhost:{port}"), Some(true), false);
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(text.contains("Findings: 0"), "{text}");
+
+    set_http("http://10.0.0.5:8080".into(), Some(true), true);
+    let local = stderr(call("validate", &experiment, None), 2);
+    assert!(local.contains("target starts a local process; base_url must be a loopback address"), "{local}");
 }
 
 #[test]
@@ -3051,6 +3085,31 @@ fn json_file_mutations_change_one_field_per_case_and_judge_how_the_program_ends(
 }
 
 #[test]
+fn a_random_case_says_what_it_changed_in_the_crash_line_the_record_and_replay() {
+    let workspace = Workspace::new();
+    let (experiment, _) = json_file_experiment(&workspace, json!([
+        {"use": "json", "file": "config.json", "fields": ["limit"], "mode": "schema"}
+    ]), json!({"strategy": "fuzz", "duration_s": 60, "max_execs": 60, "seed": 4}));
+    let mut document = read_json(&experiment);
+    document["experiment"]["max_cases"] = json!(1);
+    fs::write(&experiment, document.to_string()).unwrap();
+    let text = stderr(call("run", &experiment, None), 1);
+
+    let line = text.lines().find(|line| line.starts_with("crash: file:handled · app · random case (seed 4, iteration ")).expect(&text);
+    assert!(line.contains("): config.json:limit = -"), "{line}");
+    assert!(line.contains("(was: 5)"), "{line}");
+    let summary = text.find("change: config.json:limit = -").expect(&text);
+    assert!(text[summary..].contains("case record:"), "{text}");
+
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    let record = read_json(&crashes[0]);
+    let changes = record["changes"].as_array().expect("changes");
+    assert!(changes[0].as_str().unwrap().starts_with("config.json:limit = -"), "{record}");
+    let replayed = stderr(call("replay", &experiment, Some(&crashes[0])), 1);
+    assert!(replayed.contains(&format!("change: {}", changes[0].as_str().unwrap())), "{replayed}");
+}
+
+#[test]
 fn body_edits_on_a_file_replay_from_the_seed_and_skip_the_step_oracles() {
     let workspace = Workspace::new();
     let (experiment, seen) = json_file_experiment(&workspace, json!([
@@ -3131,6 +3190,106 @@ fn flips_change_exactly_that_many_characters_of_a_file_field() {
     assert_eq!(fs::read_to_string(workspace.0.join("base.json")).unwrap(), format!("{{\"token\": \"{token}\"}}\n"));
 }
 
+const SWEEP_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+fn sweep_experiment(workspace: &Workspace, app: &str, mutators: Value, exploration: Value) -> (PathBuf, PathBuf) {
+    fs::write(workspace.0.join("app.py"), app).unwrap();
+    fs::write(workspace.0.join("base.json"), format!("{{\"token\": \"{SWEEP_TOKEN}\"}}\n")).unwrap();
+    let seen = workspace.0.join("seen.txt");
+    let _ = fs::remove_file(&seen);
+    let experiment = workspace.write("experiment.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "flips-sweep", "max_cases": 40, "exploration": exploration,
+            "protocols": {"cli": {"timeout_ms": 1500}},
+            "steps": [{
+                "id": "app", "protocol": "cli", "print": true,
+                "command": ["/usr/bin/env", "python3", "-I", "app.py", seen],
+                "env": {"PATH": "/usr/bin:/bin", "TOKEN": SWEEP_TOKEN},
+                "workdir": {"copy": ["app.py", {"from": "base.json", "to": "config.json"}]},
+                "cases": {"mutators": mutators},
+                "oracles": [{"id": "base-accepts", "use": "assert", "select": "process.exit_code", "expect": {"equals": 0}}]
+            }]
+        }
+    }));
+    (experiment, seen)
+}
+
+fn changed_characters(value: &str) -> usize {
+    value.chars().zip(SWEEP_TOKEN.chars()).filter(|(new, old)| new != old).count()
+}
+
+fn seen_tokens(seen: &Path) -> Vec<String> {
+    fs::read_to_string(seen).unwrap().lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn a_flip_sweep_enumerates_each_count_in_order_and_replays_by_name() {
+    let workspace = Workspace::new();
+    let mutators = json!([{"use": "json", "file": "config.json", "fields": ["token"], "mode": "hex",
+        "flips": {"min": 1, "max": 3, "each": 2}, "expect": "refuses"}]);
+    let (experiment, seen) = sweep_experiment(&workspace, TOKEN_APP, mutators.clone(), json!({"strategy": "enumerate"}));
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(text.contains("config.json: token={{hex}}   (replaces 1 to 3 characters of the original, 2 cases each)"), "{text}");
+    assert!(text.contains("Cases: 7"), "{text}");
+    let tokens = seen_tokens(&seen);
+    assert_eq!(tokens[0], SWEEP_TOKEN);
+    assert_eq!(tokens[1..].iter().map(|token| changed_characters(token)).collect::<Vec<_>>(), [1, 1, 2, 2, 3, 3]);
+
+    let accepting = TOKEN_APP.replace("sys.exit(0 if token == \"0123456789abcdef0123456789abcdef\" else 1)", "sys.exit(0)");
+    let (experiment, _) = sweep_experiment(&workspace, &accepting, mutators, json!({"strategy": "enumerate"}));
+    let text = stderr(call("run", &experiment, None), 1);
+    for expected in ["file:refuses · app · config.json:token=flips 1 #1 · exited 0", "file:refuses · app · config.json:token=flips 3 #2 · exited 0"] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(crashes.len(), 6, "{crashes:?}");
+    for crash in &crashes {
+        stderr(call("replay", &experiment, Some(crash)), 1);
+    }
+}
+
+#[test]
+fn envar_and_body_sweeps_are_enumerated_cases_too() {
+    let workspace = Workspace::new();
+    let env_app = "import os, sys\nwith open(sys.argv[1], 'a') as seen:\n    print(os.environ['TOKEN'], file=seen)\n";
+    let (experiment, seen) = sweep_experiment(&workspace, env_app, json!([
+        {"use": "envar", "variables": ["TOKEN"], "mode": "hex", "flips": {"min": 1, "max": 2, "each": 1}}
+    ]), json!({"strategy": "enumerate"}));
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(text.contains("Cases: 3"), "{text}");
+    assert_eq!(seen_tokens(&seen)[1..].iter().map(|token| changed_characters(token)).collect::<Vec<_>>(), [1, 2]);
+
+    let accepting = TOKEN_APP.replace("sys.exit(0 if token == \"0123456789abcdef0123456789abcdef\" else 1)", "sys.exit(0)");
+    let (experiment, _) = sweep_experiment(&workspace, &accepting, json!([
+        {"use": "body", "file": "config.json", "mode": "hex", "flips": {"min": 1, "max": 2, "each": 2}, "expect": "refuses"}
+    ]), json!({"strategy": "enumerate"}));
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(text.contains("config.json: {{body hex}}   (replaces 1 to 2 characters per case, 2 cases each)"), "{text}");
+    assert!(text.contains("Cases: 5"), "{text}");
+    assert!(text.contains("file:refuses · app · body flips 2 #2"), "{text}");
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(!crashes.is_empty());
+    for crash in &crashes {
+        assert_eq!(read_json(crash)["artifact_version"], 9);
+        stderr(call("replay", &experiment, Some(crash)), 1);
+    }
+}
+
+#[test]
+fn a_flip_range_changes_between_min_and_max_characters_per_random_case() {
+    let workspace = Workspace::new();
+    let (experiment, seen) = sweep_experiment(&workspace, TOKEN_APP, json!([
+        {"use": "json", "file": "config.json", "fields": ["token"], "mode": "hex", "flips": {"min": 1, "max": 3}, "expect": "refuses"}
+    ]), json!({"strategy": "fuzz", "duration_s": 60, "max_execs": 40, "seed": 3}));
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(text.contains("config.json: token={{hex}}   (replaces 1 to 3 characters of the original)"), "{text}");
+    let counts: std::collections::BTreeSet<usize> = seen_tokens(&seen)[1..].iter().map(|token| changed_characters(token)).collect();
+    assert_eq!(counts.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
+}
+
 #[test]
 fn flips_are_checked() {
     let workspace = Workspace::new();
@@ -3144,6 +3303,10 @@ fn flips_are_checked() {
         (json!({"use": "envfile", "file": "c.json", "flips": 2}), "flips is an option of use: json, http, envar and body"),
         (json!({"use": "envar", "variables": ["V"], "mode": "absent", "flips": 1}), "flips requires mode"),
         (json!({"use": "envar", "variables": ["R"], "mode": "hex", "flips": 1}), "flips needs the literal value of 'R'"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "hex", "flips": {"min": 3, "max": 2}}), "flips min (3) must not exceed max (2)"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "hex", "flips": {"min": 1, "max": 4097}}), "flips must be between 1 and 4096"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "hex", "flips": {"min": 1, "max": 2, "each": 0}}), "flips each must be between 1 and 100"),
+        (json!({"use": "json", "file": "c.json", "fields": ["a"], "mode": "hex", "flips": {"min": 1, "max": 2, "each": 101}}), "flips each must be between 1 and 100"),
     ];
     for (mutator, expected) in cases {
         let experiment = workspace.write("experiment.yaml", &json!({
