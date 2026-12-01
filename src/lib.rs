@@ -15,3 +15,4 @@ pub mod storage;
 pub mod reporting;
 pub mod formats;
 pub mod inspect;
+pub(crate) mod workdir;

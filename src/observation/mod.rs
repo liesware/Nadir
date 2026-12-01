@@ -1,7 +1,7 @@
 use crate::adapters::http::transport::HttpObservation;
 use crate::formats::json;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum StepObservation {
     Http(HttpObservation),
     Cli(crate::adapters::cli::CliObservation),
@@ -72,8 +72,30 @@ impl StepObservation {
         }
     }
 }
-use crate::experiment::selectors::{JsonPathSegment, ObservationSelector};
+use crate::experiment::selectors::{JsonPathSegment, ObservationSelector, RequestSelector};
 use serde_json::Value;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SentRequest {
+    pub body: Option<Value>,
+    pub path: Vec<(String, String)>,
+}
+
+impl SentRequest {
+    pub(crate) fn select(&self, selector: &RequestSelector) -> SelectedValue {
+        match selector {
+            RequestSelector::Body(path) => self
+                .body
+                .as_ref()
+                .map_or(SelectedValue::Missing, |root| select_json_path(root, path)),
+            RequestSelector::Path(name) => self
+                .path
+                .iter()
+                .find(|(parameter, _)| parameter == name)
+                .map_or(SelectedValue::Missing, |(_, value)| SelectedValue::Present(Value::String(value.clone()))),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SelectedValue {
@@ -113,6 +135,7 @@ pub(crate) fn select_response(
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| Value::String(value.clone())),
+        ObservationSelector::Text => Some(Value::String(String::from_utf8_lossy(&response.body).into_owned())),
         ObservationSelector::Body(_) if response.body.is_empty() => None,
         ObservationSelector::Body(path) => {
             let Ok(root) = json::decode(&response.body) else {
@@ -121,6 +144,7 @@ pub(crate) fn select_response(
             return select_json_path(&root, path);
         }
         ObservationSelector::Step { .. }
+        | ObservationSelector::Copies(_)
         | ObservationSelector::ProcessExitCode
         | ObservationSelector::ProcessStdout
         | ObservationSelector::ProcessStdoutJson(_)
@@ -135,12 +159,36 @@ pub(crate) fn select_response(
 }
 
 fn select_json_path(root: &Value, path: &[JsonPathSegment]) -> SelectedValue {
-    json::get(root, path).cloned().map_or(SelectedValue::Missing, SelectedValue::Present)
+    json::select(root, path).map_or(SelectedValue::Missing, SelectedValue::Present)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_text_is_the_whole_body_whatever_its_format() {
+        let text = |body: &[u8]| select_response(&ObservationSelector::Text, &make_obs(body, 200));
+        assert_eq!(text(br#"{"a":1}"#), SelectedValue::Present(Value::String(r#"{"a":1}"#.into())));
+        assert_eq!(text(b"nadir_requests_total 3\n"), SelectedValue::Present(Value::String("nadir_requests_total 3\n".into())));
+        assert_eq!(text(b""), SelectedValue::Present(Value::String(String::new())));
+        assert_eq!(text(&[0xff, b'a']), SelectedValue::Present(Value::String("\u{fffd}a".into())));
+    }
+
+    #[test]
+    fn a_sent_request_selects_its_body_and_path_values() {
+        let sent = SentRequest {
+            body: Some(serde_json::json!({"plaintext": "hola", "items": [{"n": 1}]})),
+            path: vec![("kid".into(), "k 1".into())],
+        };
+        let body = |path: Vec<JsonPathSegment>| sent.select(&RequestSelector::Body(path));
+        assert_eq!(body(vec!["plaintext".into()]), SelectedValue::Present(Value::String("hola".into())));
+        assert_eq!(body(vec!["items".into(), JsonPathSegment::Index(0), "n".into()]), SelectedValue::Present(Value::from(1)));
+        assert_eq!(body(vec!["missing".into()]), SelectedValue::Missing);
+        assert_eq!(sent.select(&RequestSelector::Path("kid".into())), SelectedValue::Present(Value::String("k 1".into())));
+        assert_eq!(sent.select(&RequestSelector::Path("other".into())), SelectedValue::Missing);
+        assert_eq!(SentRequest::default().select(&RequestSelector::Body(vec!["plaintext".into()])), SelectedValue::Missing);
+    }
 
     fn make_obs(body: &[u8], status: u16) -> HttpObservation {
         HttpObservation {

@@ -34,6 +34,8 @@ pub(crate) struct AdapterExecution {
     pub result: Result<StepObservation, StepOutcome>,
     pub requests_sent: u32,
     pub request_diagnostic: Option<crate::execution::diagnostic::RequestDiagnostic>,
+    pub readiness_failure: Option<crate::adapters::http::transport::ReadinessFailure>,
+    pub sent: Option<crate::observation::SentRequest>,
 }
 
 impl AdapterExecution {
@@ -42,6 +44,8 @@ impl AdapterExecution {
             result: Err(StepOutcome::DeadlineExpired),
             requests_sent: 0,
             request_diagnostic: None,
+            readiness_failure: None,
+            sent: None,
         }
     }
 
@@ -50,12 +54,19 @@ impl AdapterExecution {
             result: Err(StepOutcome::InputError { error }),
             requests_sent: 0,
             request_diagnostic: None,
+            readiness_failure: None,
+            sent: None,
         }
     }
 }
 
 pub(crate) trait StepProtocol {
     fn execute(&mut self, step: &Step, input: StepInput<'_>) -> Result<AdapterExecution, RunError>;
+
+    fn execute_together(&mut self, items: Vec<(&Step, StepInput<'_>)>) -> Result<Vec<AdapterExecution>, RunError> {
+        let step = items.first().map_or("", |(step, _)| step.id.as_str());
+        Err(RunError::Infrastructure(format!("step '{step}': this protocol cannot send requests at the same time")))
+    }
 
     fn accepts_authorization(&self, value: &str) -> bool;
     fn baseline_value(&self, step: &Step, selector: &str) -> Option<ReplacementValue>;

@@ -23,6 +23,7 @@ pub enum RunStopReason {
     BaselineIncomplete,
     ProcessExit,
     StoppedByUser,
+    TargetRestartFailed,
 }
 
 impl RunBudget {

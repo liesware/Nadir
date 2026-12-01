@@ -18,12 +18,10 @@ Consejos:
 
 - Usa `${case.id}` en los campos que deban ser únicos (referencias, emails) para que los casos no choquen entre sí.
 - Escribe las contraseñas como `${env.VAR}` y no directamente en el YAML.
-- Un resultado `inconclusive` no es un hallazgo, pero hace que el código de salida sea `2`. Revisa timeouts (`timeout_ms`) y caídas del servicio.
+- Una corrida incompleta sin hallazgos confirmados sale con código `2`. Un paso saltado porque el anterior rechazó la entrada (status fuera del `when_status` de la salida que necesita) no la vuelve incompleta: ver [cuando falta una salida](experiment.md#outputs-pasar-datos-entre-pasos). Con un hallazgo confirmado, el código es `1`. Una regla de `setup` que no pasa detiene la corrida con código `2`. Revisa los timeouts y las caídas del servicio cuando haya resultados inconclusos.
 
 ## Ejemplos incluidos
 
-| Archivo | Qué muestra |
-|---|---|
 Los tres funcionan con `./target/debug/nadir run examples/<nombre>/experiment.yaml`, sin variables de entorno: cada uno arranca y para su propia API de ejemplo.
 
 | Ejemplo | Puerto | Qué muestra | Para ver hallazgos |

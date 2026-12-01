@@ -25,7 +25,7 @@ steps:
 ```
 
 **Un paso `http_raw`:**
-- Usa la configuración de `protocols.http` (`base_url`, `openapi`) y arma la petición igual que `http` (`operation_*`, `bind`, `body_example`, `auth`). La escribe byte a byte en un socket TCP (de loopback, o hacia cualquier host con `protocols.http.remote: true`), con `Host`, `Content-Length` y `Connection: close`. Solo `http`: `https` llegará con el soporte de TLS. El caso base también va por este socket, así se comprueba que el endpoint responde antes de romperlo.
+- Usa la configuración de `protocols.http` (`base_url`, `openapi`) y arma la petición igual que `http` (`operation_*`, `bind`, `body_example`, `auth`). La escribe byte a byte en un socket TCP (de loopback, o hacia cualquier host con `protocols.http.remote: true`), con `Host`, `Content-Length` y `Connection: close`. Solo `http`: un paso `http_raw` con un `base_url` `https://` da error al validar, hasta que `http_raw` hable TLS. El caso base también va por este socket, así se comprueba que el endpoint responde antes de romperlo.
 - Solo admite `use: malform`, con `mode: catalog`, `only` y `sizes`. Otro mutador, `cases.examples` u `outputs` dan error, y `malform` en un paso `http` también.
 - Después de enviar, Nadir cierra su lado de escritura. Un servidor que espera bytes que la petición prometió (un `Content-Length` largo, una línea vacía que no llega) recibe así un fin claro y puede responder o cerrar.
 
@@ -42,7 +42,7 @@ Las malformaciones del cuerpo usan un cuerpo de relleno si la petición no tiene
 
 **Cómo espera la respuesta.** La petición bien formada lleva `Host` primero, sus cabeceras, `Content-Length` si tiene cuerpo y `Connection: close`. El cliente escribe los bytes tal cual al socket y espera la respuesta con la conexión abierta durante la mitad de `timeout_ms`, porque algunos servidores (hyper, por ejemplo) descartan una respuesta pendiente si el cliente cierra su lado de escritura. Si en ese tiempo no llega nada, cierra su lado de escritura: un servidor que esperaba bytes prometidos por la malformación (un `Content-Length` largo, una línea vacía que falta) ve el final de la petición y puede responder o cerrar. Solo un servidor que no hace ninguna de las dos cosas antes del `timeout_ms` completo cuenta como `Unresponsive`. Si el servidor responde y cierra antes de leerlo todo (un 431 por cabeceras enormes), la escritura falla pero la respuesta se lee igual.
 
-El lector de respuestas tolera cualquier cosa: salta las respuestas `1xx`, acepta `\n\n` como fin de las cabeceras, lee el cuerpo por `Content-Length`, por `chunked` o hasta que se cierra la conexión, y guarda como máximo 64 KiB de cabeceras y 256 KiB de cuerpo.
+El lector salta las respuestas provisionales `1xx`, acepta `\n\n` como fin de las cabeceras y limita la captura a 64 KiB de cabeceras y 256 KiB de cuerpo. Una respuesta cuyo cuerpo se corta, vence o supera el límite deja el caso inconcluso. Nadir omite sus outputs y oráculos y conserva el diagnóstico. Una corrida inconclusa devuelve código `2` salvo que contenga otro hallazgo confirmado.
 
 **`wire:handled`** es la regla implícita de cada caso mal formado. Tus oráculos del paso se evalúan solo en el caso base (en los casos mal formados quedan `skipped`):
 

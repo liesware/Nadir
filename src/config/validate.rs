@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::config::types::{
-    RawExperiment, RawExperimentBlock, RawExploration, RawStep, RawTarget,
+    RawExperiment, RawExperimentBlock, RawExploration, RawMutator, RawOutput, RawStep, RawTarget,
 };
 
 use crate::experiment::cli_command::CliCommand;
@@ -23,9 +23,50 @@ pub fn validate_raw_experiment(raw: &RawExperiment) -> Result<(), String> {
 fn validate_experiment_block(block: &RawExperimentBlock) -> Result<(), String> {
     validate_max_cases(block.max_cases)?;
     validate_exploration(&block.exploration)?;
+    if let Some(http) = &block.protocols.http {
+        validate_timeout("protocols.http.timeout_ms", http.timeout_ms)?;
+    }
+    if let Some(cli) = &block.protocols.cli {
+        validate_timeout("protocols.cli.timeout_ms", cli.timeout_ms)?;
+    }
     validate_target(block.target.as_ref())?;
     validate_steps(&block.steps)?;
     Ok(())
+}
+
+pub(crate) fn validate_timeout(field: &str, timeout_ms: u64) -> Result<(), String> {
+    if timeout_ms == 0 {
+        return Err(format!("{field} must be at least 1"));
+    }
+    Ok(())
+}
+
+pub(crate) fn output_status_filter(
+    protocol: &str,
+    name: &str,
+    output: &RawOutput,
+) -> Result<Option<Vec<u16>>, String> {
+    let Some(value) = &output.when_status else {
+        return Ok(None);
+    };
+    if protocol != "http" {
+        return Err(format!("outputs.{name}.when_status requires protocol: http"));
+    }
+
+    let status = |value: &serde_json::Value| {
+        value.as_u64()
+            .filter(|status| (100..=599).contains(status))
+            .map(|status| status as u16)
+    };
+    let statuses = match value {
+        serde_json::Value::Array(values) if !values.is_empty() => {
+            values.iter().map(status).collect()
+        }
+        _ => status(value).map(|status| vec![status]),
+    };
+    statuses.map(Some).ok_or_else(|| {
+        format!("outputs.{name}.when_status must be an integer from 100 to 599 or a non-empty list of such integers")
+    })
 }
 
 fn validate_max_cases(max_cases: u16) -> Result<(), String> {
@@ -88,6 +129,7 @@ fn validate_target(target: Option<&RawTarget>) -> Result<(), String> {
     if target.command.is_empty() {
         return Err("target.command must contain at least one element".into());
     }
+    validate_timeout("target.ready.timeout_ms", target.ready.timeout_ms)?;
 
     if let Some(coverage) = &target.coverage {
         validate_coverage(coverage)?;
@@ -131,7 +173,15 @@ fn validate_coverage(coverage: &crate::config::types::RawCoverage) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn validate_step_presence(steps: &[RawStep]) -> Result<(), &'static str> {
+    if steps.is_empty() {
+        return Err("experiment.steps must contain at least one step");
+    }
+    Ok(())
+}
+
 fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
+    validate_step_presence(steps)?;
     let mut seen_ids: HashSet<&str> = HashSet::new();
     for step in steps {
         if !seen_ids.insert(&step.id) {
@@ -187,7 +237,8 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
                 continue;
             };
             for field in mutator_fields {
-                let conflict = bind_map.keys().any(|bind_key| match mutator.r#use.as_str() {
+                let conflict = bind_map.iter().any(|(bind_key, value)| match mutator.r#use.as_str() {
+                    "json" if step_output(value).is_some() => false,
                     "json" | "file" | "file_fuzz" => bind_key.strip_prefix("body.").is_some_and(|bound| {
                         paths_overlap(
                             &bound.split('.').collect::<Vec<_>>(),
@@ -198,8 +249,23 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
                 });
                 if conflict {
                     return Err(format!(
-                        "step '{}': mutator targets field '{}' which is also bound",
+                        "step '{}': mutator targets field '{}' which is also bound (only a bind to a previous step's output, \"${{steps.<id>.outputs.<name>}}\", can be mutated)",
                         step.id, field
+                    ));
+                }
+                let selector = match mutator.r#use.as_str() {
+                    "json" => format!("body.{field}"),
+                    _ => field.clone(),
+                };
+                let secret = bind_map
+                    .iter()
+                    .filter(|(bind_key, _)| bind_key.eq_ignore_ascii_case(&selector))
+                    .filter_map(|(_, value)| step_output(value))
+                    .any(|(source, output)| secret_output(steps, &source, &output));
+                if secret && mutator.flips.is_some() {
+                    return Err(format!(
+                        "step '{}': field '{field}' comes from a secret output; flips would reveal most of it",
+                        step.id
                     ));
                 }
             }
@@ -262,10 +328,18 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
                 ));
             }
         }
+        if let Some(outputs) = &step.outputs {
+            for (name, output) in outputs {
+                output_status_filter(&step.protocol, name, output)
+                    .map_err(|error| format!("step '{}': {error}", step.id))?;
+            }
+        }
     }
 
     for step in steps {
         let Some(cases) = &step.cases else { continue };
+        validate_single_body(&cases.mutators)
+            .map_err(|error| format!("step '{}': {error}", step.id))?;
         for mutator in &cases.mutators {
             if mutator.r#use == "envar" {
                 validate_envar_mutator(step, mutator)?;
@@ -279,6 +353,7 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
                 return Err(format!("step '{}': edits is an option of use: body", step.id));
             }
             validate_flips(step, mutator)?;
+            validate_byte_sizes(step, mutator)?;
             if mutator.r#use != "malform" && mutator.sizes.is_some() {
                 return Err(format!("step '{}': sizes is an option of use: malform", step.id));
             }
@@ -293,9 +368,15 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
                     step.id
                 ));
             }
-            if mutator.expect.is_some() && !(step.protocol == "cli" && matches!(mutator.r#use.as_str(), "json" | "body")) {
+            let expect_option = mutator.keys.is_none()
+                && match step.protocol.as_str() {
+                    "cli" => matches!(mutator.r#use.as_str(), "json" | "body"),
+                    "http" => matches!(mutator.r#use.as_str(), "json" | "http" | "body"),
+                    _ => false,
+                };
+            if mutator.expect.is_some() && !expect_option {
                 return Err(format!(
-                    "step '{}': expect is an option of use: json and body with file in cli steps (use expect_status for key renames)",
+                    "step '{}': expect is an option of use: json, http and body in http steps, and of use: json and body in cli steps (use expect_status for key renames)",
                     step.id
                 ));
             }
@@ -309,6 +390,26 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
 }
 
 const MAX_FLIPS: u16 = 4096;
+const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
+fn validate_byte_sizes(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
+    let Some(sizes) = &mutator.byte_sizes else { return Ok(()) };
+    let id = &step.id;
+    if mutator.r#use != "body" {
+        return Err(format!("step '{id}': byte_sizes is an option of use: body"));
+    }
+    if sizes.is_empty() {
+        return Err(format!("step '{id}': byte_sizes must list at least one size"));
+    }
+    if let Some(size) = sizes.iter().find(|&&size| size > MAX_BODY_BYTES) {
+        return Err(format!("step '{id}': byte_sizes {size} is over the limit of {MAX_BODY_BYTES} bytes"));
+    }
+    let unique: std::collections::HashSet<_> = sizes.iter().collect();
+    if unique.len() != sizes.len() {
+        return Err(format!("step '{id}': byte_sizes lists a size twice"));
+    }
+    Ok(())
+}
 const MAX_FLIP_REPEATS: u16 = 100;
 
 fn validate_flips(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
@@ -346,12 +447,30 @@ fn validate_cli_step(step: &RawStep) -> Result<(), String> {
     if step.env_file.as_deref().is_some_and(str::is_empty) {
         return Err(format!("step '{}': env_file must not be empty", step.id));
     }
+    if let Some(service) = &step.service {
+        validate_timeout("service.ready.timeout_ms", service.ready.timeout_ms)
+            .map_err(|error| format!("step '{}': {error}", step.id))?;
+    }
     CliCommand::parse(step.command.as_deref())
         .map(|_| ())
         .map_err(|error| format!("step '{}': {error}", step.id))
 }
 
-fn validate_body_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
+pub(crate) fn validate_single_body(mutators: &[RawMutator]) -> Result<(), String> {
+    let mut positions = mutators
+        .iter()
+        .enumerate()
+        .filter(|(_, mutator)| mutator.r#use == "body")
+        .map(|(index, _)| index + 1);
+    if let (Some(first), Some(second)) = (positions.next(), positions.next()) {
+        return Err(format!(
+            "cases.mutators allows at most one 'use: body' (positions {first} and {second})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_body_mutator(step: &RawStep, mutator: &RawMutator) -> Result<(), String> {
     if !matches!(step.protocol.as_str(), "http" | "cli") {
         return Err(format!(
             "step '{}': mutator 'use: body' requires protocol 'http' or 'cli', found '{}'",
@@ -649,6 +768,23 @@ fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMut
     Ok(())
 }
 
+fn secret_output(steps: &[RawStep], source: &str, output: &str) -> bool {
+    steps
+        .iter()
+        .find(|step| step.id == source)
+        .and_then(|step| step.outputs.as_ref()?.get(output))
+        .is_some_and(|declared| declared.secret)
+}
+
+fn step_output(value: &serde_json::Value) -> Option<(String, String)> {
+    match parse_binding_value(value) {
+        crate::experiment::selectors::BindingParseResult::Reference(Reference::StepOutput { step_id, output_name }) => {
+            Some((step_id, output_name))
+        }
+        _ => None,
+    }
+}
+
 fn paths_overlap(first: &[&str], second: &[&str]) -> bool {
     first.iter().zip(second).all(|(a, b)| a == b)
 }
@@ -730,6 +866,7 @@ mod tests {
             env_file: None,
             workdir: None,
             service: None,
+            concurrent: None,
         }
     }
 
@@ -970,17 +1107,13 @@ mod tests {
     fn test_rejects_max_cases_above_limit() {
         let mut block = minimal_block();
         block.max_cases = 1000;
-        let raw = RawExperiment {
+        block.steps.push(make_step("request"));
+        let mut raw = RawExperiment {
             version: 1,
             experiment: block,
         };
         assert!(validate_raw_experiment(&raw).is_ok());
-        let mut block = minimal_block();
-        block.max_cases = 1001;
-        let raw = RawExperiment {
-            version: 1,
-            experiment: block,
-        };
+        raw.experiment.max_cases = 1001;
         let err = validate_raw_experiment(&raw).unwrap_err();
         assert!(
             err.contains("at most 1000"),
@@ -1036,6 +1169,8 @@ mod tests {
             coverage: None,
             cwd: None,
             env: None,
+            workdir: None,
+            restart: None,
         });
         block.exploration = Some(RawExploration {
             strategy: "fuzz".into(),
@@ -1072,6 +1207,8 @@ mod tests {
             }),
             cwd: None,
             env: None,
+            workdir: None,
+            restart: None,
         });
         let raw = RawExperiment {
             version: 1,
@@ -1093,6 +1230,8 @@ mod tests {
             coverage: None,
             cwd: None,
             env: None,
+            workdir: None,
+            restart: None,
         });
         let raw = RawExperiment {
             version: 1,
@@ -1131,6 +1270,7 @@ mod tests {
             timeout_ms: 2000,
             max_path_chars: None,
             remote: false,
+            tls_skip_verify: false,
         });
         let mut step = make_step("http-step");
         step.cases = Some(RawStepCases {
@@ -1247,6 +1387,7 @@ mod tests {
             env_file: None,
             workdir: None,
             service: None,
+            concurrent: None,
         }
     }
 }

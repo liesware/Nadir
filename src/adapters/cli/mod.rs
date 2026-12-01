@@ -7,16 +7,17 @@ mod process_diagnostic;
 
 pub use process_diagnostic::{ProcessDiagnostic, ProcessStatusOperation};
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::adapters::{AdapterExecution, StepInput, StepProtocol};
+use crate::adapters::http::transport::{ReadinessFailure, ReadyProbe};
 use crate::execution::runner::{RunError, StepOutcome};
 use crate::experiment::cli_command::CliCommand;
+use crate::workdir::Workdir;
 use crate::experiment::types::{BindingValue, CliSetup, ReplacementValue, ServiceConfig, Step};
 use crate::inspect::{Control, RequestTemplate, RequestView, ResponseView};
 use crate::observation::StepObservation;
@@ -82,14 +83,7 @@ impl CliStepProtocol {
         run_deadline: Deadline,
     ) -> AdapterExecution {
         let (program, args) = command.parts();
-        let executable = Path::new(program);
-        let program = if program.contains('/') && executable.is_relative() && !experiment_dir.as_os_str().is_empty() {
-            let path = experiment_dir.join(executable);
-            Cow::Owned(std::path::absolute(&path).unwrap_or(path).to_string_lossy().into_owned())
-        } else {
-            Cow::Borrowed(program)
-        };
-        let mut process = Command::new(program.as_ref());
+        let mut process = Command::new(crate::workdir::program_path(program, experiment_dir));
         let env = env.iter().map(|(name, value)| (name, osvalue::decode(value)));
         process.args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(cwd) = cwd {
@@ -108,7 +102,7 @@ impl CliStepProtocol {
                 };
                 let observation = Outcome::Finished(Err(diagnosis))
                     .observe(service.is_some(), String::new(), message);
-                return cli_attempt(Ok(observation));
+                return cli_attempt(Ok(observation), None);
             }
         };
         let child = group.child_mut().expect("new process group has a child");
@@ -116,16 +110,11 @@ impl CliStepProtocol {
         let mut stderr = Capture::start(child.stderr.take(), false);
         let timeout = service.map_or(self.timeout, |service| service.ready_timeout);
         let (deadline, run_limited) = run_deadline.limit(timeout);
-        let ready_target = service.and_then(|service| {
-            let host = service.ready_url.host_str()?.trim_start_matches('[').trim_end_matches(']').parse().ok()?;
-            let port = service.ready_url.port_or_known_default()?;
-            let mut path = service.ready_url.path().to_owned();
-            if let Some(query) = service.ready_url.query() {
-                path = format!("{path}?{query}");
-            }
-            Some((std::net::SocketAddr::new(host, port), path))
+        let ready_probe = service.map(|service| {
+            ReadyProbe::new(service.ready_url.clone(), service.tls_skip_verify)
         });
         let mut last_probe = Instant::now() - Duration::from_secs(1);
+        let mut readiness_failure = None;
         let outcome = loop {
             if run_limited && Instant::now() >= deadline {
                 let _ = group.stop(Duration::ZERO);
@@ -144,16 +133,21 @@ impl CliStepProtocol {
             if Instant::now() >= deadline {
                 break Some(Outcome::TimedOut(stop_group(&mut group, Duration::ZERO)));
             }
-            if let Some((address, path)) = &ready_target {
+            if let Some(probe) = &ready_probe {
                 if last_probe.elapsed() >= Duration::from_millis(50) {
                     last_probe = Instant::now();
-                    if crate::target::supervisor::probe_ready_until(*address, path, deadline) {
-                        let (stop_at, limited) = run_deadline.limit(TERM_GRACE);
-                        let status = stop_group(&mut group, stop_at.saturating_duration_since(Instant::now()));
-                        if limited && run_deadline.expired() {
-                            break None;
+                    match probe.check(deadline) {
+                        Some(Ok(())) => {
+                            readiness_failure = None;
+                            let (stop_at, limited) = run_deadline.limit(TERM_GRACE);
+                            let status = stop_group(&mut group, stop_at.saturating_duration_since(Instant::now()));
+                            if limited && run_deadline.expired() {
+                                break None;
+                            }
+                            break Some(Outcome::Ready(status));
                         }
-                        break Some(Outcome::Ready(status));
+                        Some(Err(failure)) => readiness_failure = Some(failure),
+                        None => {}
                     }
                 }
             }
@@ -162,19 +156,27 @@ impl CliStepProtocol {
         let output_deadline = Instant::now() + OUTPUT_GRACE;
         stdout.finish(output_deadline);
         stderr.finish(output_deadline);
+        if matches!(outcome, Some(Outcome::Finished(_))) {
+            readiness_failure = None;
+        }
         cli_attempt(outcome.map(|outcome| outcome.observe(
             service.is_some(),
             String::from_utf8_lossy(&stdout.snapshot()).into_owned(),
             String::from_utf8_lossy(&stderr.snapshot()).into_owned(),
-        )).ok_or(StepOutcome::DeadlineExpired))
+        )).ok_or(StepOutcome::DeadlineExpired), readiness_failure)
     }
 }
 
-fn cli_attempt(observation: Result<CliObservation, StepOutcome>) -> AdapterExecution {
+fn cli_attempt(
+    observation: Result<CliObservation, StepOutcome>,
+    readiness_failure: Option<ReadinessFailure>,
+) -> AdapterExecution {
     AdapterExecution {
         result: observation.map(StepObservation::Cli),
         requests_sent: 1,
         request_diagnostic: None,
+        readiness_failure,
+        sent: None,
     }
 }
 
@@ -217,33 +219,14 @@ fn stop_group(group: &mut ProcessGroup, grace: Duration) -> Result<ExitStatus, P
     }).map_err(|error| ProcessDiagnostic::status_error(ProcessStatusOperation::Wait, error))
 }
 
-struct Workdir(PathBuf);
-
-impl Workdir {
-    fn create(setup: &CliSetup, files: &[(String, String)]) -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!("nadir-cli-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
-        let workdir = Self(path);
-        for (from, to) in files {
-            let destination = workdir.0.join(to);
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(setup.dir.join(from), destination)?;
-        }
-        std::fs::write(workdir.0.join(spec::REGULAR_FILE), b"nadir")?;
-        let unreadable = workdir.0.join(spec::UNREADABLE_FILE);
-        std::fs::write(&unreadable, b"nadir")?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
-        Ok(workdir)
-    }
-}
-
-impl Drop for Workdir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn cli_workdir(setup: &CliSetup, files: &[(String, String)]) -> std::io::Result<Workdir> {
+    let workdir = Workdir::create("nadir-cli", &setup.dir, files)?;
+    std::fs::write(workdir.path().join(spec::REGULAR_FILE), b"nadir")?;
+    let unreadable = workdir.path().join(spec::UNREADABLE_FILE);
+    std::fs::write(&unreadable, b"nadir")?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
+    Ok(workdir)
 }
 
 fn summary(observation: &CliObservation) -> String {
@@ -320,7 +303,7 @@ impl StepProtocol for CliStepProtocol {
 
         let setup = step.cli.clone().unwrap_or_default();
         let workdir = match &setup.workdir_copy {
-            Some(files) => match Workdir::create(&setup, files) {
+            Some(files) => match cli_workdir(&setup, files) {
                 Ok(workdir) => Some(workdir),
                 Err(error) => return Ok(AdapterExecution::input_error(format!("workdir: {error}"))),
             },
@@ -341,7 +324,7 @@ impl StepProtocol for CliStepProtocol {
                     if spec::prepared(&rule.kind).is_empty() {
                         continue;
                     }
-                    if let Err(error) = spec::prepare(&workdir.0, &variable.name, rule, base_value) {
+                    if let Err(error) = spec::prepare(workdir.path(), &variable.name, rule, base_value) {
                         return Ok(AdapterExecution::input_error(format!("workdir: {error}")));
                     }
                 }
@@ -356,7 +339,7 @@ impl StepProtocol for CliStepProtocol {
                 return Ok(AdapterExecution::input_error("json file: the step has no workdir.copy".into()));
             };
             for change in &file_changes {
-                if let Err(error) = std::fs::write(workdir.0.join(&change.file), &change.contents) {
+                if let Err(error) = std::fs::write(workdir.path().join(&change.file), &change.contents) {
                     return Ok(AdapterExecution::input_error(format!("json file {}: {error}", change.file)));
                 }
             }
@@ -368,14 +351,14 @@ impl StepProtocol for CliStepProtocol {
                     "envfile case '{}' is not declared for this step", evidence.name
                 )));
             };
-            if let Err(error) = prepared.write_to(&workdir.0) {
+            if let Err(error) = prepared.write_to(workdir.path()) {
                 return Ok(AdapterExecution::input_error(format!("envfile: {error}")));
             }
             Some(evidence)
         } else {
             None
         };
-        let cwd = workdir.as_ref().map(|workdir| workdir.0.clone()).or_else(|| {
+        let cwd = workdir.as_ref().map(|workdir| workdir.path().to_path_buf()).or_else(|| {
             (!setup.dir.as_os_str().is_empty()).then(|| setup.dir.clone())
         });
 
@@ -538,7 +521,8 @@ impl StepProtocol for CliStepProtocol {
             lines.push(format!("(+{from_file} variables from {file})"));
         }
         if let Some(service) = &setup.service {
-            notes.push(format!("service: ready at {} within {} ms", service.ready_url, service.ready_timeout.as_millis()));
+            let origin = crate::adapters::http::transport::origin_label(&service.ready_url);
+            notes.push(format!("service: ready at {origin} within {} ms", service.ready_timeout.as_millis()));
         }
         Some(RequestTemplate {
             step_id: step.id.clone(),

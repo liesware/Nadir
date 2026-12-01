@@ -28,7 +28,7 @@ impl ModeOwner {
                 modes.extend(GENERATOR_MODES);
                 modes.extend(GENERATOR_ALIASES);
                 if self == Self::Http {
-                    modes.extend(["values", "absent"]);
+                    modes.extend(["values", "absent", "methods"]);
                 }
             }
             Self::Envar => {

@@ -15,6 +15,13 @@ cases:
       values: ["../../etc/passwd", 0, {"a": [1]}]   # opcional: tus propios valores, de cualquier tipo
 ```
 
+**Listas en `fields`.** Un número indexa una lista y `*` toma todos sus elementos: `items.1.plaintext` cambia solo el segundo y `items.*.plaintext` cambia todos.
+
+- **Con `*`:** un valor (catálogo, `values`, `path`, generador) se escribe en cada elemento; `absent` quita el campo de cada uno; `flips` cambia las mismas posiciones en el texto **propio** de cada elemento. El valor de referencia para `length` es el del primer elemento.
+- **Esquema:** `mode: schema` y los catálogos usan el esquema del elemento (`items.items` en el OpenAPI).
+- **Validación:** el `*` o el índice tiene que caer sobre un `type: array` del esquema de la petición. Si el `body_example` trae esa lista, un índice tiene que estar dentro de ella, y con `*` tiene que tener al menos un elemento (si no, el caso sería igual al base). En un caso, si la lista no tiene ese elemento (por ejemplo, porque un `bind` la cambió), el caso es un error de entrada: `'body.items.5.plaintext' is not in this case's body`.
+- La lista entera se puede mutar con `fields: [items]` (`mode: schema` da `[]` y `maxItems + 1` elementos) o reemplazar con un `bind` a la salida de otro paso (`body.items: "${steps.encrypt.outputs.items}"`).
+
 | `mode` | Valores que prueba | ¿Se puede reproducir con `replay`? |
 |---|---|---|
 | `schema` | Valores derivados del esquema de cada campo en el OpenAPI (ver la tabla siguiente). El campo tiene que existir en el esquema de la petición; si no, la validación falla. | Sí |
@@ -42,6 +49,7 @@ Con un modo generador (`alpha`, `alphanum`, `num`, `raw`, `hex` o `base64url`), 
 - **Un original más corto que N** se cambia entero. Si el campo no tiene un valor de texto conocido (en `http`, sin un `bind` literal ni un ejemplo), se generan N caracteres.
 - **No admite `length`**, porque conserva la del original.
 - **En `use: body`**, `flips` reemplaza caracteres del texto completo, sin insertar ni borrar, en lugar de las ediciones de `edits`.
+- **Un valor que viene de otro paso** (un `bind` a `${steps.<id>.outputs.<nombre>}`) se conoce recién en ese caso, después de los pasos anteriores. Nadir guarda qué posiciones cambiar y las aplica al enviar, sobre el valor que recibió ese caso: cada caso corrompe su propia firma recién emitida. Sobre un valor vacío, cada cambio escribe un carácter del alfabeto, como con un campo sin valor. Si el valor no llegó (el `bind` no se resolvió), el caso es un error de entrada: `'body.signature' has no value to edit`. `print` lo dice (`replaces 1 to 3 characters of the value from ${steps.sign.outputs.signature}`), y la línea de cambio no muestra el valor: `body.signature: 2 characters flipped (value from ${steps.sign.outputs.signature})`. Con `replay`, Nadir vuelve a correr los pasos anteriores y aplica las mismas posiciones al valor nuevo: repite el ataque, no los mismos bytes. Ver [`bind`](experiment.md#bind-entradas-fijas).
 
 **Un número, un rango o un recorrido.** `flips` admite tres formas:
 
@@ -130,6 +138,33 @@ cases:
 
 **`headers`** es el nombre anterior y sigue funcionando: `use: headers` con `fields: [Accept-Language]` y `values: ["en", "es"]` equivale a `use: http` con `fields: [header.Accept-Language]` y `mode: values`. No admite `mode` ni `length`. Los casos guardados con `headers` se siguen repitiendo con `replay`.
 
+### El método y `Content-Type`
+
+Dos partes de la petición que no son parámetros también se mutan con `use: http`. Las dos dan casos enumerados y deterministas. Nadir no supone qué status corresponde, porque cada servicio responde distinto: lo dices tú, con un [`expect`](#expect-lo-que-deben-dar-los-casos-de-un-mutador) en el mutador (por ejemplo `equals: 405`).
+
+```yaml
+    - use: http
+      fields: [method]
+      mode: methods            # los métodos válidos que la ruta no declara
+      expect: { select: response.status, equals: 405 }
+    - use: http
+      fields: [header.Content-Type]
+      mode: absent             # sin la cabecera
+      expect: { select: response.status, equals: 415 }
+    - use: http
+      fields: [header.Content-Type]
+      mode: values             # solo la lista; sin mode, se suma el catálogo edge_cases
+      values: [text/plain, application/xml]
+```
+
+- **`method`** va en un mutador propio y admite `mode: methods` o `values`.
+  - **`methods`:** prueba `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` y `OPTIONS`, menos los que el OpenAPI declara en **la misma ruta**. Si existe `GET /keys`, `POST /keys` no se prueba con `GET`.
+  - **`values`:** solo los métodos de la lista, con `mode: values` o sin `mode`; a diferencia de los demás campos, no se suma `edge_cases`. Se admiten los mismos siete. Un método inválido (`G3T`, minúsculas) es trabajo de [`malform`](http-raw.md).
+  - **Cuerpo:** `GET`, `HEAD`, `DELETE` y `OPTIONS` se envían sin cuerpo.
+  - **`print` y el registro:** `print` muestra `{{methods}} /records`, y el caso se guarda con su nombre (`PUT`).
+- **`header.Content-Type`** se acepta aunque no sea un parámetro declarado, si la operación tiene cuerpo, porque esa cabecera la pone Nadir.
+  - **Qué hace el caso:** con `absent` se envía sin ella; con `values`, con ese valor y una sola vez. El valor de siempre (`application/json`) no se repite como caso.
+
 Cada combinación de campo y valor genera **una variante**. Con `fields: [title]` en modo `edge_cases` y una cabecera con 2 valores obtienes 7 variantes.
 
 ## `path`: un caso por línea de un archivo
@@ -167,11 +202,60 @@ cases:
 
 - **Cambios:** insertar de 1 a 4 caracteres, borrar un tramo de hasta 8, reemplazar un carácter o duplicar un tramo de hasta 16.
 - **Qué se inserta:** la mitad de las veces un carácter del modo, la otra mitad uno de estructura de JSON (`{ } [ ] : , " \`), que son los que rompen el parser. Con solo letras, casi todos los cambios caerían dentro de una cadena.
+- **Todo el texto, no un campo:** las ediciones caen en cualquier parte del JSON, incluidos las llaves y los nombres. Para romper solo un valor (la firma que devolvió el paso anterior, por ejemplo), usa `use: json` con `flips` sobre ese campo.
 - **El mensaje HTTP sigue siendo válido:** el cliente recalcula `Content-Length` y mantiene `Content-Type: application/json`. Para romper el HTTP, usa [`http_raw`](http-raw.md).
 - **Requisitos:** `strategy: fuzz` (son casos aleatorios: cuentan contra `max_execs` y se repiten desde la semilla) y una operación con cuerpo `application/json`.
 - **`print`:** `body: random edits (raw, 1 to 4 per case: insert, delete, replace, duplicate)`. `debug` muestra el cuerpo ya roto.
 
-**`body:handled`** es la regla implícita de estos casos: el servicio debe responder **sin 5xx** antes del timeout. Un 4xx es lo esperado, y un 2xx también se acepta, porque a veces el cambio cae dentro de una cadena y el JSON sigue siendo válido. A diferencia de `wire:handled`, cerrar la conexión sin responder falla (`Unresponsive`), porque el mensaje HTTP es válido. Tus oráculos del paso solo juzgan el caso base: un `expect: 200` fallaría casi siempre con un cuerpo roto.
+**Tamaño exacto: `byte_sizes`.** `byte_sizes: [0, 2097152, 2097153]` agrega un caso **enumerado** por tamaño, con el cuerpo de exactamente esos bytes. Sirve para probar el límite de tamaño de un servicio justo en el borde y uno pasado.
+- **Más corto:** se rellena con espacios al final; JSON los ignora, así que sigue siendo válido.
+- **Más largo:** se corta, en un límite de carácter, y el JSON queda roto, que también es un caso. `0` envía el cuerpo vacío.
+- **Límites:** cada tamaño va hasta 64 MiB, sin repetidos. Se guarda como `body size 2097152`, y `print` muestra `body: sizes 0, 2097152, 2097153 bytes`.
+- **Sin `strategy: fuzz`:** un `use: body` con solo `byte_sizes`, sin `edits` ni `flips`, no hace ediciones aleatorias y no la exige.
+
+**`body:handled`** es la regla implícita de estos casos: el servicio debe responder **sin 5xx** antes del timeout. Un 4xx es lo esperado, y un 2xx también se acepta, porque a veces el cambio cae dentro de una cadena y el JSON sigue siendo válido. A diferencia de `wire:handled`, cerrar la conexión sin responder falla (`Unresponsive`), porque el mensaje HTTP es válido. Tus oráculos del paso solo juzgan el caso base: un `expect: 200` fallaría casi siempre con un cuerpo roto. Para pedir algo más concreto, como un 413 pasado el límite, el mutador declara [`expect`](#expect-lo-que-deben-dar-los-casos-de-un-mutador), que se juzga además de `body:handled`.
+
+## `expect`: lo que deben dar los casos de un mutador
+
+Tus oráculos juzgan todos los casos del paso, incluido el caso base. Por eso no pueden pedir un resultado que solo corresponde a los casos alterados. Ejemplo: el caso base de `POST /sign/verification` responde 400, pero un método no permitido debe dar 405, y sin `Content-Type` debe dar 415. Un `equals: 405` en `oracles` fallaría con el caso base.
+
+Para eso, los mutadores `json`, `http` y `body` aceptan `expect`, que **juzga solo los casos de ese mutador** en lugar de tus oráculos. El caso base y los casos de los demás mutadores siguen con tus oráculos.
+
+```yaml
+cases:
+  mutators:
+    - use: http
+      fields: [method]
+      mode: methods
+      expect: { select: response.status, equals: 405 }     # http:expect
+    - use: body
+      byte_sizes: [2097153]
+      expect: { select: response.status, equals: 413 }
+    - use: json
+      fields: [message_hash.alg]
+      mode: schema
+      expect: refuses                                       # http:refuses
+oracles:
+  - { id: base, use: assert, select: response.status, expect: { equals: 400 } }
+```
+
+- **`expect: refuses`** agrega la regla `http:refuses`: el servicio debe responder con un **4xx**. Falla con:
+  - `ServerError` si responde 5xx;
+  - `Assertion` con cualquier otro status (un 200 aceptó lo alterado);
+  - `Unresponsive` si no responde antes del timeout o cierra la conexión.
+- **`expect` con `select`** agrega la regla `http:expect`: una aserción como las de `oracles`, sobre la respuesta de este paso (`response.status`, `response.header.*`, `response.body.*`, `response.text`), con las mismas condiciones (`equals`, `one_of`, `not_equals`, `matches`, `length_equals`, `contains`, `exists`, `absent`; sin referencias a otros pasos) y `when` opcional. Con `kind: security`, un fallo es `Security`; si no, `Assertion`.
+- **Qué casos juzga cada uno:**
+
+| Mutador | Juzga |
+|---|---|
+| `json` | Los casos que cambian uno de sus `fields` |
+| `http` | Los casos que cambian uno de sus `fields` (`header.*`, `path.*`, `method`) |
+| `body` | Todos sus casos: los tamaños de `byte_sizes`, el recorrido de `flips` con `each` y las ediciones aleatorias. `body:handled` se sigue sumando |
+
+- **Un campo admite un solo `expect`.** El mismo puede repetirse en varios mutadores del campo (con un ancla YAML, `expect: &refused {…}` y luego `expect: *refused`), y juzga cada caso una vez. Dos distintos dan error al validar. Si un caso aleatorio cambia campos de varios mutadores, lo juzgan todos sus `expect`.
+- **Un `body` por paso.** Puedes combinar `byte_sizes` con `flips` o `edits` en una sola declaración. Su `expect` juzga todos los casos del mutador. Para pedir 400 en `byte_sizes: [0, 2097152]` y 413 en `[2097153]`, usa dos pasos sobre la misma operación. Dos declaraciones `use: body` en un mismo paso dan error al validar.
+- **En el crash:** `http:expect · verify · method = "PUT"   (was: "POST") · HTTP 500`, y `replay` lo repite con la misma regla.
+- **No aplica** a los renombres de claves, que ya tienen `expect_status`, ni a [`examples`](#examples-casos-concretos-con-status-esperado). En los pasos `cli`, `expect` funciona igual sobre el proceso, con las reglas `file:refuses` y `file:expect` (ver [cli.md](cli.md#expect-lo-que-debe-pasar-con-un-archivo-alterado)).
 
 ## Corpus de texto por líneas
 

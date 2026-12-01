@@ -46,24 +46,40 @@ const CHARACTERS: &[char] = &[
     '\u{202e}', '\u{feff}', '\u{7f}', 'é', '测', '😀',
 ];
 
-fn body_flips(step: &crate::experiment::types::Step) -> Option<(Alphabet, super::text::FlipCount)> {
+fn body_mutator(step: &crate::experiment::types::Step) -> Option<(Alphabet, Option<super::body::EditPlan>, &[usize])> {
     step.mutators.iter().find_map(|mutator| match mutator {
-        crate::experiment::types::MutatorDecl::Body { alphabet, plan: super::body::EditPlan::Flips(flips), .. }
-            if flips.each.is_some() => Some((*alphabet, *flips)),
+        crate::experiment::types::MutatorDecl::Body { alphabet, plan, byte_sizes, .. } => {
+            Some((*alphabet, *plan, byte_sizes.as_slice()))
+        }
         _ => None,
     })
 }
 
-pub(crate) fn body_sweep(step: &crate::experiment::types::Step) -> Vec<(usize, usize)> {
-    body_flips(step).map_or_else(Vec::new, |(_, flips)| flips.sweep())
+pub(crate) fn body_cases(step: &crate::experiment::types::Step) -> Vec<super::body::BodyCase> {
+    use super::body::{BodyCase, EditPlan};
+    let Some((_, plan, byte_sizes)) = body_mutator(step) else { return Vec::new() };
+    let flips = match plan {
+        Some(EditPlan::Flips(flips)) => flips.sweep(),
+        _ => Vec::new(),
+    };
+    flips
+        .into_iter()
+        .map(|(count, repeat)| BodyCase::Flips { count, repeat })
+        .chain(byte_sizes.iter().map(|&bytes| BodyCase::Size { bytes }))
+        .collect()
 }
 
-pub(crate) fn body_sweep_case(step: &crate::experiment::types::Step, count: usize, repeat: usize) -> Option<FuzzCase> {
-    let (alphabet, flips) = body_flips(step)?;
-    if !flips.sweep().contains(&(count, repeat)) {
+pub(crate) fn body_case(step: &crate::experiment::types::Step, case: super::body::BodyCase) -> Option<FuzzCase> {
+    use super::body::BodyCase;
+    use super::edit::TextEdit;
+    if !body_cases(step).contains(&case) {
         return None;
     }
-    let edits = super::body::flip_edits(alphabet, count, repeat, &format!("{}/body", step.id));
+    let (alphabet, _, _) = body_mutator(step)?;
+    let edits = match case {
+        BodyCase::Flips { count, repeat } => super::edit::flip_edits(alphabet, count, repeat, &format!("{}/body", step.id)),
+        BodyCase::Size { bytes } => vec![TextEdit::Size { bytes }],
+    };
     Some(FuzzCase {
         step_id: step.id.clone(),
         replacements: Vec::new(),
@@ -159,7 +175,7 @@ fn generate_v2(
         .collect();
     let bodies: Vec<_> = experiment.steps.iter()
         .flat_map(|step| step.mutators.iter().filter_map(move |mutator| match mutator {
-            crate::experiment::types::MutatorDecl::Body { alphabet, plan, file } => {
+            crate::experiment::types::MutatorDecl::Body { alphabet, plan: Some(plan), file, .. } => {
                 Some((step, *alphabet, *plan, file.as_ref().map(|file| file.base.as_str())))
             }
             _ => None,
@@ -186,7 +202,7 @@ fn generate_v2(
         let mut edits = super::body::generate(&mut rng, alphabet, plan);
         if let Some(base) = file {
             for _ in 0..16 {
-                if super::body::apply(base, &edits) != base {
+                if super::edit::apply(base, &edits) != base {
                     break;
                 }
                 edits = super::body::generate(&mut rng, alphabet, plan);
@@ -229,7 +245,7 @@ fn generate_v2(
             let index = parts[part][rng.below(parts[part].len())];
             let descriptor = &descriptors[index];
             let catalog = enumerate_values_for_descriptor(step, descriptor, None);
-            let mut value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
+            let mut value = case_value(&mut rng, step, descriptor, &catalog, baseline.get(&index), &tokens);
             if crate::experiment::types::parse_file_selector(&descriptor.canonical_selector).is_some() {
                 for _ in 0..16 {
                     if baseline.get(&index) != Some(&value) {
@@ -310,7 +326,7 @@ fn generate_v1(
         .map(|index| {
             let descriptor = &descriptors[index];
             let catalog = enumerate_values_for_descriptor(step, descriptor, None);
-            let value = random_value(&mut rng, descriptor, &catalog, baseline.get(&index), &tokens);
+            let value = case_value(&mut rng, step, descriptor, &catalog, baseline.get(&index), &tokens);
             (descriptor.canonical_selector.clone(), value)
         })
         .collect();
@@ -333,6 +349,23 @@ fn tokens(experiment: &Experiment) -> Vec<String> {
         .collect()
 }
 
+fn case_value(
+    rng: &mut Rng,
+    step: &crate::experiment::types::Step,
+    descriptor: &PartDescriptor,
+    catalog: &[ReplacementValue],
+    baseline: Option<&ReplacementValue>,
+    tokens: &[String],
+) -> ReplacementValue {
+    match super::send_time_flips(step, descriptor) {
+        Some((alphabet, flips)) => {
+            let count = flips.draw(rng);
+            ReplacementValue::Edited(super::edit::flips(rng, alphabet, count))
+        }
+        None => random_value(rng, descriptor, catalog, baseline, tokens),
+    }
+}
+
 fn random_value(
     rng: &mut Rng,
     descriptor: &PartDescriptor,
@@ -348,6 +381,12 @@ fn random_value(
             ReplacementValue::JsonString(text)
         }
     };
+    if descriptor.input_kind == InputKind::Method {
+        return match catalog {
+            [] => baseline.cloned().unwrap_or_else(|| ReplacementValue::JsonString("GET".into())),
+            choices => choices[rng.below(choices.len())].clone(),
+        };
+    }
     if descriptor.mutation_mode == Some(ValueMode::Absent) {
         return ReplacementValue::Absent;
     }
@@ -760,6 +799,9 @@ experiment:
                     }
                     ReplacementValue::Absent => {
                         kinds.insert("absent");
+                    }
+                    ReplacementValue::Edited(_) => {
+                        kinds.insert("edited");
                     }
                 }
             }

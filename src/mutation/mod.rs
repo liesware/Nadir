@@ -1,4 +1,5 @@
 pub mod body;
+pub mod edit;
 pub mod fuzz;
 pub mod text;
 
@@ -9,7 +10,7 @@ use serde_json::Value;
 
 use crate::adapters::http::{contract::ResolvedContract, execution::baseline_value};
 use crate::experiment::types::{
-    Experiment, FieldSchema, ValueMode, MutatorDecl, ReplacementValue, Step,
+    Experiment, FieldSchema, HttpField, ValueMode, MutatorDecl, ReplacementValue, Step,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,6 +35,7 @@ pub enum InputKind {
     HeaderField,
     PathField,
     EnvVar,
+    Method,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,6 +107,7 @@ enum VariantId {
     Absent,
     Line { line: usize, file: u64 },
     Flips { count: usize, repeat: usize },
+    Method(crate::adapters::http::contract::HttpMethod),
 }
 
 const EDGE_CASES_V1: [VariantId; 5] = [
@@ -187,18 +190,42 @@ fn field_variants(
     json_variants(step, descriptor, baseline)
 }
 
+pub(crate) fn send_time_flips(
+    step: &Step,
+    descriptor: &PartDescriptor,
+) -> Option<(crate::mutation::text::Alphabet, crate::mutation::text::FlipCount)> {
+    let Some(ValueMode::Text(generator)) = descriptor.mutation_mode else {
+        return None;
+    };
+    let flips = generator.flips()?;
+    let selector = &descriptor.canonical_selector;
+    let every_element = selector.split(['.', ':']).any(|key| key == "*");
+    (every_element || step.output_source(selector).is_some()).then_some((generator.alphabet, flips))
+}
+
 fn sweep_variants(
     generator: crate::mutation::text::TextGenerator,
     step: &Step,
     descriptor: &PartDescriptor,
     baseline: Option<&ReplacementValue>,
 ) -> Vec<(VariantId, ReplacementValue)> {
+    let key = format!("{}/{}", step.id, descriptor.canonical_selector);
+    if let Some((alphabet, flips)) = send_time_flips(step, descriptor) {
+        return flips
+            .sweep()
+            .into_iter()
+            .map(|(count, repeat)| {
+                let edits = crate::mutation::edit::flip_edits(alphabet, count, repeat, &key);
+                (VariantId::Flips { count, repeat }, ReplacementValue::Edited(edits))
+            })
+            .collect();
+    }
     let original = match baseline {
         Some(ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text)) => text.as_str(),
         _ => "",
     };
     generator
-        .flip_sweep(original, &format!("{}/{}", step.id, descriptor.canonical_selector))
+        .flip_sweep(original, &key)
         .into_iter()
         .map(|(count, repeat, text)| (VariantId::Flips { count, repeat }, ReplacementValue::JsonString(text)))
         .collect()
@@ -216,6 +243,7 @@ fn http_variants(
             ReplacementValue::JsonValue(Value::String(text)) => text,
             ReplacementValue::JsonValue(other) => other.to_string(),
             ReplacementValue::Absent => return Some(ReplacementValue::Absent),
+            edited @ ReplacementValue::Edited(_) => return Some(edited),
         };
         if header {
             text.chars()
@@ -226,7 +254,7 @@ fn http_variants(
         }
     };
     for (index, mutator) in step.mutators.iter().enumerate() {
-        let MutatorDecl::Http { fields, mode, values, field_schemas, lines } = mutator else {
+        let MutatorDecl::Http { fields, mode, values, field_schemas, lines, methods, .. } = mutator else {
             continue;
         };
         if !descriptor.uses_mutator(index) {
@@ -246,6 +274,10 @@ fn http_variants(
                 .unwrap_or_default(),
             ValueMode::Absent => vec![(VariantId::Absent, ReplacementValue::Absent)],
             ValueMode::Text(generator) => sweep_variants(*generator, step, descriptor, baseline),
+            ValueMode::Methods => methods
+                .iter()
+                .map(|method| (VariantId::Method(*method), ReplacementValue::JsonString(method.as_str().into())))
+                .collect(),
             ValueMode::Values | ValueMode::Lines => Vec::new(),
         };
         let custom = values
@@ -295,6 +327,7 @@ fn json_variants(
             field_schemas,
             lines,
             file,
+            ..
         } = mutator
         else {
             continue;
@@ -322,7 +355,7 @@ fn json_variants(
                 .map(schema_variants)
                 .unwrap_or_default(),
             ValueMode::Text(generator) => sweep_variants(*generator, step, descriptor, baseline),
-            ValueMode::Absent | ValueMode::Values | ValueMode::Lines => Vec::new(),
+            ValueMode::Absent | ValueMode::Values | ValueMode::Lines | ValueMode::Methods => Vec::new(),
         };
         variants.extend(line_variants(lines.as_ref()));
         variants.extend(values.iter().enumerate().map(|(index, value)| {
@@ -475,6 +508,7 @@ impl RegressionVariant {
             VariantIdentity::Stable { variant_id: VariantId::Flips { count, repeat } } => {
                 crate::mutation::text::sweep_case_name(*count, *repeat)
             }
+            VariantIdentity::Stable { variant_id: VariantId::Method(method) } => method.as_str().to_owned(),
             VariantIdentity::Stable { variant_id: VariantId::Custom(index) | VariantId::Header(index) } => {
                 format!("value {}", index + 1)
             }
@@ -493,7 +527,8 @@ impl RegressionVariant {
         }
     }
 
-    pub(crate) fn from_replacement(
+    #[cfg(test)]
+    fn from_replacement(
         experiment: &Experiment,
         descriptor: &PartDescriptor,
         value: &ReplacementValue,
@@ -507,12 +542,24 @@ impl RegressionVariant {
             .into_iter()
             .find(|(_, candidate)| candidate == value)?
             .0;
-        Some(Self {
+        Some(Self::from_catalog_entry(
+            descriptor,
+            variant_id,
+            file_sha256(step, &descriptor.canonical_selector),
+        ))
+    }
+
+    fn from_catalog_entry(
+        descriptor: &PartDescriptor,
+        variant_id: VariantId,
+        file_sha256: Option<String>,
+    ) -> Self {
+        Self {
             step_id: descriptor.step_id.clone(),
             selector: descriptor.canonical_selector.clone(),
             identity: VariantIdentity::Stable { variant_id },
-            file_sha256: file_sha256(step, &descriptor.canonical_selector),
-        })
+            file_sha256,
+        }
     }
 
     pub(crate) fn expects_rejection(&self) -> bool {
@@ -580,6 +627,30 @@ impl RegressionVariant {
 
 pub struct VariantGenerator;
 
+pub(crate) struct VariantSelection {
+    descriptors: Vec<PartDescriptor>,
+    selected: Vec<SelectedVariant>,
+    pub(crate) total: usize,
+}
+
+struct SelectedVariant {
+    descriptor_index: usize,
+    id: VariantId,
+    value: ReplacementValue,
+    file_sha256: Option<String>,
+}
+
+impl VariantSelection {
+    pub(crate) fn into_variants(self) -> impl Iterator<Item = (RegressionVariant, ReplacementValue)> {
+        let Self { descriptors, selected, .. } = self;
+        selected.into_iter().map(move |entry| {
+            let descriptor = &descriptors[entry.descriptor_index];
+            let replay = RegressionVariant::from_catalog_entry(descriptor, entry.id, entry.file_sha256);
+            (replay, entry.value)
+        })
+    }
+}
+
 impl VariantGenerator {
     pub fn enumerate(experiment: &Experiment, contract: Option<&ResolvedContract>) -> Vec<CasePlan> {
         Self::enumerate_with(experiment, |step, selector| baseline_value(contract?, step, selector))
@@ -590,49 +661,61 @@ impl VariantGenerator {
         baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
     ) -> Vec<CasePlan> {
         let descriptors = build_descriptors(experiment);
-        if descriptors.is_empty() {
-            return Vec::new();
-        }
-
-        let baseline_values = collect_baseline_values(experiment, baseline, &descriptors);
-
-        let mut all_variants: Vec<(usize, ReplacementValue)> = Vec::new();
-        let mut seen: HashSet<(usize, ReplacementValue)> = HashSet::new();
-
-        for (desc_idx, descriptor) in descriptors.iter().enumerate() {
-            let step = experiment
-                .steps
-                .iter()
-                .find(|s| s.id == descriptor.step_id)
-                .expect("descriptor references unknown step");
-
-            let values = enumerate_values_for_descriptor(step, descriptor, baseline_values.get(&desc_idx));
-
-            for value in values {
-                if !seen.insert((desc_idx, value.clone())) {
-                    continue;
-                }
-                if let Some(baseline) = baseline_values.get(&desc_idx) {
-                    if *baseline == value {
-                        continue;
-                    }
-                }
-                all_variants.push((desc_idx, value));
-            }
-        }
-
         let mut plans = Vec::new();
-        for (desc_idx, value) in all_variants {
-            let mut replacements: Vec<Option<ReplacementValue>> = vec![None; descriptors.len()];
-            replacements[desc_idx] = Some(value);
-
+        visit_catalog(experiment, &descriptors, baseline, |index, _, _, value| {
+            let mut replacements = vec![None; descriptors.len()];
+            replacements[index] = Some(value.clone());
             plans.push(CasePlan {
                 descriptors: descriptors.clone(),
                 replacements,
             });
-        }
-
+        });
         plans
+    }
+
+    pub(crate) fn select(
+        experiment: &Experiment,
+        slots: usize,
+        baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
+    ) -> VariantSelection {
+        let descriptors = build_descriptors(experiment);
+        let mut selected = Vec::new();
+        let mut total = 0usize;
+        visit_catalog(experiment, &descriptors, baseline, |index, step, id, value| {
+            total = total.saturating_add(1);
+            if selected.len() < slots {
+                selected.push(SelectedVariant {
+                    descriptor_index: index,
+                    id,
+                    value: value.clone(),
+                    file_sha256: file_sha256(step, &descriptors[index].canonical_selector),
+                });
+            }
+        });
+        VariantSelection { descriptors, selected, total }
+    }
+}
+
+fn visit_catalog(
+    experiment: &Experiment,
+    descriptors: &[PartDescriptor],
+    baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
+    mut visit: impl FnMut(usize, &Step, VariantId, &ReplacementValue),
+) {
+    for (index, descriptor) in descriptors.iter().enumerate() {
+        let step = experiment
+            .steps
+            .iter()
+            .find(|step| step.id == descriptor.step_id)
+            .expect("descriptor references unknown step");
+        let baseline = baseline(step, &descriptor.canonical_selector);
+        let catalog = field_variants(step, descriptor, baseline.as_ref());
+        let mut seen = HashSet::new();
+        for (id, value) in &catalog {
+            if baseline.as_ref() != Some(value) && seen.insert(value) {
+                visit(index, step, *id, value);
+            }
+        }
     }
 }
 
@@ -643,12 +726,13 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
         let bound_fields: HashSet<String> = step
             .bindings
             .iter()
-            .filter_map(|b| {
-                if let crate::experiment::selectors::InputSelector::BodyField(path) = &b.selector {
+            .filter_map(|b| match &b.selector {
+                crate::experiment::selectors::InputSelector::BodyField(path)
+                    if step.output_source(&b.selector.to_string()).is_none() =>
+                {
                     Some(path.join("."))
-                } else {
-                    None
                 }
+                _ => None,
             })
             .collect();
 
@@ -693,10 +777,10 @@ pub(crate) fn build_descriptors(experiment: &Experiment) -> Vec<PartDescriptor> 
                 }
                 MutatorDecl::Http { fields, mode, .. } => {
                     for field in fields {
-                        let (input_kind, representation) = if field.is_header() {
-                            (InputKind::HeaderField, ValueRepresentation::HeaderAscii)
-                        } else {
-                            (InputKind::PathField, ValueRepresentation::JsonString)
+                        let (input_kind, representation) = match field {
+                            HttpField::Header(_) => (InputKind::HeaderField, ValueRepresentation::HeaderAscii),
+                            HttpField::Path(_) => (InputKind::PathField, ValueRepresentation::JsonString),
+                            HttpField::Method => (InputKind::Method, ValueRepresentation::JsonString),
                         };
                         descriptors.push(PartDescriptor {
                             step_id: step.id.clone(),
@@ -915,6 +999,16 @@ experiment:
         ]);
         let plans = VariantGenerator::enumerate_with(&experiment, |_, _| None);
         assert_eq!(plans.len(), 2);
+        for slots in [0, 1, 2] {
+            let selection = VariantGenerator::select(&experiment, slots, |_, _| None);
+            assert_eq!(selection.total, plans.len());
+            let retained: Vec<_> = selection.into_variants().collect();
+            assert_eq!(retained.len(), slots);
+            for ((replay, value), plan) in retained.iter().zip(&plans) {
+                assert_eq!(plan.replacements.iter().flatten().next(), Some(value));
+                assert_eq!(replay.resolve(&experiment, 2, |_, _| None).as_ref(), Some(value));
+            }
+        }
     }
 
     #[test]
@@ -1185,6 +1279,7 @@ experiment:
             values: vec![Value::from("custom"), serde_json::json!({"k": 1})],
             lines: None,
             file: None,
+            expect: None,
             field_schemas: [(
                 "metadata.source".to_string(),
                 field(serde_json::json!({"type": "string", "minLength": 1}), true),

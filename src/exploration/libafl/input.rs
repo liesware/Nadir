@@ -13,6 +13,7 @@ pub fn case_plan_to_parts(plan: &CasePlan) -> Vec<(String, Vec<u8>)> {
                     serde_json::to_vec(v).unwrap_or_default()
                 }
                 Some(ReplacementValue::Absent) => Vec::new(),
+                Some(ReplacementValue::Edited(edits)) => serde_json::to_vec(edits).unwrap_or_default(),
                 None => Vec::new(),
             };
             (desc.canonical_selector.clone(), value)

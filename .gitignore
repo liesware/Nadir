@@ -23,3 +23,7 @@ cases/
 # Crash records written next to each experiment YAML
 **/artifacts/crashes/
 **/artifacts/transport-errors/
+
+# Self-signed TLS pair the Vectis experiments generate (cases/tls/generate.sh)
+cases/tls/*.pem
+cases/tls/*.key

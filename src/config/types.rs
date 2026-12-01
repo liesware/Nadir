@@ -42,7 +42,6 @@ pub struct RawExploration {
 #[serde(deny_unknown_fields)]
 pub struct RawTarget {
     pub command: Vec<String>,
-    #[serde(default)]
     pub ready: RawReady,
     #[serde(default)]
     pub coverage: Option<RawCoverage>,
@@ -50,19 +49,18 @@ pub struct RawTarget {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub workdir: Option<RawTargetWorkdir>,
+    #[serde(default)]
+    pub restart: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawReady {
-    #[serde(default = "default_ready_path")]
     pub path: String,
     #[serde(default = "default_ready_timeout_ms")]
     pub timeout_ms: u64,
-}
-
-fn default_ready_path() -> String {
-    "/".into()
 }
 
 fn default_ready_timeout_ms() -> u64 {
@@ -101,6 +99,8 @@ pub struct RawHttpProtocol {
     pub max_path_chars: Option<usize>,
     #[serde(default)]
     pub remote: bool,
+    #[serde(default)]
+    pub tls_skip_verify: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +152,19 @@ pub struct RawStep {
     pub workdir: Option<RawWorkdir>,
     #[serde(default)]
     pub service: Option<RawService>,
+    #[serde(default)]
+    pub concurrent: Option<RawConcurrent>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawConcurrent {
+    #[serde(default)]
+    pub copies: Option<u32>,
+    #[serde(default)]
+    pub variants: Option<Vec<HashMap<String, serde_json::Value>>>,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +172,15 @@ pub struct RawStep {
 pub struct RawWorkdir {
     #[serde(default)]
     pub copy: Vec<RawCopy>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawTargetWorkdir {
+    #[serde(default)]
+    pub copy: Vec<RawCopy>,
+    #[serde(default)]
+    pub program_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,6 +202,8 @@ pub struct RawServiceReady {
     pub url: String,
     #[serde(default = "default_service_ready_ms")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub tls_skip_verify: bool,
 }
 
 fn default_service_ready_ms() -> u64 {
@@ -227,10 +251,17 @@ pub struct RawAuth {
 #[serde(deny_unknown_fields)]
 pub struct RawOutput {
     pub from: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_status")]
     pub when_status: Option<serde_json::Value>,
     #[serde(default)]
     pub secret: bool,
+}
+
+fn deserialize_present_status<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,6 +317,8 @@ pub struct RawMutator {
     pub edits: Option<RawEdits>,
     pub flips: Option<RawFlips>,
     #[serde(default)]
+    pub byte_sizes: Option<Vec<u64>>,
+    #[serde(default)]
     pub sizes: Option<RawMalformSizes>,
     #[serde(default)]
     pub expect: Option<RawMutatorExpect>,
@@ -295,7 +328,7 @@ pub struct RawMutator {
 #[serde(untagged)]
 pub enum RawMutatorExpect {
     Keyword(String),
-    Assert(RawMutatorAssert),
+    Assert(Box<RawMutatorAssert>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +343,18 @@ pub struct RawMutatorAssert {
     pub equals: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_value")]
     pub one_of: Option<Vec<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub not_equals: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub matches: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub length_equals: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub contains: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub each: Option<Box<RawExpectBlock>>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub count: Option<Box<RawCountBlock>>,
     #[serde(default, deserialize_with = "present_value")]
     pub exists: Option<bool>,
     #[serde(default, deserialize_with = "present_value")]
@@ -484,13 +529,37 @@ pub struct RawWhenBlock {
     pub equals: serde_json::Value,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawCountBlock {
+    pub matching: RawExpectBlock,
+    #[serde(default)]
+    pub equals: Option<usize>,
+    #[serde(default)]
+    pub at_most: Option<usize>,
+    #[serde(default)]
+    pub at_least: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExpectBlock {
     #[serde(default, deserialize_with = "present_value")]
     pub equals: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_value")]
     pub one_of: Option<Vec<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub not_equals: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub matches: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub length_equals: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub contains: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub each: Option<Box<RawExpectBlock>>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub count: Option<Box<RawCountBlock>>,
     #[serde(default, deserialize_with = "present_value")]
     pub exists: Option<bool>,
     #[serde(default, deserialize_with = "present_value")]

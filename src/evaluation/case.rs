@@ -3,7 +3,7 @@ use crate::adapters::cli::{CliObservation, ProcessDiagnostic};
 use crate::execution::runner::{CaseResult, StepOutcome};
 use crate::experiment::selectors::ObservationSelector;
 use crate::experiment::types::{
-    ExpectCondition, Experiment, OracleDecl, OracleType, ReplacementValue,
+    ExpectCondition, Expected, Experiment, OracleDecl, OracleType, ReplacementValue,
 };
 use crate::mutation::RegressionVariant;
 use crate::observation::{SelectedValue, StepObservation};
@@ -19,6 +19,16 @@ pub(crate) const BODY_HANDLED_RULE: &str = "body:handled";
 pub(crate) const FILE_HANDLED_RULE: &str = "file:handled";
 pub(crate) const FILE_REFUSES_RULE: &str = "file:refuses";
 pub(crate) const FILE_EXPECT_RULE: &str = "file:expect";
+pub(crate) const HTTP_REFUSES_RULE: &str = "http:refuses";
+pub(crate) const HTTP_EXPECT_RULE: &str = "http:expect";
+
+pub(crate) fn expect_rule(protocol: &str) -> &'static str {
+    if protocol == "cli" {
+        FILE_EXPECT_RULE
+    } else {
+        HTTP_EXPECT_RULE
+    }
+}
 
 enum SpecJudgement<'a> {
     Refuses(&'a str, &'a str),
@@ -80,10 +90,9 @@ pub enum ExecutedPlan {
         step_id: String,
         malformation: crate::adapters::http_raw::Malformation,
     },
-    BodyFlips {
+    BodyCase {
         step_id: String,
-        count: usize,
-        repeat: usize,
+        case: crate::mutation::body::BodyCase,
     },
     Example {
         example_id: String,
@@ -97,6 +106,23 @@ pub(crate) struct CaseCheck {
     pub oracle: OracleDecl,
     pub evaluation: OracleEvaluation,
     pub record_observation_on_pass: bool,
+}
+
+impl CaseCheck {
+    fn confirms_http_refusal(&self) -> bool {
+        self.evaluation.verdict == Verdict::Pass
+            && matches!(self.oracle.select, Some(ObservationSelector::Status))
+            && matches!(self.oracle.expect, Some(
+                ExpectCondition::ClientError | ExpectCondition::Rejected
+                | ExpectCondition::Equals(_) | ExpectCondition::OneOf(_)
+            ))
+    }
+}
+
+fn usable_response(observation: &Option<StepObservation>) -> bool {
+    observation.as_ref().is_some_and(|response| {
+        !response.is_truncated() && !response.as_cli().is_some_and(CliObservation::is_incomplete)
+    })
 }
 
 impl EvaluatedCase {
@@ -126,17 +152,30 @@ impl EvaluatedCase {
 
     fn evaluate(
         experiment: &Experiment,
-        execution: CaseResult,
+        mut execution: CaseResult,
         plan: ExecutedPlan,
         schema_cache: &SchemaValidatorCache,
         envfile_evidence: Option<EnvFileEvidence<'_>>,
     ) -> Self {
         let outputs = std::collections::HashMap::new();
-        let checks = execution
-            .step_results
-            .iter()
-            .enumerate()
-            .map(|(index, result)| {
+        let mut checks_by_step: Vec<Vec<CaseCheck>> = Vec::with_capacity(execution.step_results.len());
+        for index in 0..execution.step_results.len() {
+            if let StepOutcome::SkippedPendingRefusal { reason, producer_id } = &execution.step_results[index].outcome {
+                let confirmed = execution.step_results[..index].iter().zip(&checks_by_step)
+                    .find(|(step, _)| &step.step_id == producer_id)
+                    .is_some_and(|(step, checks)| {
+                        usable_response(&step.observation)
+                            && checks.iter().any(CaseCheck::confirms_http_refusal)
+                    });
+                let reason = reason.clone();
+                execution.step_results[index].outcome = if confirmed {
+                    StepOutcome::SkippedAfterRefusal { reason }
+                } else {
+                    StepOutcome::Skipped { reason }
+                };
+            }
+            let result = &execution.step_results[index];
+            let checks = (|| {
                 if result.outcome == StepOutcome::DeadlineExpired {
                     return Vec::new();
                 }
@@ -144,6 +183,15 @@ impl EvaluatedCase {
                     .steps
                     .iter()
                     .find(|step| step.id == result.step_id);
+                if step.is_some_and(|step| step.protocol == crate::experiment::types::ProtocolKind::HttpRaw)
+                    && (result.observation.as_ref().is_some_and(StepObservation::is_truncated)
+                        || matches!(result.outcome, StepOutcome::TransportError {
+                            transport_phase: Some(crate::adapters::http::transport::FailurePhase::DuringBodyRead),
+                            ..
+                        }))
+                {
+                    return Vec::new();
+                }
                 let operation_id = step.map(|s| s.operation_key.as_str()).unwrap_or("");
                 let declared_statuses = step.map(|s| s.declared_statuses.as_slice()).unwrap_or(&[]);
                 let context = OracleContext {
@@ -160,15 +208,15 @@ impl EvaluatedCase {
                 let edited = matches!(
                     &plan,
                     ExecutedPlan::Fuzz { step_id, json_example: Some(crate::experiment::types::JsonExample::Edits { .. }), .. }
-                        | ExecutedPlan::BodyFlips { step_id, .. }
+                        | ExecutedPlan::BodyCase { step_id, .. }
                         if step_id == &result.step_id
                 );
                 let body_broken = edited && !cli;
-                let (file_changed, expectations) = match (cli, step) {
-                    (true, Some(step)) => crate::adapters::cli::jsonfile::case_expectations(step, &result.step_id, &plan),
-                    _ => (false, Vec::new()),
+                let super::expectations::CaseExpectations { file_changed, expectations } = match step {
+                    Some(step) => super::expectations::case_expectations(step, &plan),
+                    None => super::expectations::CaseExpectations { file_changed: false, expectations: Vec::new() },
                 };
-                let refuses = expectations.iter().any(|expect| matches!(expect, crate::experiment::types::FileExpect::Refuses));
+                let refuses = expectations.iter().any(|expect| matches!(expect, crate::experiment::types::MutatorExpect::Refuses));
                 let envfile = envfile_evidence.filter(|evidence| evidence.step_id == result.step_id);
                 let spec_case = match &plan {
                     ExecutedPlan::Envar { step_id, variable, case, value } if step_id == &result.step_id => {
@@ -190,7 +238,7 @@ impl EvaluatedCase {
                     .map(|oracle| CaseCheck {
                         oracle: oracle.clone(),
                         evaluation: if malformed || edited || spec_case.is_some() || envfile.is_some() || !expectations.is_empty() {
-                            OracleEvaluation { verdict: Verdict::Skipped, observed: None, reason: None, schema_location: None }
+                            OracleEvaluation { verdict: Verdict::Skipped, observed: None, reason: None, schema_location: None, element: None }
                         } else {
                             evaluate_check(oracle, &context)
                         },
@@ -238,23 +286,28 @@ impl EvaluatedCase {
                     });
                 }
                 if refuses {
+                    let (id, select, expect, evaluation) = if cli {
+                        (FILE_REFUSES_RULE, ObservationSelector::ProcessExitCode, ExpectCondition::RefusesFile, file_refuses(result))
+                    } else {
+                        (HTTP_REFUSES_RULE, ObservationSelector::Status, ExpectCondition::ClientError, http_refuses(result))
+                    };
                     checks.push(CaseCheck {
                         oracle: OracleDecl {
-                            id: FILE_REFUSES_RULE.into(),
+                            id: id.into(),
                             oracle_type: OracleType::Assert,
                             kind: None,
                             setup: false,
-                            select: Some(ObservationSelector::ProcessExitCode),
+                            select: Some(select),
                             when_condition: None,
-                            expect: Some(ExpectCondition::RefusesFile),
+                            expect: Some(expect),
                             record_reference: None,
                         },
-                        evaluation: file_refuses(result),
+                        evaluation,
                         record_observation_on_pass: true,
                     });
                 }
                 for expect in &expectations {
-                    if let crate::experiment::types::FileExpect::Assert(oracle) = expect {
+                    if let crate::experiment::types::MutatorExpect::Assert(oracle) = expect {
                         checks.push(CaseCheck {
                             oracle: (**oracle).clone(),
                             evaluation: evaluate_check(oracle, &context),
@@ -349,9 +402,9 @@ impl EvaluatedCase {
                             setup: false,
                             select: Some(ObservationSelector::Status),
                             when_condition: None,
-                            expect: Some(ExpectCondition::Equals(serde_json::Value::from(
+                            expect: Some(ExpectCondition::Equals(Expected::Literal(serde_json::Value::from(
                                 status,
-                            ))),
+                            )))),
                             record_reference: None,
                         };
                         checks.push(CaseCheck {
@@ -361,12 +414,13 @@ impl EvaluatedCase {
                         });
                 }
                 checks
-            })
-            .collect();
+            })();
+            checks_by_step.push(checks);
+        }
         Self {
             execution,
             plan,
-            checks,
+            checks: checks_by_step,
             process_exit: None,
             changes: Vec::new(),
         }
@@ -391,14 +445,15 @@ impl EvaluatedCase {
                     check.oracle.id == WIRE_HANDLED_RULE && check.evaluation.verdict != Verdict::Inconclusive
                 })
             });
-            !judged && (step.outcome != StepOutcome::Completed
-                || step
-                    .observation
-                    .as_ref()
-                    .is_none_or(|response| {
-                        response.is_truncated()
-                            || response.as_cli().is_some_and(CliObservation::is_incomplete)
-                    }))
+            let finished = match step.outcome {
+                StepOutcome::Completed => usable_response(&step.observation),
+                StepOutcome::SkippedAfterRefusal { .. } => true,
+                _ => false,
+            };
+            let every_copy = step.copies.iter().all(|copy| {
+                copy.outcome == StepOutcome::Completed && usable_response(&copy.observation)
+            });
+            !judged && !(finished && every_copy)
         }) || self
             .checks
             .iter()
@@ -478,6 +533,7 @@ fn process_diagnostic_verdict(run: &CliObservation) -> Option<OracleEvaluation> 
         observed: Some(SelectedValue::Present(serde_json::Value::String(diagnosis.to_string()))),
         reason,
         schema_location: None,
+        element: None,
     })
 }
 
@@ -488,9 +544,10 @@ fn file_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluati
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
     };
     if let Some(evaluation) = process_diagnostic_verdict(run) {
         return evaluation;
@@ -519,9 +576,10 @@ fn file_refuses(result: &crate::execution::runner::StepResult) -> OracleEvaluati
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
     };
     if let Some(evaluation) = process_diagnostic_verdict(run) {
         return evaluation;
@@ -548,9 +606,10 @@ fn startup_refuses(result: &crate::execution::runner::StepResult, variable: &str
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
     };
     if let Some(evaluation) = process_diagnostic_verdict(run) {
         return evaluation;
@@ -589,9 +648,10 @@ fn envfile_refuses(
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
     };
     if let Some(evaluation) = process_diagnostic_verdict(run) {
         return evaluation;
@@ -631,9 +691,10 @@ fn startup_defaults(result: &crate::execution::runner::StepResult, variable: &st
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None };
+        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
     };
     if let Some(evaluation) = process_diagnostic_verdict(run) {
         return evaluation;
@@ -654,6 +715,19 @@ fn startup_defaults(result: &crate::execution::runner::StepResult, variable: &st
     }
 }
 
+fn http_refuses(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
+    use super::ViolationCategory::*;
+    let evaluation = body_handled(result);
+    let status = match (&result.outcome, result.observation.as_ref().and_then(|observation| observation.http_status())) {
+        (StepOutcome::Completed, Some(status)) => status,
+        _ => return evaluation,
+    };
+    if !matches!(evaluation.verdict, Verdict::Pass) || (400..500).contains(&status) {
+        return evaluation;
+    }
+    OracleEvaluation { verdict: Verdict::Fail { category: Assertion }, ..evaluation }
+}
+
 fn body_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
     use crate::adapters::http::transport::TransportReason;
     use crate::observation::SelectedValue;
@@ -662,6 +736,7 @@ fn body_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluati
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     match (&result.outcome, result.observation.as_ref().and_then(|observation| observation.http_status())) {
         (StepOutcome::Completed, Some(status)) if (500..600).contains(&status) => {
@@ -678,7 +753,7 @@ fn body_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluati
                 "closed the connection without an answer".into(),
             )
         }
-        _ => OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None },
+        _ => OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None },
     }
 }
 
@@ -690,6 +765,7 @@ fn wire_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluati
         observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
         reason: None,
         schema_location: None,
+        element: None,
     };
     match (&result.outcome, result.observation.as_ref().and_then(|observation| observation.http_status())) {
         (StepOutcome::Completed, Some(status)) if (500..600).contains(&status) => evaluation(
@@ -708,7 +784,7 @@ fn wire_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluati
             "no answer and no close before the timeout".into(),
         ),
         (StepOutcome::TransportError { error, .. }, _) => evaluation(Verdict::Inconclusive, error.clone()),
-        _ => OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None },
+        _ => OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None },
     }
 }
 
@@ -734,6 +810,8 @@ mod tests {
             extracted_outputs: Default::default(),
             sensitive_response: false,
             request_diagnostic: None,
+            readiness_failure: None,
+            copies: Vec::new(),
         }
     }
 
@@ -872,6 +950,8 @@ experiment:
             extracted_outputs: Default::default(),
             sensitive_response: false,
             request_diagnostic: None,
+            readiness_failure: None,
+            copies: Vec::new(),
         };
         let verdict = |result| startup_refuses(&result, "MODE", "nadir-invalid").verdict;
         assert_eq!(verdict(run(1, "MODE (process): must be dev or prod", false, false)), Verdict::Pass);
@@ -895,6 +975,7 @@ experiment:
         use crate::observation::StepObservation;
         let answered = |status| StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "axum".into(),
             outcome: StepOutcome::Completed,
             observation: Some(StepObservation::Http(HttpObservation {
@@ -905,9 +986,11 @@ experiment:
             })),
             extracted_outputs: Default::default(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
         let lost = |reason| StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "axum".into(),
             outcome: StepOutcome::TransportError {
                 error: "lost".into(),
@@ -917,6 +1000,7 @@ experiment:
             observation: None,
             extracted_outputs: Default::default(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
         assert_eq!(wire_handled(&answered(400)).verdict, Verdict::Pass);
         assert_eq!(wire_handled(&answered(200)).verdict, Verdict::Pass);

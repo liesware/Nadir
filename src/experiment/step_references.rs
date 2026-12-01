@@ -45,6 +45,13 @@ impl<'a> StepReferences<'a> {
         }
     }
 
+    pub(crate) fn projects_list(&self, step: &str, output: &str) -> bool {
+        self.steps
+            .get(step)
+            .and_then(|(_, step)| step.outputs.as_ref()?.get(output))
+            .is_some_and(|output| crate::experiment::selectors::parse_output_source(&output.from).is_ok_and(|source| source.projects_list()))
+    }
+
     pub(crate) fn declares_output(&self, step: &str, output: &str) -> bool {
         self.steps
             .get(step)

@@ -31,6 +31,7 @@ pub enum TransportReason {
     BodyReadFailed,
     #[serde(alias = "non_loopback")]
     DestinationRejected,
+    TlsFailed,
     InvalidUrl,
     Unsendable,
 }
@@ -44,6 +45,7 @@ impl std::fmt::Display for TransportReason {
             Self::ConnectionClosed => "connection_closed",
             Self::BodyReadFailed => "body_read_failed",
             Self::DestinationRejected => "destination_rejected",
+            Self::TlsFailed => "tls_failed",
             Self::InvalidUrl => "invalid_url",
             Self::Unsendable => "unsendable",
         })
@@ -74,6 +76,8 @@ pub enum TransportError {
     BodyRead,
     #[error("destination rejected: {0}")]
     DestinationRejected(String),
+    #[error("TLS failed: {0}")]
+    Tls(String),
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
     #[error("the HTTP client cannot send this request: {0}")]
@@ -100,6 +104,7 @@ impl TransportError {
             Self::Closed(_) => TransportReason::ConnectionClosed,
             Self::BodyRead => TransportReason::BodyReadFailed,
             Self::DestinationRejected(_) => TransportReason::DestinationRejected,
+            Self::Tls(_) => TransportReason::TlsFailed,
             Self::InvalidUrl(_) => TransportReason::InvalidUrl,
             Self::Unsendable(_) => TransportReason::Unsendable,
         }
@@ -118,18 +123,9 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    pub fn new(base_url: Url, timeout: Duration, remote: bool) -> Result<Self, TransportError> {
+    pub fn new(base_url: Url, timeout: Duration, remote: bool, skip_verify: bool) -> Result<Self, TransportError> {
         check_destination(&base_url, remote)?;
-
-        let config = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build();
-
-        let agent: ureq::Agent = config.into();
+        let agent = agent(timeout, skip_verify);
 
         Ok(Self {
             agent,
@@ -274,10 +270,16 @@ fn convert_ureq_error(error: ureq::Error) -> Result<HttpObservation, TransportEr
             truncated: false,
         }),
         ureq::Error::Timeout(_) => Err(TransportError::Timeout(phase)),
+        ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::InvalidData && error.get_ref().is_some() => {
+            Err(TransportError::Tls(error.get_ref().map(ToString::to_string).unwrap_or_default()))
+        }
         ureq::Error::Io(error) => Err(classify_io_error(error, phase)),
+        ureq::Error::Tls(message) => Err(TransportError::Tls(message.to_owned())),
+        ureq::Error::Rustls(error) => Err(TransportError::Tls(error.to_string())),
         ureq::Error::Http(error) => Err(TransportError::Unsendable(error.to_string())),
-        ureq::Error::BadUri(error) => Err(TransportError::Unsendable(error)),
-        error => Err(TransportError::ConnectionFailed(error.to_string(), phase)),
+        ureq::Error::BadUri(_) => Err(TransportError::Unsendable("invalid request URI".into())),
+        ureq::Error::Protocol(_) => Err(TransportError::ConnectionFailed("invalid HTTP exchange".into(), phase)),
+        _ => Err(TransportError::ConnectionFailed("HTTP transport could not complete the exchange".into(), phase)),
     }
 }
 
@@ -323,15 +325,95 @@ fn read_body_truncated(body: ureq::Body) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((bytes, truncated))
 }
 
+fn agent(timeout: Duration, skip_verify: bool) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder().disable_verification(skip_verify).build();
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .tls_config(tls)
+        .build()
+        .into()
+}
+
+const READY_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReadinessFailure {
+    HttpStatus { status: u16 },
+    Transport { reason: TransportReason },
+}
+
+impl std::fmt::Display for ReadinessFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus { status } => write!(formatter, "HTTP {status}"),
+            Self::Transport { reason } => write!(formatter, "{reason}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadyProbe {
+    url: Url,
+    agent: ureq::Agent,
+}
+
+impl ReadyProbe {
+    pub fn new(url: Url, skip_verify: bool) -> Self {
+        Self { url, agent: agent(READY_PROBE_TIMEOUT, skip_verify) }
+    }
+
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Returns no result when the deadline has already elapsed.
+    pub fn check(&self, deadline: Instant) -> Option<Result<(), ReadinessFailure>> {
+        let timeout = deadline.saturating_duration_since(Instant::now()).min(READY_PROBE_TIMEOUT);
+        if timeout.is_zero() {
+            return None;
+        }
+        if let Err(error) = check_destination(&self.url, false) {
+            return Some(Err(ReadinessFailure::Transport { reason: error.reason() }));
+        }
+        let status = self.agent
+            .get(self.url.as_str())
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .map(|response| response.status().as_u16())
+            .or_else(|error| convert_ureq_error(error).map(|observation| observation.status));
+        Some(match status {
+            Ok(200..=299) => Ok(()),
+            Ok(status) => Err(ReadinessFailure::HttpStatus { status }),
+            Err(error) => Err(ReadinessFailure::Transport { reason: error.reason() }),
+        })
+    }
+
+    pub fn ready(&self, deadline: Instant) -> bool {
+        matches!(self.check(deadline), Some(Ok(())))
+    }
+}
+
+pub(crate) fn origin_label(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
+
 pub(crate) fn check_destination(url: &Url, remote: bool) -> Result<(), TransportError> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(TransportError::DestinationRejected(format!(
-            "{url}: the scheme must be http or https"
-        )));
+        return Err(TransportError::DestinationRejected("the scheme must be http or https".into()));
     }
     let host = url
         .host()
-        .ok_or_else(|| TransportError::DestinationRejected(format!("{url}: missing host")))?;
+        .ok_or_else(|| TransportError::DestinationRejected("missing host".into()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(TransportError::DestinationRejected("credentials in URLs are not allowed".into()));
+    }
     if remote {
         return Ok(());
     }
@@ -371,41 +453,42 @@ mod tests {
     #[test]
     fn test_rejects_non_loopback() {
         let url = Url::parse("http://192.168.1.1:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        let result = HttpClient::new(url, Duration::from_secs(5), false, false);
         assert!(matches!(result, Err(TransportError::DestinationRejected(_))));
     }
 
     #[test]
     fn test_rejects_localhost() {
         let url = Url::parse("http://localhost:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        let result = HttpClient::new(url, Duration::from_secs(5), false, false);
         assert!(matches!(result, Err(TransportError::DestinationRejected(_))));
     }
 
     #[test]
     fn test_accepts_loopback_v4() {
         let url = Url::parse("http://127.0.0.1:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        let result = HttpClient::new(url, Duration::from_secs(5), false, false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_accepts_loopback_v6() {
         let url = Url::parse("http://[::1]:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        let result = HttpClient::new(url, Duration::from_secs(5), false, false);
         assert!(result.is_ok(), "failed: {:?}", result.err());
     }
 
     #[test]
     fn rejects_a_prepared_request_for_a_different_origin_before_dispatch() {
         let base = Url::parse("http://127.0.0.1:8080").unwrap();
-        let client = HttpClient::new(base, Duration::from_millis(500), false).unwrap();
+        let client = HttpClient::new(base, Duration::from_millis(500), false, false).unwrap();
         let request = ResolvedStepInput {
             url: Url::parse("http://127.0.0.1:8081/reports?view=summary").unwrap(),
             method: "GET".into(),
             headers: Vec::new(),
             body: None,
             content_type: None,
+            sent: Default::default(),
         };
         assert!(matches!(
             client.execute(&request),
@@ -417,7 +500,7 @@ mod tests {
     #[test]
     fn a_request_the_client_cannot_build_is_unsendable_not_a_connection_failure() {
         let base = Url::parse("http://127.0.0.1:19998").unwrap();
-        let client = HttpClient::new(base, Duration::from_millis(500), false).unwrap();
+        let client = HttpClient::new(base, Duration::from_millis(500), false, false).unwrap();
         let mut url = client.base_url().clone();
         url.set_path(&"a".repeat(70_000));
         let result = client.execute(&ResolvedStepInput {
@@ -426,6 +509,7 @@ mod tests {
             headers: Vec::new(),
             body: None,
             content_type: None,
+            sent: Default::default(),
         });
         let error = result.unwrap_err();
         assert!(matches!(error, TransportError::Unsendable(_)), "{error:?}");
@@ -437,13 +521,14 @@ mod tests {
     #[test]
     fn test_connection_refused() {
         let url = Url::parse("http://127.0.0.1:19999").unwrap();
-        let client = HttpClient::new(url, Duration::from_millis(500), false).unwrap();
+        let client = HttpClient::new(url, Duration::from_millis(500), false, false).unwrap();
         let result = client.execute(&ResolvedStepInput {
             url: client.base_url().clone(),
             method: "GET".into(),
             headers: Vec::new(),
             body: None,
             content_type: None,
+            sent: Default::default(),
         });
         assert!(matches!(result, Err(TransportError::ConnectionFailed(..))));
         assert_eq!(client.requests_sent(), 1);
@@ -452,14 +537,14 @@ mod tests {
     #[test]
     fn test_accepts_127_0_0_2() {
         let url = Url::parse("http://127.0.0.2:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        let result = HttpClient::new(url, Duration::from_secs(5), false, false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_rejects_non_loopback_v6() {
         let url = Url::parse("http://[::2]:8080").unwrap();
-        let result = HttpClient::new(url, Duration::from_secs(5), false);
+        let result = HttpClient::new(url, Duration::from_secs(5), false, false);
         assert!(matches!(result, Err(TransportError::DestinationRejected(_))));
     }
 }

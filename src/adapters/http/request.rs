@@ -12,6 +12,7 @@ pub struct ResolvedStepInput {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub content_type: Option<String>,
+    pub(crate) sent: crate::observation::SentRequest,
 }
 
 pub(crate) fn request_diagnostic(
@@ -64,9 +65,19 @@ pub enum InputBuildError {
     JsonError(#[from] serde_json::Error),
     #[error("JSON key rename failed: {0}")]
     JsonRename(&'static str),
+    #[error("'{selector}' has no value to edit (its bind to a previous step's output did not resolve)")]
+    NothingToEdit { selector: String },
+    #[error("'{selector}' is not in this case's body (no list element there to change)")]
+    NowhereToWrite { selector: String },
 }
 
 pub use crate::experiment::types::ReplacementValue;
+
+fn mutates_content_type(replacements: &[(String, ReplacementValue)]) -> bool {
+    replacements.iter().any(|(selector, _)| {
+        selector.strip_prefix("header.").is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+    })
+}
 
 pub fn build_step_request(
     operation: &ResolvedOperation,
@@ -86,8 +97,9 @@ pub(crate) fn build_step_request_with_example(
     format: PayloadFormat,
     json_example: Option<&JsonExample>,
 ) -> Result<ResolvedStepInput, InputBuildError> {
-    let url = build_url(operation, bindings, replacements, base_url)?;
-    let mut headers = build_headers(operation, bindings, replacements, format);
+    let (url, path) = build_url(operation, bindings, replacements, base_url)?;
+    let mut headers = build_headers(operation, bindings, replacements, format)?;
+    let mut sent_body = None;
     let (body_bytes, content_type) = match json_example {
         Some(JsonExample::Syntax { fixture }) => {
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
@@ -96,55 +108,88 @@ pub(crate) fn build_step_request_with_example(
         }
         _ => {
             let baseline = request_body_with_example(operation, bindings, example);
-            let mut body = apply_replacements(baseline, replacements);
+            let mut body = apply_replacements(baseline, replacements)?;
             if let Some(JsonExample::Rename { key, destination }) = json_example {
                 json::rename(&mut body, key, destination).map_err(InputBuildError::JsonRename)?;
             }
-            if body.is_null() || body.as_object().is_some_and(|object| object.is_empty()) {
-                (None, None)
-            } else {
-                let mut bytes = format.encode(&body)?;
-                if let Some(JsonExample::Edits { edits }) = json_example {
-                    bytes = crate::mutation::body::apply(&String::from_utf8_lossy(&bytes), edits).into_bytes();
+            let content_type = || (!mutates_content_type(replacements)).then(|| format.media_type().into());
+            match json_example {
+                Some(JsonExample::Edits { edits }) => {
+                    let text = if body.is_null() { String::new() } else { String::from_utf8_lossy(&format.encode(&body)?).into_owned() };
+                    (Some(crate::mutation::edit::apply(&text, edits).into_bytes()), content_type())
                 }
-                (Some(bytes), Some(format.media_type().into()))
+                _ if body.is_null() || body.as_object().is_some_and(|object| object.is_empty()) => (None, None),
+                _ => {
+                    let encoded = format.encode(&body)?;
+                    sent_body = Some(body);
+                    (Some(encoded), content_type())
+                }
             }
         }
     };
 
+    let method = replacements
+        .iter()
+        .find(|(selector, _)| selector == crate::experiment::types::METHOD_SELECTOR)
+        .and_then(|(_, value)| match value {
+            ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| operation.method.as_str().to_string());
     Ok(ResolvedStepInput {
         url,
-        method: operation.method.as_str().to_string(),
+        method,
         headers,
         body: body_bytes,
         content_type,
+        sent: crate::observation::SentRequest { body: sent_body, path },
     })
 }
 
-fn apply_replacements(mut body: Value, replacements: &[(String, ReplacementValue)]) -> Value {
+fn apply_replacements(mut body: Value, replacements: &[(String, ReplacementValue)]) -> Result<Value, InputBuildError> {
     for (selector, value) in replacements {
-        if selector.starts_with("header.") || selector.starts_with("path.") {
+        if selector.starts_with("header.") || selector.starts_with("path.") || selector == crate::experiment::types::METHOD_SELECTOR {
             continue;
         }
-        let path: Vec<String> = selector
-            .strip_prefix("body.")
-            .unwrap_or(selector)
-            .split('.')
-            .map(String::from)
-            .collect();
-
-        let new_val = match value {
-            ReplacementValue::JsonString(s) => Value::String(s.clone()),
-            ReplacementValue::HeaderAscii(s) => Value::String(s.clone()),
-            ReplacementValue::JsonValue(v) => v.clone(),
-            ReplacementValue::Absent => {
-                json::remove(&mut body, &path);
-                continue;
+        let path = selector.strip_prefix("body.").unwrap_or(selector);
+        let mut missing = false;
+        let written = match value {
+            ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => {
+                json::write_path(&mut body, path, &mut |_| Some(Value::String(text.clone())))
             }
+            ReplacementValue::JsonValue(new) => json::write_path(&mut body, path, &mut |_| Some(new.clone())),
+            ReplacementValue::Absent => json::write_path(&mut body, path, &mut |_| None),
+            ReplacementValue::Edited(edits) => json::write_path(&mut body, path, &mut |current| {
+                missing |= current.is_none();
+                current.map(|current| Value::String(crate::mutation::edit::apply(&value_text(current), edits)))
+            }),
         };
-        json::set(&mut body, &path, new_val);
+        if missing {
+            return Err(nothing_to_edit(selector));
+        }
+        if written == 0 {
+            return Err(InputBuildError::NowhereToWrite { selector: selector.to_owned() });
+        }
     }
-    body
+    Ok(body)
+}
+
+fn nothing_to_edit(selector: &str) -> InputBuildError {
+    InputBuildError::NothingToEdit { selector: selector.to_owned() }
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn bound_text(bindings: &[Binding], matches: impl Fn(&crate::experiment::selectors::InputSelector) -> bool) -> Option<String> {
+    bindings
+        .iter()
+        .find(|binding| matches(&binding.selector))
+        .map(|binding| binding_value_to_string(&binding.value))
 }
 
 const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
@@ -158,8 +203,9 @@ fn build_url(
     bindings: &[Binding],
     replacements: &[(String, ReplacementValue)],
     base_url: &Url,
-) -> Result<Url, InputBuildError> {
+) -> Result<(Url, Vec<(String, String)>), InputBuildError> {
     let mut path = operation.path_template.clone();
+    let mut parameters = Vec::new();
 
     for (selector, value) in replacements {
         let Some(name) = selector.strip_prefix("path.") else {
@@ -170,22 +216,37 @@ fn build_url(
             ReplacementValue::JsonValue(Value::String(text)) => text.clone(),
             ReplacementValue::JsonValue(other) => other.to_string(),
             ReplacementValue::Absent => String::new(),
+            ReplacementValue::Edited(edits) => {
+                let current = bound_text(bindings, |selector| {
+                    matches!(selector, crate::experiment::selectors::InputSelector::PathParam(bound) if bound == name)
+                })
+                .ok_or_else(|| nothing_to_edit(selector))?;
+                crate::mutation::edit::apply(&current, edits)
+            }
         };
         let encoded = percent_encoding::utf8_percent_encode(&text, PATH_SEGMENT).to_string();
-        path = path.replace(&format!("{{{name}}}"), &encoded);
+        let placeholder = format!("{{{name}}}");
+        if path.contains(&placeholder) {
+            parameters.push((name.to_owned(), text));
+        }
+        path = path.replace(&placeholder, &encoded);
     }
 
     for binding in bindings {
         if let crate::experiment::selectors::InputSelector::PathParam(ref name) = binding.selector {
             let value_str = binding_value_to_string(&binding.value);
             let placeholder = format!("{{{}}}", name);
+            if path.contains(&placeholder) {
+                parameters.push((name.clone(), value_str.clone()));
+            }
             path = path.replace(&placeholder, &value_str);
         }
     }
 
-    base_url
+    let url = base_url
         .join(&path)
-        .map_err(|e| InputBuildError::UrlError(e.to_string()))
+        .map_err(|e| InputBuildError::UrlError(e.to_string()))?;
+    Ok((url, parameters))
 }
 
 fn binding_value_to_string(value: &BindingValue) -> String {
@@ -210,7 +271,7 @@ fn build_headers(
     bindings: &[Binding],
     replacements: &[(String, ReplacementValue)],
     format: PayloadFormat,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, InputBuildError> {
     let mut headers = Vec::new();
 
     for binding in bindings {
@@ -223,6 +284,10 @@ fn build_headers(
 
     for (selector, value) in replacements {
         if let Some(name) = selector.strip_prefix("header.") {
+            let current = headers
+                .iter()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone());
             headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
             let val = match value {
                 ReplacementValue::HeaderAscii(s) => s.clone(),
@@ -230,12 +295,16 @@ fn build_headers(
                 ReplacementValue::JsonValue(Value::String(s)) => s.clone(),
                 ReplacementValue::JsonValue(v) => v.to_string(),
                 ReplacementValue::Absent => continue,
+                ReplacementValue::Edited(edits) => {
+                    crate::mutation::edit::apply(current.as_deref().ok_or_else(|| nothing_to_edit(selector))?, edits)
+                }
             };
             headers.push((name.to_string(), val));
         }
     }
 
     if operation.request_body.is_some()
+        && !mutates_content_type(replacements)
         && !headers
             .iter()
             .any(|(k, _)| k.to_lowercase() == "content-type")
@@ -243,7 +312,7 @@ fn build_headers(
         headers.push(("Content-Type".into(), format.media_type().into()));
     }
 
-    headers
+    Ok(headers)
 }
 
 #[cfg(test)]
@@ -286,6 +355,33 @@ mod tests {
         let absent = sent(&[("header.X-Key".into(), ReplacementValue::Absent)]);
         assert!(keys(&absent).is_empty());
         assert_eq!(absent.url.path(), "/templates/t1");
+
+        let flip = |at| crate::mutation::edit::TextEdit::Flip { at, with: 'Z', or: 'Y' };
+        let edited = sent(&[
+            ("header.X-Key".into(), ReplacementValue::Edited(vec![flip(0)])),
+            ("path.id".into(), ReplacementValue::Edited(vec![flip(1)])),
+        ]);
+        assert_eq!(keys(&edited), vec!["Zood-key"]);
+        assert_eq!(edited.url.path(), "/templates/tZ");
+    }
+
+    #[test]
+    fn an_edit_without_a_value_to_edit_is_an_input_error() {
+        let contract = contract::load_contract(&examples_dir().join("create-record/openapi.yaml")).unwrap();
+        let base_url = Url::parse("http://127.0.0.1:8080").unwrap();
+        let flip = || ReplacementValue::Edited(vec![crate::mutation::edit::TextEdit::Flip { at: 0, with: 'Z', or: 'Y' }]);
+        let template = contract.operation_by_id("getTemplate").unwrap();
+        let path_id = Binding {
+            selector: crate::experiment::selectors::InputSelector::PathParam("id".into()),
+            value: BindingValue::Literal(Value::from("t1")),
+        };
+        for (bindings, selector) in [(vec![path_id], "header.X-Key"), (Vec::new(), "path.id")] {
+            let error = build_step_request(template, &bindings, &[(selector.into(), flip())], &base_url).unwrap_err();
+            assert_eq!(error.to_string(), format!("'{selector}' has no value to edit (its bind to a previous step's output did not resolve)"));
+        }
+        let create = contract.operation_by_id("createRecord").unwrap();
+        let error = build_step_request(create, &[], &[("body.missing".into(), flip())], &base_url).unwrap_err();
+        assert!(matches!(error, InputBuildError::NothingToEdit { selector } if selector == "body.missing"));
     }
 
     #[test]

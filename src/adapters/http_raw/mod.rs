@@ -106,7 +106,7 @@ impl StepProtocol for HttpRawStepProtocol {
             return Ok(AdapterExecution::deadline_expired());
         }
         let before = self.client.requests_sent();
-        let result = self.client.send_until(&bytes, deadline, run_limited).map(StepObservation::Http).map_err(|error| {
+        let result = self.client.send_until(&bytes, deadline).map(StepObservation::Http).map_err(|error| {
             if run_limited && matches!(error, crate::adapters::http::transport::TransportError::Timeout(_)) {
                 return StepOutcome::DeadlineExpired;
             }
@@ -118,6 +118,9 @@ impl StepProtocol for HttpRawStepProtocol {
         });
         if let Some(inspection) = inspection.as_mut() {
             let response = match &result {
+                Ok(StepObservation::Http(observation)) if observation.truncated => ResponseView::Failed {
+                    error: "response capture limit reached".into(),
+                },
                 Ok(StepObservation::Http(observation)) => ResponseView::Received {
                     status: observation.status,
                     body: observation.body[..observation.body.len().min(INSPECTED_BODY_BYTES)].to_vec(),
@@ -129,6 +132,8 @@ impl StepProtocol for HttpRawStepProtocol {
         }
         Ok(AdapterExecution {
             request_diagnostic: result.is_err().then(|| request::request_diagnostic(operation, None)),
+            readiness_failure: None,
+            sent: None,
             result,
             requests_sent: self.client.requests_sent().wrapping_sub(before),
         })

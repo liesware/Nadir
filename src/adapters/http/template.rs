@@ -141,19 +141,38 @@ fn rename_keys(step: &Step, body: Vec<u8>) -> Vec<u8> {
 
 fn notes(step: &Step) -> Vec<String> {
     let mut notes = Vec::new();
+    if let Some(concurrency) = &step.concurrency {
+        let mut keys: Vec<String> = concurrency.copies.iter().flatten().map(|binding| binding.selector.to_string()).collect();
+        keys.sort();
+        keys.dedup();
+        let copies = concurrency.copies.len();
+        let mut note = match keys.is_empty() {
+            true => format!("concurrent: {copies} copies"),
+            false => format!("concurrent: {copies} variants ({})", keys.join(", ")),
+        };
+        if let Some(group) = &concurrency.group {
+            note.push_str(&format!(", group {group}"));
+        }
+        notes.push(note);
+    }
     for mutator in &step.mutators {
         match mutator {
             MutatorDecl::EnvFile { .. } => {}
-            MutatorDecl::Body { alphabet, plan, .. } => {
-                notes.push(match plan {
-                    crate::mutation::body::EditPlan::Mixed { max } => format!(
-                        "body: random edits ({}, 1 to {max} per case: insert, delete, replace, duplicate)",
-                        alphabet.name()
-                    ),
-                    crate::mutation::body::EditPlan::Flips(flips) => {
-                        format!("body: {} ({})", flips.description("per case"), alphabet.name())
-                    }
-                });
+            MutatorDecl::Body { alphabet, plan, byte_sizes, .. } => {
+                if let Some(plan) = plan {
+                    notes.push(match plan {
+                        crate::mutation::body::EditPlan::Mixed { max } => format!(
+                            "body: random edits ({}, 1 to {max} per case: insert, delete, replace, duplicate)",
+                            alphabet.name()
+                        ),
+                        crate::mutation::body::EditPlan::Flips(flips) => {
+                            format!("body: {} ({})", flips.description("per case"), alphabet.name())
+                        }
+                    });
+                }
+                if let Some(sizes) = crate::mutation::body::sizes_description(byte_sizes) {
+                    notes.push(format!("body: {sizes}"));
+                }
             }
             MutatorDecl::Malform { malformations, sizes } => {
                 let all = crate::adapters::http_raw::Malformation::ALL.len();
@@ -184,7 +203,7 @@ fn notes(step: &Step) -> Vec<String> {
                     note.push_str(&format!(", length 0-{} or {}-{max}", below.saturating_sub(1), above + 1));
                 }
                 if let Some(count) = text_flips(mode) {
-                    note.push_str(&format!(", {}", count.description("of the original")));
+                    note.push_str(&format!(", {}", count.description(&flips_scope(step, fields.iter().map(|field| format!("body.{field}"))))));
                 }
                 if let Some(lines) = lines {
                     note.push_str(&format!(", {} lines from {}", lines.lines.len(), lines.path));
@@ -201,7 +220,7 @@ fn notes(step: &Step) -> Vec<String> {
                     note.push_str(&format!(", length 0-{} or {}-{max}", below.saturating_sub(1), above + 1));
                 }
                 if let Some(count) = text_flips(mode) {
-                    note.push_str(&format!(", {}", count.description("of the original")));
+                    note.push_str(&format!(", {}", count.description(&flips_scope(step, fields.iter().cloned()))));
                 }
                 if let Some(lines) = lines {
                     note.push_str(&format!(", {} lines from {}", lines.lines.len(), lines.path));
@@ -260,6 +279,7 @@ pub(crate) fn mode_name(mode: &ValueMode) -> &'static str {
         ValueMode::Absent => "absent",
         ValueMode::Values => "values",
         ValueMode::Lines => "file",
+        ValueMode::Methods => "methods",
     }
 }
 
@@ -305,5 +325,16 @@ fn placeholder_value(value: &BindingValue) -> Value {
                 })
                 .collect(),
         ),
+    }
+}
+
+fn flips_scope(step: &Step, selectors: impl Iterator<Item = String>) -> String {
+    let sources: Vec<Option<String>> = selectors
+        .map(|selector| step.output_source(&selector).map(ToString::to_string))
+        .collect();
+    match sources.as_slice() {
+        [Some(source)] => format!("of the value from {source}"),
+        many if many.iter().any(Option::is_some) => "of the original, or of the value from the previous step".into(),
+        _ => "of the original".into(),
     }
 }

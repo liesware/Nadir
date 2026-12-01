@@ -7,7 +7,12 @@ use sha2::{Digest, Sha256};
 
 use super::{parse, ConfigError};
 use crate::adapters::http::contract::{self, ResolvedContract};
-use crate::experiment::{resolve_experiment, types::Experiment, ResolutionError};
+use crate::artifacts::SourceFingerprints;
+use crate::experiment::{
+    resolve_experiment,
+    types::{Experiment, MutatorDecl, Step},
+    ResolutionError,
+};
 
 pub struct ResolvedExperiment {
     pub experiment: Arc<Experiment>,
@@ -16,6 +21,8 @@ pub struct ResolvedExperiment {
     pub(crate) directory: PathBuf,
     pub(crate) sha256: String,
     pub(crate) openapi_fingerprints: BTreeMap<String, String>,
+    pub(crate) mutation_sources: MutationSources,
+    pub(crate) target_state: Option<BTreeMap<String, String>>,
     pub(crate) schema_cache: Arc<crate::evaluation::schema_validator::SchemaValidatorCache>,
 }
 
@@ -32,6 +39,10 @@ pub enum LoadError {
     },
     #[error("resolution error: {0}")]
     Resolution(#[from] ResolutionError),
+    #[error("mutation source '{file}' in step '{step}' changed while loading the experiment")]
+    ChangedMutationSource { step: String, file: String },
+    #[error("target.workdir state: {0}")]
+    TargetState(#[source] std::io::Error),
 }
 
 pub fn load_resolved(path: &Path) -> Result<ResolvedExperiment, LoadError> {
@@ -64,6 +75,12 @@ pub fn load_resolved(path: &Path) -> Result<ResolvedExperiment, LoadError> {
     let schema_cache =
         crate::evaluation::schema_validator::build_schema_cache(&experiment, &contracts)?;
     let openapi_fingerprints = contract_fingerprints(directory, &contracts);
+    let mutation_sources = MutationSources::from_experiment(&experiment)?;
+    let target_state = match &experiment.target {
+        Some(target) => crate::workdir::target_state_fingerprints(target, directory)
+            .map_err(LoadError::TargetState)?,
+        None => None,
+    };
     Ok(ResolvedExperiment {
         experiment: Arc::new(experiment),
         contracts: Arc::new(contracts),
@@ -71,8 +88,89 @@ pub fn load_resolved(path: &Path) -> Result<ResolvedExperiment, LoadError> {
         directory: directory.to_owned(),
         sha256,
         openapi_fingerprints,
+        mutation_sources,
+        target_state,
         schema_cache: Arc::new(schema_cache),
     })
+}
+
+#[derive(Default)]
+pub(crate) struct MutationSources {
+    body: SourceFingerprints,
+    pub fuzz: SourceFingerprints,
+}
+
+impl MutationSources {
+    fn from_experiment(experiment: &Experiment) -> Result<Self, LoadError> {
+        let mut sources = Self::default();
+        for step in &experiment.steps {
+            let mut fuzz = BTreeMap::new();
+            for mutator in &step.mutators {
+                match mutator {
+                    MutatorDecl::Json { lines, file, .. } => {
+                        if let Some(lines) = lines {
+                            insert_source(&mut fuzz, step, &lines.path, &lines.sha256)?;
+                        }
+                        if let Some(file) = file {
+                            insert_source(&mut fuzz, step, copy_source(step, &file.file), &file.sha256)?;
+                        }
+                    }
+                    MutatorDecl::Http { lines: Some(lines), .. } => {
+                        insert_source(&mut fuzz, step, &lines.path, &lines.sha256)?;
+                    }
+                    MutatorDecl::Body { file: Some(file), plan, .. } => {
+                        let source = copy_source(step, &file.file);
+                        let sha256 = format!("{:x}", Sha256::digest(file.base.as_bytes()));
+                        sources.body.insert(
+                            step.id.clone(),
+                            BTreeMap::from([(source.to_owned(), sha256.clone())]),
+                        );
+                        if plan.is_some() {
+                            insert_source(&mut fuzz, step, source, &sha256)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !fuzz.is_empty() {
+                sources.fuzz.insert(step.id.clone(), fuzz);
+            }
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn body(&self, step_id: &str) -> SourceFingerprints {
+        self.body
+            .get_key_value(step_id)
+            .map(|(step, sources)| BTreeMap::from([(step.clone(), sources.clone())]))
+            .unwrap_or_default()
+    }
+}
+
+fn insert_source(
+    sources: &mut BTreeMap<String, String>,
+    step: &Step,
+    path: &str,
+    sha256: &str,
+) -> Result<(), LoadError> {
+    if let Some(previous) = sources.insert(path.to_owned(), sha256.to_owned()) {
+        if previous != sha256 {
+            return Err(LoadError::ChangedMutationSource {
+                step: step.id.clone(),
+                file: path.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn copy_source<'a>(step: &'a Step, destination: &str) -> &'a str {
+    step.cli.iter()
+        .filter_map(|cli| cli.workdir_copy.as_ref())
+        .flatten()
+        .find(|(_, to)| to == destination)
+        .map(|(from, _)| from.as_str())
+        .expect("resolved file mutators reference a workdir.copy destination")
 }
 
 fn contract_fingerprints(

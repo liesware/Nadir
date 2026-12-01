@@ -18,7 +18,7 @@ use crate::execution::deadline::Deadline;
 use crate::execution::WorkflowRunner;
 use crate::experiment::types::ExplorationStrategy;
 use crate::exploration::{self, RunBudget};
-use crate::target::launch::PreparedTarget;
+use crate::target::launch::{PreparedTarget, TargetSession};
 use crate::{config, replay, reporting, storage, target};
 
 pub enum Exit {
@@ -92,7 +92,9 @@ fn prepare_runtime(
     configuration: &config::ResolvedExperiment,
 ) -> Result<(WorkflowRunner, Option<PreparedTarget>), String> {
     let runner = WorkflowRunner::from_resolved(configuration).map_err(|error| error.to_string())?;
-    let target = PreparedTarget::for_experiment(&configuration.experiment, &configuration.directory)
+    let target = PreparedTarget::for_experiment(
+        &configuration.experiment, &configuration.directory, configuration.target_state.clone(),
+    )
         .map_err(|error| error.to_string())?;
     for name in runner.short_hidden() {
         eprintln!(
@@ -100,7 +102,24 @@ fn prepare_runtime(
             crate::inspect::MIN_HIDDEN_LEN
         );
     }
+    for url in unverified_tls(&configuration.experiment) {
+        eprintln!("warning: TLS verification is off for {url}; the server's certificate is not checked");
+    }
     Ok((runner, target))
+}
+
+fn unverified_tls(experiment: &crate::experiment::types::Experiment) -> Vec<String> {
+    use crate::adapters::http::transport::origin_label;
+    let http = experiment.protocols.http.iter().filter(|http| http.tls_skip_verify)
+        .filter_map(|http| url::Url::parse(&http.base_url).ok())
+        .map(|url| origin_label(&url));
+    let services = experiment
+        .steps
+        .iter()
+        .filter_map(|step| step.cli.as_ref()?.service.as_ref())
+        .filter(|service| service.tls_skip_verify)
+        .map(|service| origin_label(&service.ready_url));
+    http.chain(services).collect()
 }
 
 fn cmd_run(path: &Path) -> Result<Exit, String> {
@@ -122,7 +141,7 @@ fn cmd_run(path: &Path) -> Result<Exit, String> {
             Some(Duration::from_secs(u64::from(duration_s))),
         ),
     };
-    let target = start_target(target, &mut runner, budget.deadline())?;
+    start_target(target, &mut runner, budget.deadline())?;
     let progress = Rc::new(RefCell::new(progress::ProgressDisplay::new()));
     eprintln!("Endpoints: {}", runner.endpoint_count());
     let templates = runner.request_templates();
@@ -159,18 +178,31 @@ fn cmd_run(path: &Path) -> Result<Exit, String> {
     let elapsed = budget.elapsed();
     runner.set_inspector(None);
     drop(keys);
-    let mut progress = progress.borrow_mut();
-    progress.clear();
-    finish_target(target, Duration::ZERO, budget.deadline());
-    let result = result.map_err(|error| match error {
+    progress.borrow_mut().clear();
+    if let Some(failure) = runner.target_failure() {
+        eprintln!("{failure}");
+    }
+    let target_exit = finish_target(&mut runner, Duration::ZERO, budget.deadline());
+    let mut result = result.map_err(|error| match error {
         crate::execution::runner::RunError::StoppedByUser => {
             "stopped by the user before the baseline was sent; nothing was recorded".to_owned()
         }
         error => format!("could not execute the regression workflow: {error}"),
     })?;
+    for (case_id, diagnostic) in std::mem::take(&mut runner.exits_between_cases) {
+        if let Some((case, number)) = result.record_late_exit(&case_id, diagnostic, false) {
+            exploration::enumerate::report_case(&mut on_case_evidence, case, number, true);
+        }
+    }
+    if let (Some(exit), Some(location)) = (target_exit, &runner.last_case) {
+        if let Some((case, number)) = result.record_late_exit(&location.case_id, location.process_exit(&exit), true) {
+            exploration::enumerate::report_case(&mut on_case_evidence, case, number, true);
+        }
+    }
     let written = destination
         .write(&configuration, &result, runner.hidden_values(), incidents.transport_errors(), elapsed)
         .map_err(|error| error.to_string())?;
+    let progress = progress.borrow();
     let sections = progress.final_sections();
     let duration = progress::ProgressDisplay::final_duration(elapsed);
     reporting::print_regression_run(
@@ -235,8 +267,8 @@ fn crash_label(record: &crate::artifacts::CaseRecord) -> String {
                 Some(changes) => format!("random case (seed {}, iteration {}): {changes}", fuzz.seed, fuzz.iteration),
                 None => format!("random case (seed {}, iteration {})", fuzz.seed, fuzz.iteration),
             },
-            (None, None) => match &plan.body_flips {
-                Some(flips) => format!("body {}", crate::mutation::text::sweep_case_name(flips.count, flips.repeat)),
+            (None, None) => match &plan.body_case {
+                Some(body) => format!("body {}", body.case.name()),
                 None => "file changed".into(),
             },
         };
@@ -291,8 +323,17 @@ fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {
     if prepared.envfile_base_unverified() {
         eprintln!("Original envfile base is unverified (version 7 record).");
     }
+    if prepared.mutation_sources_unverified() {
+        eprintln!("Original mutation sources are unverified (legacy record).");
+    }
+    if prepared.target_state_unverified() {
+        eprintln!("Original target state is unverified (legacy record).");
+    }
+    if configuration.experiment.steps.iter().any(|step| step.concurrency.is_some()) {
+        eprintln!("concurrent step: a race may not reproduce on replay");
+    }
     target::process::enable_terminal_cleanup()?;
-    let target = start_target(target, &mut runner, Deadline::default())?;
+    start_target(target, &mut runner, Deadline::default())?;
     let result = replay::execute_replay(prepared, &mut runner).map_err(replay_error)?;
     let lost_connection = result
         .case
@@ -301,7 +342,7 @@ fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {
         .iter()
         .any(|step| matches!(step.outcome, StepOutcome::TransportError { .. }));
     let target_exited = finish_target(
-        target,
+        &mut runner,
         if lost_connection { TARGET_EXIT_GRACE } else { Duration::ZERO },
         Deadline::default(),
     );
@@ -324,48 +365,35 @@ fn cmd_replay(path: &Path, record: &Path) -> Result<Exit, String> {
         runner.hidden_values(),
     );
     reporting::print_replayed_case(&result.case, &report);
-    if target_exited {
+    if target_exited.is_some() {
         return Ok(Exit::Fail);
     }
     Ok(regression_exit(RunStatus::for_case(&result.case)))
 }
 
-fn start_target(
-    target: Option<PreparedTarget>,
-    runner: &mut WorkflowRunner,
-    deadline: Deadline,
-) -> Result<Option<target::RunningTarget>, String> {
+fn start_target(target: Option<PreparedTarget>, runner: &mut WorkflowRunner, deadline: Deadline) -> Result<(), String> {
     let Some(target) = target else {
-        return Ok(None);
+        return Ok(());
     };
     let ready_url = target.ready_url();
-    let running = target.start(runner.hidden_values().to_vec(), deadline).map_err(|error| error.to_string())?;
-    eprintln!(
-        "Target ready: pid {} at {}",
-        running.pid().unwrap_or_default(),
-        ready_url
-    );
-    runner.set_monitor(Some(running.monitor()));
-    Ok(Some(running))
+    let session = TargetSession::start(target, runner.hidden_values().to_vec(), deadline).map_err(|error| error.to_string())?;
+    let state = session.fresh_state().map(|policy| format!(" (state: {policy})")).unwrap_or_default();
+    eprintln!("Target ready: pid {} at {ready_url}{state}", session.pid().unwrap_or_default());
+    runner.set_target(session);
+    Ok(())
 }
 
 const TARGET_EXIT_GRACE: Duration = Duration::from_millis(500);
 
-fn finish_target(target: Option<target::RunningTarget>, grace: Duration, deadline: Deadline) -> bool {
-    let Some(target) = target else {
-        return false;
-    };
-    let (report, stopped) = target.finish_before(grace, deadline);
+fn finish_target(runner: &mut WorkflowRunner, grace: Duration, deadline: Deadline) -> Option<crate::target::launch::TargetExit> {
+    let (exit, stopped) = runner.take_target()?.finish_before(grace, deadline);
     if let Err(error) = stopped {
         eprintln!("warning: could not stop the target process: {error}");
     }
-    match report {
-        Some(report) => {
-            eprintln!("{report}");
-            true
-        }
-        None => false,
+    if let Some(exit) = &exit {
+        eprintln!("{}", exit.message);
     }
+    exit
 }
 
 fn regression_exit(status: RunStatus) -> Exit {

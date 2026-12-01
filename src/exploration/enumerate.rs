@@ -70,6 +70,33 @@ impl EnumerationResult {
                 || self.fuzz.as_ref().is_some_and(|summary| summary.incomplete > 0),
         )
     }
+
+    pub(crate) fn record_late_exit(
+        &mut self,
+        case_id: &str,
+        diagnostic: crate::artifacts::ProcessExitDiagnostic,
+        at_shutdown: bool,
+    ) -> Option<(&EvaluatedCase, u32)> {
+        let saved = if self.baseline_case.execution.case_id == case_id {
+            Some((&mut self.baseline_case, 0))
+        } else {
+            self.cases.iter_mut().enumerate()
+                .find(|(_, case)| case.execution.case_id == case_id)
+                .map(|(index, case)| (case, index as u32 + 1))
+        };
+        if saved.as_ref().is_some_and(|(case, _)| case.process_exit.is_some()) {
+            return None;
+        }
+        if at_shutdown {
+            self.stop_reason = RunStopReason::ProcessExit;
+            self.phase_completed = false;
+        }
+        insert_process_exit(&mut self.findings, case_id, &diagnostic);
+        saved.map(|(case, number)| {
+            case.process_exit = Some(diagnostic);
+            (&*case, number)
+        })
+    }
 }
 
 pub fn run_enumeration(
@@ -152,10 +179,10 @@ fn run_with_budget(
         });
     }
 
-    let plan = DeterministicPlan::new(experiment, |step, selector| {
+    let available_slots = usize::from(experiment.max_cases.get()).saturating_sub(1);
+    let plan = DeterministicPlan::new(experiment, available_slots, |step, selector| {
         runner.baseline_value(step, selector)
     });
-    let available_slots = usize::from(experiment.max_cases.get()).saturating_sub(1);
     let planned_cases = plan.planned_count();
     let selected_sequence_stop = if plan.variants_exceed_slots(available_slots) {
         RunStopReason::MaxCasesReached
@@ -181,7 +208,7 @@ fn run_with_budget(
 
     let mut cases = Vec::new();
     let mut interruption = None;
-    for planned in plan.into_cases(available_slots) {
+    for planned in plan.into_cases() {
         if !budget.can_start_case() {
             interruption = Some(if budget.remaining_time() == Some(Duration::ZERO) {
                 RunStopReason::DeadlineExpired
@@ -191,10 +218,19 @@ fn run_with_budget(
             break;
         }
 
-        let Some(mut case) = unless_stopped(planned.execute(runner, experiment))? else {
-            budget.stop(RunStopReason::StoppedByUser);
-            interruption = Some(RunStopReason::StoppedByUser);
-            break;
+        let mut case = match planned.execute(runner, experiment) {
+            Ok(case) => case,
+            Err(RunError::StoppedByUser) => {
+                budget.stop(RunStopReason::StoppedByUser);
+                interruption = Some(RunStopReason::StoppedByUser);
+                break;
+            }
+            Err(RunError::TargetRestart) => {
+                budget.stop(RunStopReason::TargetRestartFailed);
+                interruption = Some(RunStopReason::TargetRestartFailed);
+                break;
+            }
+            Err(error) => return Err(error),
         };
         budget.record_case();
         collect_findings(&mut findings, &case, runner);
@@ -207,7 +243,7 @@ fn run_with_budget(
         on_progress(&progress);
         cases.push(case);
 
-        if exited {
+        if exited && !runner.restarts_target_each_case() {
             budget.stop(RunStopReason::ProcessExit);
             interruption = Some(RunStopReason::ProcessExit);
             break;
@@ -282,13 +318,6 @@ pub(crate) fn report_case(
     }
 }
 
-pub(crate) fn unless_stopped<T>(result: Result<T, RunError>) -> Result<Option<T>, RunError> {
-    match result {
-        Err(RunError::StoppedByUser) => Ok(None),
-        other => other.map(Some),
-    }
-}
-
 const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(500);
 
 pub(crate) fn record_process_exit(
@@ -297,45 +326,55 @@ pub(crate) fn record_process_exit(
     runner: &mut WorkflowRunner,
     run_deadline: Deadline,
 ) -> Option<crate::artifacts::ProcessExitDiagnostic> {
-    let Some(failed_step) = case
+    let failed_step = case
         .execution
         .step_results
         .iter()
-        .find(|step| crate::execution::diagnostic::transport_failure(&step.outcome).is_some())
-    else {
-        return None;
-    };
+        .find(|step| crate::execution::diagnostic::transport_failure(&step.outcome).is_some());
     let (deadline, _) = run_deadline.limit(PROCESS_EXIT_GRACE);
     let (exit_code, signal) = loop {
         match runner.process_status() {
             Some(ProcessStatus::Exited { code, signal }) => break (code, signal),
-            Some(ProcessStatus::Running) if Instant::now() < deadline => {
+            Some(ProcessStatus::Running) if failed_step.is_some() && Instant::now() < deadline => {
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
             }
             _ => return None,
         }
     };
+    let step_id = failed_step.map(|step| step.step_id.as_str())
+        .or_else(|| case.execution.last_observed_step())?;
     let diagnostic = crate::artifacts::ProcessExitDiagnostic {
-        step_id: failed_step.step_id.clone(),
+        step_id: step_id.to_owned(),
         exit_code,
         signal,
     };
+    insert_process_exit(findings, &case.execution.case_id, &diagnostic);
+    if runner.last_case.as_ref().is_some_and(|location| location.case_id == case.execution.case_id) {
+        runner.last_case = None;
+    }
+    Some(diagnostic)
+}
+
+fn insert_process_exit(
+    findings: &mut DedupMap,
+    case_id: &str,
+    diagnostic: &crate::artifacts::ProcessExitDiagnostic,
+) {
     findings.insert(
         GroupingKey::ProcessExit {
             build_fingerprint: [0; 32],
-            exit_code,
-            signal,
+            exit_code: diagnostic.exit_code,
+            signal: diagnostic.signal,
         },
         FindingOccurrence {
-            case_id: case.execution.case_id.clone(),
-            step_id: failed_step.step_id.clone(),
+            case_id: case_id.to_owned(),
+            step_id: diagnostic.step_id.clone(),
             oracle_id: None,
             verdict: None,
         },
         None,
         None,
     );
-    Some(diagnostic)
 }
 
 pub(crate) fn collect_findings(findings: &mut DedupMap, case: &EvaluatedCase, runner: &WorkflowRunner) {

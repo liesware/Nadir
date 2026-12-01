@@ -6,6 +6,7 @@ mod validate;
 pub use resolved::{load_resolved, LoadError, ResolvedExperiment};
 pub use types::*;
 pub use validate::validate_raw_experiment;
+pub(crate) use validate::{output_status_filter, validate_single_body, validate_step_presence, validate_timeout};
 
 use std::fs;
 use std::path::Path;

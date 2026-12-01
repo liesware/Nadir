@@ -31,15 +31,28 @@ pub(crate) fn changes(
     for (file, field, replacement) in fields {
         let base = json_file(step, file).ok_or_else(|| format!("{file} is not a json file of step '{}'", step.id))?;
         let (value, notes) = edited.entry(file).or_insert_with(|| (base.clone(), Vec::new()));
-        let old = crate::formats::json::get_indexed(value, field).map_or("(absent)".to_owned(), crate::inspect::short_value);
-        let new = match replacement {
-            ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => Some(Value::String(text.clone())),
-            ReplacementValue::JsonValue(value) => Some(value.clone()),
-            ReplacementValue::Absent => None,
+        let old = crate::formats::json::get_path(value, field).map_or("(absent)".to_owned(), crate::inspect::short_value);
+        let (shown, written) = match replacement {
+            ReplacementValue::Edited(edits) => (
+                Some(crate::mutation::edit::describe(edits)),
+                crate::formats::json::write_path(value, field, &mut |current| {
+                    current.map(|current| {
+                        let text = current.as_str().map_or_else(|| current.to_string(), str::to_owned);
+                        Value::String(crate::mutation::edit::apply(&text, edits))
+                    })
+                }),
+            ),
+            replacement => {
+                let new = match replacement {
+                    ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => Some(Value::String(text.clone())),
+                    ReplacementValue::JsonValue(value) => Some(value.clone()),
+                    _ => None,
+                };
+                (new.as_ref().map(crate::inspect::short_value), crate::formats::json::write_path(value, field, &mut |_| new.clone()))
+            }
         };
-        let shown = new.as_ref().map(crate::inspect::short_value);
         notes.push(crate::inspect::change_line(field, shown.as_deref(), Some(&old), "removed"));
-        if !crate::formats::json::replace_indexed(value, field, new) {
+        if written == 0 {
             let note = notes.pop().unwrap_or_default();
             notes.push(format!("{note}   (skipped: its parent changed)"));
         }
@@ -63,52 +76,16 @@ pub(crate) fn changes(
             .ok_or_else(|| format!("step '{}' has no use: body file to edit", step.id))?;
         changes.push(FileChange {
             file: file.clone(),
-            contents: crate::mutation::body::apply(base, edits).into_bytes(),
+            contents: crate::mutation::edit::apply(base, edits).into_bytes(),
             notes: vec![format!("{} random edits", edits.len())],
         });
     }
     Ok(changes)
 }
 
-pub(crate) fn case_expectations<'a>(
-    step: &'a Step,
-    step_id: &str,
-    plan: &crate::evaluation::case::ExecutedPlan,
-) -> (bool, Vec<&'a crate::experiment::types::FileExpect>) {
-    use crate::evaluation::case::ExecutedPlan;
-    let (selectors, body_edits): (Vec<&str>, bool) = match plan {
-        ExecutedPlan::Variant { step_id: case_step, selector, .. } if case_step == step_id => {
-            (vec![selector.as_str()], false)
-        }
-        ExecutedPlan::BodyFlips { step_id: case_step, .. } if case_step == step_id => (Vec::new(), true),
-        ExecutedPlan::Fuzz { step_id: case_step, replacements, json_example, .. } if case_step == step_id => {
-            let edits = matches!(json_example, Some(crate::experiment::types::JsonExample::Edits { .. }));
-            (replacements.iter().map(|(selector, _)| selector.as_str()).collect(), edits)
-        }
-        _ => return (false, Vec::new()),
-    };
-    let fields: Vec<(&str, &str)> = selectors.into_iter().filter_map(parse_file_selector).collect();
-    let mut expectations = Vec::new();
-    for mutator in &step.mutators {
-        let expect = match mutator {
-            MutatorDecl::Json { fields: listed, file: Some(json), .. } => json.expect.as_ref().filter(|_| {
-                fields.iter().any(|(file, field)| {
-                    *file == json.file && listed.iter().flatten().any(|candidate| candidate == field)
-                })
-            }),
-            MutatorDecl::Body { file: Some(body), .. } => body.expect.as_ref().filter(|_| body_edits),
-            _ => None,
-        };
-        if let Some(expect) = expect.filter(|expect| !expectations.contains(expect)) {
-            expectations.push(expect);
-        }
-    }
-    (!fields.is_empty() || body_edits, expectations)
-}
-
 pub(crate) fn baseline_value(step: &Step, selector: &str) -> Option<ReplacementValue> {
     let (file, field) = parse_file_selector(selector)?;
-    Some(match crate::formats::json::get_indexed(json_file(step, file)?, field)? {
+    Some(match crate::formats::json::get_path(json_file(step, file)?, field)? {
         Value::String(text) => ReplacementValue::JsonString(text.clone()),
         other => ReplacementValue::JsonValue(other.clone()),
     })
@@ -143,12 +120,13 @@ pub(crate) fn template_lines(step: &Step) -> Vec<String> {
                 let details = if details.is_empty() { String::new() } else { format!("   ({})", details.join(", ")) };
                 lines.push(format!("{}: {target}={{{{{}}}}}{details}", file.file, crate::adapters::http::template::mode_name(mode)));
             }
-            MutatorDecl::Body { alphabet, plan, file: Some(file) } => {
-                let details = match plan {
-                    crate::mutation::body::EditPlan::Mixed { max } => format!("random edits, 1 to {max} per case"),
-                    crate::mutation::body::EditPlan::Flips(flips) => flips.description("per case"),
-                };
-                lines.push(format!("{}: {{{{body {}}}}}   ({details})", file.file, alphabet.name()));
+            MutatorDecl::Body { alphabet, plan, byte_sizes, file: Some(file), .. } => {
+                let details: Vec<String> = plan
+                    .map(crate::mutation::body::plan_description)
+                    .into_iter()
+                    .chain(crate::mutation::body::sizes_description(byte_sizes))
+                    .collect();
+                lines.push(format!("{}: {{{{body {}}}}}   ({})", file.file, alphabet.name(), details.join(", ")));
             }
             _ => {}
         }
@@ -189,7 +167,8 @@ mod tests {
                 values: Vec::new(),
                 field_schemas: Default::default(),
                 lines: None,
-                file: Some(JsonFile { file: "config.json".into(), base, sha256: String::new(), expect: None }),
+                file: Some(JsonFile { file: "config.json".into(), base, sha256: String::new() }),
+                expect: None,
             }],
             corpora: Vec::new(),
             key_mutators: Vec::new(),
@@ -201,6 +180,7 @@ mod tests {
             command: None,
             env_config: None,
             cli: None,
+            concurrency: None,
         }
     }
 
@@ -254,10 +234,12 @@ mod tests {
         let mut step = step(Value::Null);
         step.mutators = vec![MutatorDecl::Body {
             alphabet: crate::mutation::text::Alphabet::Alpha,
-            plan: crate::mutation::body::EditPlan::Mixed { max: 1 },
-            file: Some(crate::experiment::types::BodyFile { file: "a.json".into(), base: "{ \"k\": 1 }".into(), expect: None }),
+            plan: Some(crate::mutation::body::EditPlan::Mixed { max: 1 }),
+            byte_sizes: Vec::new(),
+            file: Some(crate::experiment::types::BodyFile { file: "a.json".into(), base: "{ \"k\": 1 }".into() }),
+            expect: None,
         }];
-        let edits = vec![crate::mutation::body::BodyEdit::Delete { at: 0, len: 2 }];
+        let edits = vec![crate::mutation::edit::TextEdit::Delete { at: 0, len: 2 }];
         let written = changes(&step, &[], Some(&JsonExample::Edits { edits })).unwrap();
         assert_eq!(written[0].contents, b"\"k\": 1 }");
         assert_eq!(written[0].notes, ["1 random edits"]);

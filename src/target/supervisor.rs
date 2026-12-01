@@ -1,12 +1,11 @@
-use std::io::Read;
-use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::execution::deadline::{time_left, write_until, Deadline};
+use crate::execution::deadline::{time_left, Deadline};
+use crate::adapters::http::transport::{ReadinessFailure, ReadyProbe};
 use crate::experiment::types::TargetConfig;
 use crate::target::process::{Capture, ProcessGroup, OUTPUT_GRACE, TERM_GRACE};
 
@@ -20,6 +19,11 @@ pub enum StartupError {
     Spawn(std::io::Error),
     #[error("target not ready after {0:?}")]
     NotReady(Duration),
+    #[error("{source} (last readiness probe: {failure})")]
+    ReadinessTimeout {
+        source: Box<StartupError>,
+        failure: ReadinessFailure,
+    },
     #[error("target exited during readiness check")]
     ExitedDuringStartup,
     #[error("target startup I/O error: {0}")]
@@ -63,13 +67,11 @@ impl ManagedTarget {
         let port = port.to_string();
         let substitute = |value: &str| value.replace(TARGET_PORT_REFERENCE, &port);
 
-        let mut program = substitute(&config.command[0]);
-        if let Some(cwd) = &config.cwd {
-            let path = Path::new(&program);
-            if program.contains('/') && path.is_relative() {
-                program = Path::new(cwd).join(path).to_string_lossy().into_owned();
-            }
-        }
+        let program = substitute(&config.command[0]);
+        let program = match &config.cwd {
+            Some(cwd) => crate::workdir::program_path(&program, Path::new(cwd)),
+            None => program,
+        };
 
         let mut cmd = Command::new(&program);
         cmd.args(config.command[1..].iter().map(|arg| substitute(arg)))
@@ -92,32 +94,37 @@ impl ManagedTarget {
         Ok(Self { process, pid, stderr, generation: 1 })
     }
 
-    pub fn wait_ready(
-        &mut self,
-        address: SocketAddr,
-        path: &str,
-        timeout: Duration,
-    ) -> Result<(), StartupError> {
-        self.wait_ready_before(address, path, timeout, Deadline::default())
+    pub fn wait_ready(&mut self, probe: &ReadyProbe, timeout: Duration) -> Result<(), StartupError> {
+        self.wait_ready_before(probe, timeout, Deadline::default())
     }
 
     pub(crate) fn wait_ready_before(
         &mut self,
-        address: SocketAddr,
-        path: &str,
+        probe: &ReadyProbe,
         timeout: Duration,
         run_deadline: Deadline,
     ) -> Result<(), StartupError> {
         let (deadline, run_limited) = run_deadline.limit(timeout);
+        let mut last_failure = None;
         loop {
             if matches!(self.is_running(), ProcessStatus::Exited { .. }) {
                 return Err(StartupError::ExitedDuringStartup);
             }
             if time_left(deadline).is_err() {
-                return Err(if run_limited { StartupError::DeadlineExpired } else { StartupError::NotReady(timeout) });
+                let error = if run_limited {
+                    StartupError::DeadlineExpired
+                } else {
+                    StartupError::NotReady(timeout)
+                };
+                return Err(match last_failure {
+                    Some(failure) => StartupError::ReadinessTimeout { source: Box::new(error), failure },
+                    None => error,
+                });
             }
-            if probe_ready_until(address, path, deadline) {
-                return Ok(());
+            match probe.check(deadline) {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(failure)) => last_failure = Some(failure),
+                None => continue,
             }
             thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
         }
@@ -153,16 +160,16 @@ impl ManagedTarget {
     pub fn restart(
         &mut self,
         config: &TargetConfig,
-        address: SocketAddr,
-        ready_path: &str,
+        port: u16,
+        probe: &ReadyProbe,
         ready_timeout: Duration,
     ) -> Result<(), StartupError> {
         let _ = self.stop();
         let generation = self.generation + 1;
 
-        *self = Self::start(config, address.port())?;
+        *self = Self::start(config, port)?;
         self.generation = generation;
-        self.wait_ready(address, ready_path, ready_timeout)?;
+        self.wait_ready(probe, ready_timeout)?;
 
         Ok(())
     }
@@ -186,44 +193,10 @@ fn exited_status(status: ExitStatus) -> ProcessStatus {
     ProcessStatus::Exited { code: status.code(), signal: status.signal() }
 }
 
-pub(crate) fn probe_ready_until(address: SocketAddr, path: &str, deadline: Instant) -> bool {
-    fn probe(address: SocketAddr, path: &str, deadline: Instant) -> std::io::Result<bool> {
-        let mut stream = TcpStream::connect_timeout(
-            &address, time_left(deadline)?.min(Duration::from_millis(100)),
-        )?;
-        let request = format!("GET {path} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n");
-        write_until(&mut stream, request.as_bytes(), deadline)?;
-        let mut response = Vec::new();
-        let mut buffer = [0u8; 256];
-        while !response.contains(&b'\n') && response.len() < 1024 {
-            stream.set_read_timeout(Some(time_left(deadline)?))?;
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => response.extend_from_slice(&buffer[..n]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(is_success_status_line(&response))
-    }
-    let deadline = deadline.min(Instant::now() + Duration::from_millis(500));
-    probe(address, path, deadline).unwrap_or(false)
-}
-
-fn is_success_status_line(response: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(response);
-    let mut parts = text.lines().next().unwrap_or("").split_whitespace();
-    let version = parts.next().unwrap_or("");
-    let code = parts.next().unwrap_or("");
-    version.starts_with("HTTP/")
-        && code.len() == 3
-        && code.starts_with('2')
-        && code.bytes().all(|b| b.is_ascii_digit())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{SocketAddr, TcpStream};
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::PathBuf;
 
@@ -265,7 +238,14 @@ mod tests {
                 );
                 env
             },
+            workdir_copy: None,
+            workdir_program_files: Vec::new(),
+            restart: crate::experiment::types::TargetRestart::EachRun,
         }
+    }
+
+    fn health(address: SocketAddr) -> ReadyProbe {
+        ReadyProbe::new(url::Url::parse(&format!("http://{address}/health")).unwrap(), false)
     }
 
     #[test]
@@ -275,7 +255,7 @@ mod tests {
         let mut target = ManagedTarget::start(&config, address.port()).unwrap();
         assert!(matches!(target.is_running(), ProcessStatus::Running));
 
-        let result = target.wait_ready(address, "/health", Duration::from_secs(10));
+        let result = target.wait_ready(&health(address), Duration::from_secs(10));
         assert!(result.is_ok(), "wait_ready failed: {:?}", result.err());
 
         target.stop().unwrap();
@@ -286,7 +266,7 @@ mod tests {
         let address = free_address();
         let config = make_config("corrected");
         let mut target = ManagedTarget::start(&config, address.port()).unwrap();
-        target.wait_ready(address, "/health", Duration::from_secs(10)).unwrap();
+        target.wait_ready(&health(address), Duration::from_secs(10)).unwrap();
 
         target.stop().unwrap();
         assert_eq!(target.pid(), None);
@@ -304,7 +284,7 @@ mod tests {
         let address = free_address();
         let config = make_config("corrected");
         let mut target = ManagedTarget::start(&config, address.port()).unwrap();
-        target.wait_ready(address, "/health", Duration::from_secs(10)).unwrap();
+        target.wait_ready(&health(address), Duration::from_secs(10)).unwrap();
         target.stop().unwrap();
 
         let stderr = target.stderr_tail();
@@ -322,7 +302,7 @@ mod tests {
         let mut config = make_config("corrected");
         config.command = vec!["python3".into(), "-c".into(), "raise SystemExit(3)".into()];
         let mut target = ManagedTarget::start(&config, address.port()).unwrap();
-        let result = target.wait_ready(address, "/health", Duration::from_secs(10));
+        let result = target.wait_ready(&health(address), Duration::from_secs(10));
         assert!(matches!(result, Err(StartupError::ExitedDuringStartup)), "{result:?}");
         assert_eq!(
             target.is_running(),
@@ -341,18 +321,13 @@ mod tests {
             coverage: None,
             cwd: None,
             env: Default::default(),
+
+            workdir_copy: None,
+            workdir_program_files: Vec::new(),
+
+            restart: crate::experiment::types::TargetRestart::EachRun,
         };
         let result = ManagedTarget::start(&config, 18083);
         assert!(result.is_err(), "expected startup error");
-    }
-
-    #[test]
-    fn test_success_status_line() {
-        assert!(is_success_status_line(b"HTTP/1.0 200 OK\r\n"));
-        assert!(is_success_status_line(b"HTTP/1.1 204 No Content\r\n"));
-        assert!(!is_success_status_line(b"HTTP/1.0 404 Not Found\r\nDate: 2026\r\n"));
-        assert!(!is_success_status_line(b"HTTP/1.0 503 Service Unavailable\r\n"));
-        assert!(!is_success_status_line(b"SSH-2.0-OpenSSH\r\n"));
-        assert!(!is_success_status_line(b""));
     }
 }

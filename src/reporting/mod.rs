@@ -277,6 +277,9 @@ fn print_case_diagnostics(evaluated: &EvaluatedCase, case: &CaseRecord, show_fai
         .zip(&case.step_results)
         .enumerate()
     {
+        if let Some(failure) = step.readiness_failure {
+            eprintln!("step {}: last readiness probe: {failure}", step.step_id);
+        }
         if crate::execution::diagnostic::expected_disconnect(evaluated, index) {
             continue;
         }
@@ -291,6 +294,7 @@ fn print_case_diagnostics(evaluated: &EvaluatedCase, case: &CaseRecord, show_fai
             }
             printed_interruption = true;
         } else if !printed_interruption
+            && !matches!(result.outcome, crate::execution::runner::StepOutcome::SkippedAfterRefusal { .. })
             && (result.outcome != crate::execution::runner::StepOutcome::Completed
                 || result
                     .observation

@@ -159,6 +159,7 @@ mod tests {
                 step_results: vec![StepResult {
                     step_id: "example".into(),
                     request_diagnostic: None,
+                    readiness_failure: None,
                     outcome: StepOutcome::TransportError {
                         error: "connection closed".into(),
                         transport_reason: Some(TransportReason::ConnectionClosed),
@@ -167,6 +168,7 @@ mod tests {
                     observation: None,
                     extracted_outputs: Default::default(),
                     sensitive_response: false,
+                    copies: Vec::new(),
                 }],
             },
             plan: ExecutedPlan::Baseline,
@@ -186,6 +188,7 @@ mod tests {
                     observed: None,
                     reason: None,
                     schema_location: None,
+                    element: None,
                 },
                 record_observation_on_pass: true,
             }]],

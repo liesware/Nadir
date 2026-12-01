@@ -155,6 +155,7 @@ pub fn replacement_text(value: &crate::experiment::types::ReplacementValue) -> O
         }
         ReplacementValue::JsonValue(value) => Some(short_value(value)),
         ReplacementValue::Absent => None,
+        ReplacementValue::Edited(edits) => Some(crate::mutation::edit::describe(edits)),
     }
 }
 

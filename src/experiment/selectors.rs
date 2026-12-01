@@ -15,6 +15,8 @@ pub enum ObservationSelector {
     Status,
     Header(String),
     Body(Vec<JsonPathSegment>),
+    Text,
+    Copies(Box<ObservationSelector>),
     Step { step_id: String, selector: Box<ObservationSelector> },
     ProcessExitCode,
     ProcessStdout,
@@ -26,16 +28,29 @@ pub enum ObservationSelector {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RequestSelector {
+    Body(Vec<JsonPathSegment>),
+    Path(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OutputSource {
+    Response(ObservationSelector),
+    Request(RequestSelector),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsonPathSegment {
     Key(String),
     Index(usize),
+    Each,
 }
 
 impl JsonPathSegment {
     pub fn as_key(&self) -> Option<&str> {
         match self {
             Self::Key(k) => Some(k),
-            Self::Index(_) => None,
+            Self::Index(_) | Self::Each => None,
         }
     }
 }
@@ -107,6 +122,8 @@ pub fn parse_input_selector(raw: &str) -> Result<InputSelector, String> {
 pub fn parse_observation_selector(raw: &str) -> Result<ObservationSelector, String> {
     if raw == "status" {
         Ok(ObservationSelector::Status)
+    } else if raw == "text" {
+        Ok(ObservationSelector::Text)
     } else if let Some(rest) = raw.strip_prefix("header.") {
         if rest.is_empty() {
             return Err("empty header name".into());
@@ -140,6 +157,21 @@ pub fn parse_observation_selector(raw: &str) -> Result<ObservationSelector, Stri
     }
 }
 
+pub fn parse_request_selector(raw: &str) -> Result<RequestSelector, String> {
+    if let Some(rest) = raw.strip_prefix("body.") {
+        Ok(RequestSelector::Body(parse_json_path(rest)?))
+    } else if let Some(name) = raw.strip_prefix("path.") {
+        if name.is_empty() || name.contains('.') {
+            return Err(format!("request.path takes one parameter name: 'request.{raw}'"));
+        }
+        Ok(RequestSelector::Path(name.to_string()))
+    } else if raw.starts_with("header.") {
+        Err("request headers cannot be outputs, so a header such as an API key is never copied into a printable value; use request.body.* or request.path.*".into())
+    } else {
+        Err(format!("unknown request selector: 'request.{raw}' (use request.body.* or request.path.*)"))
+    }
+}
+
 fn parse_json_path(raw: &str) -> Result<Vec<JsonPathSegment>, String> {
     let mut segments = Vec::new();
     for part in raw.split('.') {
@@ -156,13 +188,18 @@ fn parse_json_path(raw: &str) -> Result<Vec<JsonPathSegment>, String> {
             if index_str.is_empty() {
                 return Err(format!("empty index in path segment '{}'", part));
             }
-            let index: usize = index_str
-                .parse()
-                .map_err(|_| format!("invalid array index '{}' in '{}'", index_str, part))?;
+            let segment = match index_str {
+                "*" => JsonPathSegment::Each,
+                _ => JsonPathSegment::Index(
+                    index_str
+                        .parse()
+                        .map_err(|_| format!("invalid array index '{}' in '{}'", index_str, part))?,
+                ),
+            };
             if !key.is_empty() {
                 segments.push(JsonPathSegment::Key(key.to_string()));
             }
-            segments.push(JsonPathSegment::Index(index));
+            segments.push(segment);
         } else {
             segments.push(JsonPathSegment::Key(part.to_string()));
         }
@@ -182,24 +219,49 @@ pub fn parse_full_observation_selector(
         let keyword = parts
             .next()
             .ok_or_else(|| format!("invalid step reference: '{}'", raw))?;
-        if keyword != "response" {
+        if keyword != "response" && keyword != "responses[*]" {
             return Err(format!(
-                "expected 'response' after step id, got '{}' in '{}'",
+                "expected 'response' or 'responses[*]' after step id, got '{}' in '{}'",
                 keyword, raw
             ));
         }
         let selector_raw = parts
             .next()
-            .ok_or_else(|| format!("missing selector after steps.{}.response", step_id))?;
-        let selector = parse_observation_selector(selector_raw)?;
-        Ok((Some(step_id), selector))
-    } else if let Some(rest) = raw.strip_prefix("response.") {
-        let selector = parse_observation_selector(rest)?;
-        Ok((None, selector))
+            .ok_or_else(|| format!("missing selector after steps.{}.{keyword}", step_id))?;
+        Ok((Some(step_id), parse_local_observation_selector(&format!("{keyword}.{selector_raw}"))?))
     } else {
-        let selector = parse_observation_selector(raw)?;
-        Ok((None, selector))
+        Ok((None, parse_local_observation_selector(raw)?))
     }
+}
+
+pub fn parse_output_source(raw: &str) -> Result<OutputSource, String> {
+    match raw.strip_prefix("request.") {
+        Some(rest) => parse_request_selector(rest).map(OutputSource::Request),
+        None => parse_local_observation_selector(raw).map(OutputSource::Response),
+    }
+}
+
+impl OutputSource {
+    pub fn projects_list(&self) -> bool {
+        let path = match self {
+            Self::Response(ObservationSelector::Copies(_)) => return true,
+            Self::Response(ObservationSelector::Body(path) | ObservationSelector::ProcessStdoutJson(path))
+            | Self::Request(RequestSelector::Body(path)) => path,
+            _ => return false,
+        };
+        path.contains(&JsonPathSegment::Each)
+    }
+
+    pub fn reads_each_copy(&self) -> bool {
+        matches!(self, Self::Response(ObservationSelector::Copies(_)))
+    }
+}
+
+pub fn parse_local_observation_selector(raw: &str) -> Result<ObservationSelector, String> {
+    if let Some(rest) = raw.strip_prefix("responses[*].") {
+        return Ok(ObservationSelector::Copies(Box::new(parse_observation_selector(rest)?)));
+    }
+    parse_observation_selector(raw.strip_prefix("response.").unwrap_or(raw))
 }
 
 pub fn parse_reference(raw: &str) -> Option<Result<Reference, ReferenceParseError>> {
@@ -380,12 +442,18 @@ impl fmt::Display for ObservationSelector {
         match self {
             Self::Status => write!(f, "response.status"),
             Self::Header(name) => write!(f, "response.header.{}", name),
+            Self::Text => write!(f, "response.text"),
+            Self::Copies(selector) => {
+                let inner = selector.to_string();
+                write!(f, "responses[*].{}", inner.strip_prefix("response.").unwrap_or(&inner))
+            }
             Self::Body(path) => {
                 write!(f, "response.body")?;
                 for seg in path {
                     match seg {
                         JsonPathSegment::Key(k) => write!(f, ".{}", k)?,
                         JsonPathSegment::Index(idx) => write!(f, "[{}]", idx)?,
+                        JsonPathSegment::Each => write!(f, "[*]")?,
                     }
                 }
                 Ok(())
@@ -399,6 +467,7 @@ impl fmt::Display for ObservationSelector {
                     match seg {
                         JsonPathSegment::Key(k) => write!(f, ".{}", k)?,
                         JsonPathSegment::Index(idx) => write!(f, "[{}]", idx)?,
+                        JsonPathSegment::Each => write!(f, "[*]")?,
                     }
                 }
                 Ok(())
@@ -435,6 +504,33 @@ impl fmt::Display for Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_star_index_selects_every_element() {
+        assert_eq!(
+            parse_observation_selector("body.items[*].ciphertext").unwrap(),
+            ObservationSelector::Body(vec!["items".into(), JsonPathSegment::Each, "ciphertext".into()])
+        );
+        assert_eq!(
+            parse_request_selector("body.items[*].plaintext").unwrap(),
+            RequestSelector::Body(vec!["items".into(), JsonPathSegment::Each, "plaintext".into()])
+        );
+        assert_eq!(parse_observation_selector("body.items[*].ciphertext").unwrap().to_string(), "response.body.items[*].ciphertext");
+        assert!(parse_observation_selector("body.items[x]").is_err());
+    }
+
+    #[test]
+    fn request_selectors_read_the_body_and_path_but_never_headers() {
+        assert_eq!(
+            parse_request_selector("body.items[0].text").unwrap(),
+            RequestSelector::Body(vec!["items".into(), JsonPathSegment::Index(0), "text".into()])
+        );
+        assert_eq!(parse_request_selector("path.kid").unwrap(), RequestSelector::Path("kid".into()));
+        assert!(parse_request_selector("header.X-API-Key").unwrap_err().contains("request headers cannot be outputs"));
+        for invalid in ["path.", "path.a.b", "body.", "status"] {
+            assert!(parse_request_selector(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn test_parse_input_selector_body() {

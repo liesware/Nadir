@@ -97,6 +97,10 @@ pub struct RegressionPlan {
     pub experiment_sha256: String,
     #[serde(default)]
     pub openapi_fingerprints: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprints: Option<SourceFingerprints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_state: Option<SavedTargetState>,
     #[serde(default)]
     pub variant: Option<crate::mutation::RegressionVariant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,8 +120,19 @@ pub struct RegressionPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envfile: Option<EnvFileRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_flips: Option<BodyFlipsRef>,
+    #[serde(alias = "body_flips")]
+    pub body_case: Option<BodyCaseRef>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedTargetState {
+    pub case_version: u32,
+    pub fingerprints: std::collections::BTreeMap<String, String>,
+}
+
+/// SHA-256 by step ID and source path as declared in the experiment.
+pub type SourceFingerprints =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvFileRef {
@@ -154,10 +169,10 @@ pub struct MalformRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodyFlipsRef {
+pub struct BodyCaseRef {
     pub step_id: String,
-    pub count: usize,
-    pub repeat: usize,
+    #[serde(flatten)]
+    pub case: crate::mutation::body::BodyCase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +189,16 @@ pub struct StepResultRecord {
     pub transport_phase: Option<crate::adapters::http::transport::FailurePhase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_diagnostic: Option<crate::adapters::cli::ProcessDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_failure: Option<crate::adapters::http::transport::ReadinessFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<CopyRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopyRecord {
+    pub outcome: String,
+    pub status: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,7 +306,9 @@ impl CaseRecord {
     pub(crate) const ENVAR_VERSION: u32 = 6;
     pub(crate) const LEGACY_ENVFILE_VERSION: u32 = 7;
     pub(crate) const ENVFILE_VERSION: u32 = 8;
-    pub(crate) const BODY_FLIPS_VERSION: u32 = 9;
+    pub(crate) const LEGACY_BODY_CASE_VERSION: u32 = 9;
+    pub(crate) const SOURCE_FINGERPRINTS_VERSION: u32 = 10;
+    pub(crate) const TARGET_STATE_VERSION: u32 = 11;
 }
 
 #[cfg(test)]

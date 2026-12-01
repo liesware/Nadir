@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::cli::envbreak;
-use crate::artifacts::{FindingRecord, ReplayPlan, SavedCase, SavedExample};
+use crate::artifacts::{FindingRecord, ReplayPlan, SavedCase, SavedExample, SourceFingerprints};
 use crate::config::ResolvedExperiment;
 use crate::evaluation::case::{EvaluatedCase, ExecutedPlan};
 use crate::execution::runner::{CaseResult, WorkflowRunner};
@@ -52,11 +52,21 @@ pub(crate) enum ReplayContract {
 pub(crate) struct PreparedReplay<'a> {
     pending: PendingCase<'a>,
     contract: ReplayContract,
+    mutation_sources_unverified: bool,
+    target_state_unverified: bool,
 }
 
 impl PreparedReplay<'_> {
     pub(crate) fn envfile_base_unverified(&self) -> bool {
         matches!(self.pending, PendingCase::EnvFile { legacy: true, .. })
+    }
+
+    pub(crate) fn mutation_sources_unverified(&self) -> bool {
+        self.mutation_sources_unverified
+    }
+
+    pub(crate) fn target_state_unverified(&self) -> bool {
+        self.target_state_unverified
     }
 }
 
@@ -78,9 +88,9 @@ enum PendingCase<'a> {
         step_id: String,
         malformation: crate::adapters::http_raw::Malformation,
     },
-    BodyFlips {
+    BodyCase {
         case: crate::mutation::fuzz::FuzzCase,
-        reference: crate::artifacts::BodyFlipsRef,
+        reference: crate::artifacts::BodyCaseRef,
     },
     Envar {
         reference: crate::artifacts::EnvarRef,
@@ -100,6 +110,8 @@ pub(crate) fn prepare_replay<'a>(
         version,
         experiment_sha256,
         openapi_fingerprints,
+        source_fingerprints,
+        target_state,
         case,
     } = storage::load_case_record(record_path)?
         .into_replay_plan()
@@ -109,6 +121,20 @@ pub(crate) fn prepare_replay<'a>(
             "experiment YAML differs from the saved regression plan".into(),
         ));
     }
+    let target_state_unverified = match (&target_state, &configuration.target_state) {
+        (Some(saved), Some(current)) => {
+            for file in saved.keys().chain(current.keys()) {
+                if saved.get(file) != current.get(file) {
+                    return Err(ReplayError::InputError(format!(
+                        "target state fingerprint for '{file}' differs from the saved case"
+                    )));
+                }
+            }
+            false
+        }
+        (Some(_), None) => return Err(ReplayError::InputError("saved target state requires target.workdir".into())),
+        (None, current) => current.as_ref().is_some_and(|files| !files.is_empty()),
+    };
     let contract = if version == 1 {
         ReplayContract::Legacy
     } else {
@@ -130,6 +156,24 @@ pub(crate) fn prepare_replay<'a>(
         } else {
             ReplayContract::Changed(changed)
         }
+    };
+    let mutation_sources_unverified = match (&case, &source_fingerprints) {
+        (SavedCase::BodyCase(reference), Some(saved)) => {
+            verify_sources(saved, &configuration.mutation_sources.body(&reference.step_id))?;
+            if configuration.experiment.steps.iter().any(|step| {
+                step.id == reference.step_id && step.protocol == crate::experiment::types::ProtocolKind::Http
+            }) {
+                require_original_contract(&contract)?;
+            }
+            false
+        }
+        (SavedCase::Fuzz(_), Some(saved)) => {
+            verify_sources(saved, &configuration.mutation_sources.fuzz)?;
+            require_original_contract(&contract)?;
+            false
+        }
+        (SavedCase::BodyCase(_) | SavedCase::Fuzz(_), None) => true,
+        _ => false,
     };
     let pending = match case {
         SavedCase::Envar(reference) => {
@@ -172,16 +216,16 @@ pub(crate) fn prepare_replay<'a>(
             }
             PendingCase::EnvFile { declaration, legacy: base.is_none() }
         }
-        SavedCase::BodyFlips(reference) => {
+        SavedCase::BodyCase(reference) => {
             let case = runner.experiment().steps.iter()
                 .find(|step| step.id == reference.step_id)
-                .and_then(|step| crate::mutation::fuzz::body_sweep_case(step, reference.count, reference.repeat))
+                .and_then(|step| crate::mutation::fuzz::body_case(step, reference.case))
                 .ok_or_else(|| ReplayError::InputError(format!(
                     "step '{}' no longer runs body {}",
                     reference.step_id,
-                    crate::mutation::text::sweep_case_name(reference.count, reference.repeat)
+                    reference.case.name()
                 )))?;
-            PendingCase::BodyFlips { case, reference }
+            PendingCase::BodyCase { case, reference }
         }
         SavedCase::Malform(reference) => {
             let malformation = crate::adapters::http_raw::Malformation::from_name(&reference.name)
@@ -310,14 +354,37 @@ pub(crate) fn prepare_replay<'a>(
         }
         SavedCase::Baseline => PendingCase::Baseline,
     };
-    Ok(PreparedReplay { pending, contract })
+    Ok(PreparedReplay { pending, contract, mutation_sources_unverified, target_state_unverified })
+}
+
+fn verify_sources(saved: &SourceFingerprints, current: &SourceFingerprints) -> Result<(), ReplayError> {
+    for (recorded, other) in [(saved, current), (current, saved)] {
+        for (step, files) in recorded {
+            let other_files = other.get(step);
+            for (path, sha256) in files {
+                if other_files.and_then(|files| files.get(path)) != Some(sha256) {
+                    return Err(ReplayError::InputError(format!(
+                        "source fingerprint for '{path}' in step '{step}' differs from the saved case"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_original_contract(contract: &ReplayContract) -> Result<(), ReplayError> {
+    if let ReplayContract::Changed(paths) = contract {
+        return Err(ReplayError::ChangedContract(paths.iter().map(PathBuf::from).collect()));
+    }
+    Ok(())
 }
 
 pub(crate) fn execute_replay(
     prepared: PreparedReplay<'_>,
     runner: &mut WorkflowRunner,
 ) -> Result<RegressionReplay, ReplayError> {
-    let PreparedReplay { pending, contract } = prepared;
+    let PreparedReplay { pending, contract, .. } = prepared;
     let (execution, replayed_plan) = match pending {
         PendingCase::Variant { variant, value } => {
             let execution =
@@ -386,10 +453,9 @@ pub(crate) fn execute_replay(
             let execution = runner.execute_malform(&step_id, malformation)?;
             (execution, ExecutedPlan::Malform { step_id, malformation })
         }
-        PendingCase::BodyFlips { case, reference } => {
+        PendingCase::BodyCase { case, reference } => {
             let execution = runner.execute_fuzz_case(&case)?;
-            let crate::artifacts::BodyFlipsRef { step_id, count, repeat } = reference;
-            (execution, ExecutedPlan::BodyFlips { step_id, count, repeat })
+            (execution, ExecutedPlan::BodyCase { step_id: reference.step_id, case: reference.case })
         }
         PendingCase::Baseline => (runner.execute_baseline()?, ExecutedPlan::Baseline),
     };
@@ -492,6 +558,8 @@ paths:
             step_results: vec![],
             coverage_snapshot_sha256: None,
             regression_plan: Some(RegressionPlan {
+                source_fingerprints: None,
+                target_state: None,
                 experiment_sha256: configuration.sha256.clone(),
                 openapi_fingerprints: configuration.openapi_fingerprints.clone(),
                 variant: None,
@@ -503,7 +571,7 @@ paths:
                 malform: None,
                 envar: None,
                 envfile: None,
-                body_flips: None,
+                body_case: None,
             }),
             process_exit: None,
             changes: Vec::new(),

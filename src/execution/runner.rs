@@ -10,12 +10,11 @@ use crate::adapters::http::transport::{FailurePhase, TransportReason};
 use crate::adapters::{AdapterExecution, Inspection, StepProtocol, StepInput};
 use crate::inspect::{RequestInspector, RequestTemplate};
 use crate::evaluation::schema_validator::SchemaValidatorCache;
-use crate::experiment::selectors::Reference;
+use crate::experiment::selectors::{OutputSource, Reference};
 use crate::experiment::types::{
     ProtocolKind, Binding, BindingValue, CompositePart, ExampleAction, ExampleCase, Experiment, JsonExample, ReplacementValue, Step,
 };
 use crate::observation::StepObservation;
-use crate::target::ProcessMonitor;
 
 struct CaseContext<'a> {
     case_id: String,
@@ -23,7 +22,7 @@ struct CaseContext<'a> {
 }
 
 struct RuntimeInputs {
-    environment: HashMap<String, String>,
+    environment: HashMap<String, Result<String, std::env::VarError>>,
     target_port: Option<u16>,
 }
 
@@ -42,6 +41,28 @@ pub struct CaseResult {
     pub requests_sent: u32,
 }
 
+impl CaseResult {
+    pub(crate) fn last_observed_step(&self) -> Option<&str> {
+        self.step_results.iter().rfind(|step| {
+            step.observation.as_ref().and_then(StepObservation::as_http).is_some()
+        }).or_else(|| self.step_results.last()).map(|step| step.step_id.as_str())
+    }
+}
+
+pub(crate) struct CaseLocation {
+    pub case_id: String,
+    pub step_id: String,
+}
+
+impl CaseLocation {
+    pub(crate) fn process_exit(&self, exit: &crate::target::launch::TargetExit) -> crate::artifacts::ProcessExitDiagnostic {
+        crate::artifacts::ProcessExitDiagnostic {
+            step_id: self.step_id.clone(),
+            exit_code: exit.code,
+            signal: exit.signal,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExecutionTotals {
     pub cases_executed: u64,
@@ -54,8 +75,31 @@ pub struct StepResult {
     pub outcome: StepOutcome,
     pub observation: Option<StepObservation>,
     pub request_diagnostic: Option<crate::execution::diagnostic::RequestDiagnostic>,
+    pub readiness_failure: Option<crate::adapters::http::transport::ReadinessFailure>,
     pub extracted_outputs: HashMap<String, Value>,
     pub sensitive_response: bool,
+    pub copies: Vec<CopyResult>,
+}
+
+impl StepResult {
+    fn without_response(step: &Step, outcome: StepOutcome) -> Self {
+        Self {
+            step_id: step.id.clone(),
+            outcome,
+            observation: None,
+            request_diagnostic: None,
+            readiness_failure: None,
+            extracted_outputs: HashMap::new(),
+            sensitive_response: false,
+            copies: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyResult {
+    pub outcome: StepOutcome,
+    pub observation: Option<StepObservation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +107,8 @@ pub enum StepOutcome {
     DeadlineExpired,
     Completed,
     Skipped { reason: String },
+    SkippedPendingRefusal { reason: String, producer_id: String },
+    SkippedAfterRefusal { reason: String },
     TransportError {
         error: String,
         transport_reason: Option<TransportReason>,
@@ -86,6 +132,8 @@ pub enum RunError {
     Infrastructure(String),
     #[error("stopped by the user")]
     StoppedByUser,
+    #[error("the target did not restart for the next case")]
+    TargetRestart,
 }
 
 pub struct WorkflowRunner {
@@ -96,7 +144,10 @@ pub struct WorkflowRunner {
     runtime: RuntimeInputs,
     hidden_values: Vec<String>,
     short_hidden: Vec<String>,
-    monitor: Option<Box<dyn ProcessMonitor>>,
+    target: Option<crate::target::launch::TargetSession>,
+    target_failure: Option<String>,
+    pub(crate) last_case: Option<CaseLocation>,
+    pub(crate) exits_between_cases: Vec<(String, crate::artifacts::ProcessExitDiagnostic)>,
     pub(crate) schema_cache: Arc<SchemaValidatorCache>,
     inspector: Option<Box<dyn RequestInspector>>,
 }
@@ -120,6 +171,8 @@ pub enum PrepareError {
     Environment { step_id: String, name: String },
     #[error("step '{step_id}': cannot determine the port for ${{target.port}}")]
     TargetPort { step_id: String },
+    #[error("{source} (concurrent copy {copy})")]
+    ConcurrentCopy { copy: usize, source: Box<PrepareError> },
 }
 
 impl WorkflowRunner {
@@ -157,9 +210,11 @@ impl WorkflowRunner {
         if experiment.protocols.http.is_some() || uses_http {
             let http = HttpStepProtocol::prepare(&experiment, contracts.clone())?;
             target_port = http.target_port();
-            let raw = crate::adapters::http_raw::HttpRawStepProtocol::prepare(&experiment, contracts)?;
             protocols.insert(ProtocolKind::Http, Box::new(http));
-            protocols.insert(ProtocolKind::HttpRaw, Box::new(raw));
+            if experiment.steps.iter().any(|step| step.protocol == ProtocolKind::HttpRaw) {
+                let raw = crate::adapters::http_raw::HttpRawStepProtocol::prepare(&experiment, contracts)?;
+                protocols.insert(ProtocolKind::HttpRaw, Box::new(raw));
+            }
         }
         if experiment.protocols.cli.is_some()
             || experiment.steps.iter().any(|step| step.protocol == ProtocolKind::Cli)
@@ -191,42 +246,44 @@ impl WorkflowRunner {
         schema_cache: Arc<SchemaValidatorCache>,
     ) -> Result<Self, PrepareError> {
         let environment: HashMap<_, _> = std::env::vars_os().collect();
-        let runtime =
-            RuntimeInputs::prepare(&experiment, target_port, |name| {
-                let value = environment
-                    .get(std::ffi::OsStr::new(name))
-                    .ok_or(std::env::VarError::NotPresent)?;
-                value
-                    .to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| std::env::VarError::NotUnicode(value.clone()))
-            })?;
+        let read_env = |name: &str| {
+            let value = environment
+                .get(std::ffi::OsStr::new(name))
+                .ok_or(std::env::VarError::NotPresent)?;
+            value.to_str().map(str::to_owned)
+                .ok_or_else(|| std::env::VarError::NotUnicode(value.clone()))
+        };
+        let runtime = RuntimeInputs::prepare(&experiment, target_port, read_env)?;
         let references = experiment.env_references();
         let (mut hidden_values, mut short_hidden) = (Vec::new(), Vec::new());
         for name in &experiment.hidden {
-            let cli_value = experiment
+            let cli_values = experiment
                 .steps
                 .iter()
                 .filter_map(|step| step.env_config.as_ref()?.get(name))
-                .find(|value| !value.contains("${"))
-                .cloned();
-            let value = runtime.environment.get(name).cloned().or(cli_value).or_else(|| {
-                let set = environment
-                    .get(std::ffi::OsStr::new(name))
-                    .and_then(|value| value.to_str())
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned);
-                set.or_else(|| references.iter().find(|(known, _)| known == name)?.1.clone())
-            });
-            match value {
-                Some(value) if value.chars().count() >= crate::inspect::MIN_HIDDEN_LEN => hidden_values.push(value),
-                _ => short_hidden.push(name.clone()),
+                .filter(|value| !value.contains("${"))
+                .map(String::as_str);
+            let raw = read_env(name);
+            let reference_values = references.iter().filter(|(known, _)| known == name)
+                .filter_map(|(_, fallback)| environment_value(raw.as_deref(), fallback.as_deref()));
+            let mut found = false;
+            let mut short = false;
+            for value in cli_values.chain(reference_values) {
+                found = true;
+                if value.chars().count() < crate::inspect::MIN_HIDDEN_LEN {
+                    short = true;
+                } else if !hidden_values.iter().any(|known| known == value) {
+                    hidden_values.push(value.to_owned());
+                }
+            }
+            if !found || short {
+                short_hidden.push(name.clone());
             }
         }
         for step in &experiment.steps {
-            if let Some(Reference::Env { name, .. }) = step.auth.as_ref().map(|auth| &auth.bearer) {
+            if let Some(Reference::Env { name, default }) = step.auth.as_ref().map(|auth| &auth.bearer) {
                 if !protocols.get(&step.protocol).is_some_and(|adapter| {
-                    runtime.environment.get(name).is_some_and(|value| adapter.accepts_authorization(value))
+                    runtime.env_value(name, default.as_deref()).is_some_and(|value| adapter.accepts_authorization(value))
                 }) {
                     return Err(PrepareError::Environment { step_id: step.id.clone(), name: name.clone() });
                 }
@@ -240,7 +297,10 @@ impl WorkflowRunner {
             runtime,
             hidden_values,
             short_hidden,
-            monitor: None,
+            target: None,
+            target_failure: None,
+            last_case: None,
+            exits_between_cases: Vec::new(),
             schema_cache,
             inspector: None,
         })
@@ -280,12 +340,24 @@ impl WorkflowRunner {
             .collect()
     }
 
-    pub fn set_monitor(&mut self, monitor: Option<Box<dyn ProcessMonitor>>) {
-        self.monitor = monitor;
+    pub(crate) fn set_target(&mut self, target: crate::target::launch::TargetSession) {
+        self.target = Some(target);
+    }
+
+    pub(crate) fn take_target(&mut self) -> Option<crate::target::launch::TargetSession> {
+        self.target.take()
+    }
+
+    pub(crate) fn target_failure(&self) -> Option<&str> {
+        self.target_failure.as_deref()
+    }
+
+    pub(crate) fn restarts_target_each_case(&self) -> bool {
+        self.target.as_ref().is_some_and(crate::target::launch::TargetSession::restarts_each_case)
     }
 
     pub(crate) fn process_status(&mut self) -> Option<crate::target::ProcessStatus> {
-        self.monitor.as_mut().map(|monitor| monitor.status())
+        self.target.as_mut().and_then(crate::target::launch::TargetSession::status)
     }
 
     pub(crate) fn baseline_value(&self, step: &Step, selector: &str) -> Option<ReplacementValue> {
@@ -434,43 +506,53 @@ impl WorkflowRunner {
             case_id: Uuid::new_v4().to_string(),
             runtime: &self.runtime,
         };
-        let variant_step = step_id;
+        if let Some(target) = self.target.as_mut() {
+            let (exit, restarted) = target.before_case(self.deadline);
+            if let (Some(exit), Some(location)) = (exit, &self.last_case) {
+                self.exits_between_cases.push((location.case_id.clone(), location.process_exit(&exit)));
+            }
+            if let Err(error) = restarted {
+                self.target_failure = Some(error.to_string());
+                return Err(RunError::TargetRestart);
+            }
+        }
+        let experiment = Arc::clone(&self.experiment);
+        let changes = CaseChanges { variant_step: step_id, replacements, json_example, breakage };
         let mut requests_sent = 0u32;
         let mut stopped_by_user = false;
         let mut step_results = Vec::new();
         let mut step_outputs = StepOutputs::new();
+        let mut resume_at = 0;
 
-        for step in &self.experiment.steps {
-            if self.deadline.expired() {
-                step_results.push(StepResult {
-                    step_id: step.id.clone(),
-                    outcome: StepOutcome::DeadlineExpired,
-                    observation: None,
-                    request_diagnostic: None,
-                    extracted_outputs: HashMap::new(),
-                    sensitive_response: false,
-                });
-                break;
-            }
-            if let Some(reason) = check_dependencies(step, &step_outputs) {
-                step_results.push(StepResult {
-                    step_id: step.id.clone(),
-                    outcome: StepOutcome::Skipped { reason },
-                    observation: None,
-                    request_diagnostic: None,
-                    extracted_outputs: HashMap::new(),
-                    sensitive_response: false,
-                });
+        for (index, step) in experiment.steps.iter().enumerate() {
+            if index < resume_at {
                 continue;
             }
-
+            if self.deadline.expired() {
+                step_results.push(StepResult::without_response(step, StepOutcome::DeadlineExpired));
+                break;
+            }
+            if step.concurrency.is_some() {
+                let batch = concurrent_batch(&experiment.steps[index..]);
+                resume_at = index + batch.len();
+                let sent = execute_batch(
+                    BatchRun { protocols: &mut self.protocols, totals: &mut self.totals, experiment: &experiment, deadline: self.deadline },
+                    batch,
+                    &ctx,
+                    &changes,
+                    &mut step_results,
+                    &mut step_outputs,
+                )?;
+                requests_sent = requests_sent.saturating_add(sent);
+                continue;
+            }
+            if let Some(missing) = check_dependencies(step, &[], &step_outputs) {
+                step_results.push(skipped_result(&experiment, &step_results, step, &missing));
+                continue;
+            }
             let adapter = self.protocols.get_mut(&step.protocol).ok_or_else(|| {
                 RunError::Infrastructure(format!("adapter unavailable for step '{}'", step.id))
             })?;
-            let selected = variant_step.is_none_or(|id| id == step.id);
-            let step_replacements = if selected { replacements } else { &[] };
-            let step_example = if selected { json_example } else { None };
-            let step_breakage = if selected { breakage } else { None };
             let inspection = match (&step.debug, self.inspector.as_deref_mut()) {
                 (Some(_), Some(inspector)) => Some(Inspection {
                     inspector,
@@ -478,12 +560,7 @@ impl WorkflowRunner {
                 }),
                 _ => None,
             };
-            let changes = StepChanges {
-                replacements: step_replacements,
-                json_example: step_example,
-                breakage: step_breakage,
-            };
-            let execution = match execute_step(step, adapter.as_mut(), &ctx, changes, &step_outputs, inspection, self.deadline) {
+            let (execution, sensitive_response) = match execute_step(step, adapter.as_mut(), &ctx, &changes, &step_outputs, inspection, self.deadline) {
                 Ok(execution) => execution,
                 Err(RunError::StoppedByUser) => {
                     stopped_by_user = true;
@@ -495,41 +572,25 @@ impl WorkflowRunner {
             self.totals.requests_sent += u64::from(execution.requests_sent);
             match execution.result {
                 Ok(observation) => {
-                    let outputs = extract_step_outputs(step, &observation);
-                    let sensitive_response = uses_sensitive_binding(step, &step_outputs);
-                    let published = step
-                        .outputs
-                        .iter()
-                        .filter_map(|declaration| {
-                            let value = outputs.get(&declaration.name)?.clone();
-                            Some((
-                                declaration.name.clone(),
-                                PublishedOutput {
-                                    value,
-                                    sensitive: declaration.secret || sensitive_response,
-                                },
-                            ))
-                        })
-                        .collect();
-                    step_outputs.insert(step.id.clone(), published);
+                    let outputs = extract_step_outputs(step, &observation, execution.sent.as_ref());
+                    step_outputs.insert(step.id.clone(), published_outputs(step, &outputs, sensitive_response));
                     step_results.push(StepResult {
                         step_id: step.id.clone(),
                         outcome: StepOutcome::Completed,
                         observation: Some(observation),
                         request_diagnostic: execution.request_diagnostic,
+                        readiness_failure: execution.readiness_failure,
                         extracted_outputs: outputs,
                         sensitive_response,
+                        copies: Vec::new(),
                     });
                 }
                 Err(outcome) => {
                     let interrupted = outcome == StepOutcome::DeadlineExpired;
                     step_results.push(StepResult {
-                        step_id: step.id.clone(),
-                        outcome,
-                        observation: None,
                         request_diagnostic: execution.request_diagnostic,
-                        extracted_outputs: HashMap::new(),
-                        sensitive_response: false,
+                        readiness_failure: execution.readiness_failure,
+                        ..StepResult::without_response(step, outcome)
                     });
                     if interrupted {
                         break;
@@ -541,27 +602,33 @@ impl WorkflowRunner {
         if !stopped_by_user || requests_sent != 0 {
             self.totals.cases_executed += 1;
         }
-        Ok(CaseResult {
+        let result = CaseResult {
             case_id: ctx.case_id,
             step_results,
             was_executed: !stopped_by_user,
             requests_sent,
-        })
+        };
+        if requests_sent != 0 && self.target.is_some() {
+            self.last_case = result.last_observed_step().map(|step| CaseLocation {
+                case_id: result.case_id.clone(),
+                step_id: step.to_owned(),
+            });
+        }
+        Ok(result)
     }
+
 }
 
-fn uses_sensitive_binding(step: &Step, step_outputs: &StepOutputs) -> bool {
-    step
-        .bindings
-        .iter()
-        .flat_map(|binding| extract_references(&binding.value))
+fn uses_sensitive_binding(step: &Step, overrides: &[Binding], step_outputs: &StepOutputs) -> bool {
+    step.effective_bindings(overrides)
+        .flat_map(|binding| binding.value.references())
         .any(|reference| match reference {
             Reference::StepOutput {
                 step_id,
                 output_name,
             } => step_outputs
-                .get(&step_id)
-                .and_then(|outputs| outputs.get(&output_name))
+                .get(step_id)
+                .and_then(|outputs| outputs.get(output_name))
                 .is_some_and(|output| output.sensitive),
             _ => false,
         })
@@ -576,50 +643,276 @@ fn inspection_secrets(hidden: &[String], step_outputs: &StepOutputs) -> Vec<Stri
     hidden.iter().cloned().chain(outputs).collect()
 }
 
+fn concurrent_batch(steps: &[Step]) -> &[Step] {
+    let group = steps.first().and_then(|step| step.concurrency.as_ref()?.group.as_ref());
+    let length = match group {
+        Some(group) => steps
+            .iter()
+            .take_while(|step| step.concurrency.as_ref().and_then(|concurrency| concurrency.group.as_ref()) == Some(group))
+            .count(),
+        None => 1,
+    };
+    &steps[..length]
+}
+
+struct ResolvedInputs {
+    bindings: Vec<Binding>,
+    authorization: Option<Value>,
+    sensitive_response: bool,
+}
+
+#[derive(Default)]
+struct MemberExecutions {
+    executions: Vec<AdapterExecution>,
+    sensitive_response: bool,
+}
+
+struct PreparedCopy<'s> {
+    position: usize,
+    step: &'s Step,
+    inputs: Result<ResolvedInputs, String>,
+}
+
+struct BatchRun<'r> {
+    protocols: &'r mut HashMap<ProtocolKind, Box<dyn StepProtocol>>,
+    totals: &'r mut ExecutionTotals,
+    experiment: &'r Experiment,
+    deadline: super::deadline::Deadline,
+}
+
+fn execute_batch(
+    run: BatchRun<'_>,
+    batch: &[Step],
+    ctx: &CaseContext<'_>,
+    changes: &CaseChanges<'_>,
+    step_results: &mut Vec<StepResult>,
+    step_outputs: &mut StepOutputs,
+) -> Result<u32, RunError> {
+    let adapter = run.protocols.get_mut(&batch[0].protocol).ok_or_else(|| {
+        RunError::Infrastructure(format!("adapter unavailable for step '{}'", batch[0].id))
+    })?;
+    let together = execute_together(batch, adapter.as_mut(), ctx, changes, step_outputs, run.deadline)?;
+    let mut requests_sent = 0u32;
+    for (member, executions) in batch.iter().zip(together) {
+        let executions = match executions {
+            Ok(executions) => executions,
+            Err(missing) => {
+                step_results.push(skipped_result(run.experiment, step_results, member, &missing));
+                continue;
+            }
+        };
+        let sent: u32 = executions.executions.iter().map(|execution| execution.requests_sent).sum();
+        requests_sent = requests_sent.saturating_add(sent);
+        run.totals.requests_sent += u64::from(sent);
+        let result = copies_result(member, executions).ok_or_else(|| {
+            RunError::Infrastructure(format!("step '{}': no copy was prepared", member.id))
+        })?;
+        step_outputs.insert(member.id.clone(), published_outputs(member, &result.extracted_outputs, result.sensitive_response));
+        step_results.push(result);
+    }
+    Ok(requests_sent)
+}
+
+struct CaseChanges<'a> {
+    variant_step: Option<&'a str>,
+    replacements: &'a [(String, ReplacementValue)],
+    json_example: Option<&'a JsonExample>,
+    breakage: Option<crate::adapters::Breakage<'a>>,
+}
+
 struct StepChanges<'a> {
     replacements: &'a [(String, ReplacementValue)],
     json_example: Option<&'a JsonExample>,
     breakage: Option<crate::adapters::Breakage<'a>>,
 }
 
+impl<'a> CaseChanges<'a> {
+    fn for_step(&self, step: &Step) -> StepChanges<'a> {
+        match self.variant_step.is_none_or(|id| id == step.id) {
+            true => StepChanges { replacements: self.replacements, json_example: self.json_example, breakage: self.breakage },
+            false => StepChanges { replacements: &[], json_example: None, breakage: None },
+        }
+    }
+}
+
+fn execute_together<'s>(
+    batch: &'s [Step],
+    adapter: &mut dyn StepProtocol,
+    ctx: &CaseContext<'_>,
+    changes: &CaseChanges<'_>,
+    step_outputs: &StepOutputs,
+    deadline: super::deadline::Deadline,
+) -> Result<Vec<Result<MemberExecutions, MissingOutput<'s>>>, RunError> {
+    let mut copies: Vec<PreparedCopy<'_>> = Vec::new();
+    let mut members = Vec::new();
+    for (position, member) in batch.iter().enumerate() {
+        let mut overrides = member.copy_overrides();
+        let shared_missing = overrides.next()
+            .and_then(|copy| check_dependencies(member, copy, step_outputs))
+            .filter(|missing| overrides.all(|copy| {
+                check_dependencies(member, copy, step_outputs).as_ref() == Some(missing)
+            }));
+        if let Some(missing) = shared_missing {
+            members.push(Err(missing));
+            continue;
+        }
+        members.push(Ok(MemberExecutions::default()));
+        for copy in member.copy_overrides() {
+            copies.push(PreparedCopy { position, step: member, inputs: resolve_inputs(member, copy, ctx, step_outputs) });
+        }
+    }
+    let mut ready = Vec::new();
+    let mut failed = Vec::new();
+    for (index, copy) in copies.iter().enumerate() {
+        match &copy.inputs {
+            Ok(inputs) => ready.push((index, copy.position, copy.step, inputs)),
+            Err(error) => failed.push((index, copy.position, AdapterExecution::input_error(error.clone()))),
+        }
+    }
+    let items = ready
+        .iter()
+        .map(|(_, _, member, inputs)| {
+            let changes = changes.for_step(member);
+            (*member, StepInput {
+                deadline,
+                bindings: &inputs.bindings,
+                authorization: inputs.authorization.clone(),
+                replacements: changes.replacements,
+                json_example: changes.json_example,
+                inspection: None,
+                breakage: changes.breakage,
+            })
+        })
+        .collect();
+    let executions = adapter.execute_together(items)?;
+    let mut by_index: Vec<_> = ready
+        .iter()
+        .map(|(index, position, _, inputs)| (*index, *position, inputs.sensitive_response))
+        .zip(executions)
+        .map(|((index, position, sensitive), execution)| (index, position, sensitive, execution))
+        .chain(failed.into_iter().map(|(index, position, execution)| (index, position, false, execution)))
+        .collect();
+    by_index.sort_by_key(|(index, ..)| *index);
+    for (_, position, sensitive, execution) in by_index {
+        if let Ok(member) = &mut members[position] {
+            member.sensitive_response |= sensitive;
+            member.executions.push(execution);
+        }
+    }
+    Ok(members)
+}
+
+fn copies_result(step: &Step, member: MemberExecutions) -> Option<StepResult> {
+    let mut executions = member.executions.into_iter();
+    let first = executions.next()?;
+    let to_copy = |result: Result<StepObservation, StepOutcome>| match result {
+        Ok(observation) => CopyResult { outcome: StepOutcome::Completed, observation: Some(observation) },
+        Err(outcome) => CopyResult { outcome, observation: None },
+    };
+    let head = to_copy(first.result);
+    let mut copies = vec![head.clone()];
+    copies.extend(executions.map(|execution| to_copy(execution.result)));
+    let extracted_outputs = match (copies.len(), &head.observation) {
+        (1, Some(observation)) => extract_step_outputs(step, observation, first.sent.as_ref()),
+        _ => extract_copy_outputs(step, &copies),
+    };
+    Some(StepResult {
+        step_id: step.id.clone(),
+        outcome: head.outcome,
+        observation: head.observation,
+        request_diagnostic: first.request_diagnostic,
+        readiness_failure: None,
+        extracted_outputs,
+        sensitive_response: member.sensitive_response,
+        copies: if copies.len() > 1 { copies } else { Vec::new() },
+    })
+}
+
+fn extract_copy_outputs(step: &Step, copies: &[CopyResult]) -> HashMap<String, Value> {
+    step.outputs
+        .iter()
+        .filter_map(|output| {
+            let OutputSource::Response(crate::experiment::selectors::ObservationSelector::Copies(inner)) = &output.from else {
+                return None;
+            };
+            let values = copies
+                .iter()
+                .filter_map(|copy| copy.observation.as_ref())
+                .filter(|observation| {
+                    output.when_status.as_ref().is_none_or(|statuses| observation.http_status().is_some_and(|status| statuses.contains(&status)))
+                })
+                .map(|observation| match observation.select(inner) {
+                    crate::observation::SelectedValue::Present(value) => value,
+                    _ => Value::Null,
+                })
+                .collect();
+            Some((output.name.clone(), Value::Array(values)))
+        })
+        .collect()
+}
+
 fn execute_step(
     step: &Step,
     adapter: &mut dyn StepProtocol,
     ctx: &CaseContext<'_>,
-    changes: StepChanges<'_>,
+    changes: &CaseChanges<'_>,
     step_outputs: &StepOutputs,
     inspection: Option<Inspection<'_>>,
     deadline: super::deadline::Deadline,
-) -> Result<AdapterExecution, RunError> {
-    let bindings = match resolve_runtime_bindings(&step.bindings, ctx, step_outputs) {
-        Ok(bindings) => bindings,
-        Err(error) => return Ok(AdapterExecution::input_error(error)),
+) -> Result<(AdapterExecution, bool), RunError> {
+    let inputs = match resolve_inputs(step, &[], ctx, step_outputs) {
+        Ok(inputs) => inputs,
+        Err(error) => return Ok((AdapterExecution::input_error(error), false)),
     };
-    let authorization = step.auth.as_ref()
-        .map(|auth| resolve_reference(&auth.bearer, ctx, step_outputs))
-        .transpose();
-    let authorization = match authorization {
-        Ok(value) => value,
-        Err(error) => return Ok(AdapterExecution::input_error(error)),
-    };
-    adapter.execute(step, StepInput {
+    let changes = changes.for_step(step);
+    let execution = adapter.execute(step, StepInput {
         deadline,
-        bindings: &bindings,
-        authorization,
+        bindings: &inputs.bindings,
+        authorization: inputs.authorization,
         replacements: changes.replacements,
         json_example: changes.json_example,
         inspection,
         breakage: changes.breakage,
-    })
+    })?;
+    Ok((execution, inputs.sensitive_response))
 }
 
-fn resolve_runtime_bindings(
-    bindings: &[Binding],
+fn resolve_inputs(
+    step: &Step,
+    overrides: &[Binding],
+    ctx: &CaseContext<'_>,
+    step_outputs: &StepOutputs,
+) -> Result<ResolvedInputs, String> {
+    let bindings = resolve_runtime_bindings(step.effective_bindings(overrides), ctx, step_outputs)?;
+    let authorization = step.auth.as_ref().map(|auth| resolve_reference(&auth.bearer, ctx, step_outputs)).transpose()?;
+    let sensitive_response = uses_sensitive_binding(step, overrides, step_outputs);
+    Ok(ResolvedInputs { bindings, authorization, sensitive_response })
+}
+
+fn skipped_result(experiment: &Experiment, step_results: &[StepResult], step: &Step, missing: &MissingOutput<'_>) -> StepResult {
+    let outcome = match refusal_reason(experiment, step_results, missing) {
+        Some((producer_id, reason)) => StepOutcome::SkippedPendingRefusal { reason, producer_id },
+        None => StepOutcome::Skipped { reason: missing.to_string() },
+    };
+    StepResult::without_response(step, outcome)
+}
+
+fn published_outputs(step: &Step, outputs: &HashMap<String, Value>, sensitive_response: bool) -> HashMap<String, PublishedOutput> {
+    step.outputs
+        .iter()
+        .filter_map(|declaration| {
+            let value = outputs.get(&declaration.name)?.clone();
+            Some((declaration.name.clone(), PublishedOutput { value, sensitive: declaration.secret || sensitive_response }))
+        })
+        .collect()
+}
+
+fn resolve_runtime_bindings<'a>(
+    bindings: impl Iterator<Item = &'a Binding>,
     ctx: &CaseContext<'_>,
     step_outputs: &StepOutputs,
 ) -> Result<Vec<Binding>, String> {
     bindings
-        .iter()
         .map(|binding| {
             let value = match &binding.value {
                 BindingValue::Literal(value) => value.clone(),
@@ -657,12 +950,10 @@ fn resolve_reference(
     step_outputs: &StepOutputs,
 ) -> Result<Value, String> {
     let resolved = match reference {
-        Reference::Env { name, .. } => ctx
+        Reference::Env { name, default } => ctx
             .runtime
-            .environment
-            .get(name)
-            .cloned()
-            .map(Value::String),
+            .env_value(name, default.as_deref())
+            .map(|value| Value::String(value.to_owned())),
         Reference::CaseId => Some(Value::String(ctx.case_id.clone())),
         Reference::StepOutput {
             step_id,
@@ -679,57 +970,70 @@ fn resolve_reference(
     resolved.ok_or_else(|| format!("required field '{reference}' has no example, default, or binding"))
 }
 
-fn check_dependencies(step: &Step, step_outputs: &StepOutputs) -> Option<String> {
-    if let Some(auth) = &step.auth {
-        if let crate::experiment::selectors::Reference::StepOutput {
-            step_id,
-            output_name,
-        } = &auth.bearer
-        {
-            let found = step_outputs.get(step_id).and_then(|o| o.get(output_name));
-            if found.is_none() {
-                return Some(format!(
-                    "required output '{}.{}' not available for auth",
-                    step_id, output_name
-                ));
-            }
-        }
-    }
-
-    for binding in &step.bindings {
-        let refs = extract_references(&binding.value);
-        for r in refs {
-            if let crate::experiment::selectors::Reference::StepOutput {
-                step_id,
-                output_name,
-            } = &r
-            {
-                let found = step_outputs.get(step_id).and_then(|o| o.get(output_name));
-                if found.is_none() {
-                    return Some(format!(
-                        "required output '{}.{}' not available",
-                        step_id, output_name
-                    ));
-                }
-            }
-        }
-    }
-
-    None
+#[derive(PartialEq, Eq)]
+struct MissingOutput<'a> {
+    step_id: &'a str,
+    output_name: &'a str,
+    for_auth: bool,
 }
 
-fn extract_references(value: &BindingValue) -> Vec<crate::experiment::selectors::Reference> {
-    match value {
-        BindingValue::Reference(r) => vec![r.clone()],
-        BindingValue::Composite(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                CompositePart::Reference(r) => Some(r.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => vec![],
+impl std::fmt::Display for MissingOutput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "required output '{}.{}' not available", self.step_id, self.output_name)?;
+        if self.for_auth {
+            write!(f, " for auth")?;
+        }
+        Ok(())
     }
+}
+
+fn check_dependencies<'a>(
+    step: &'a Step,
+    overrides: &'a [Binding],
+    step_outputs: &StepOutputs,
+) -> Option<MissingOutput<'a>> {
+    let available = |step_id: &str, output_name: &str| step_outputs.get(step_id).and_then(|o| o.get(output_name)).is_some();
+    if let Some(auth) = &step.auth {
+        if let crate::experiment::selectors::Reference::StepOutput { step_id, output_name } = &auth.bearer {
+            if !available(step_id, output_name) {
+                return Some(MissingOutput { step_id, output_name, for_auth: true });
+            }
+        }
+    }
+    step.effective_bindings(overrides).find_map(|binding| {
+        binding.value.references().find_map(|reference| match reference {
+            crate::experiment::selectors::Reference::StepOutput { step_id, output_name }
+                if !available(step_id, output_name) =>
+            {
+                Some(MissingOutput { step_id, output_name, for_auth: false })
+            }
+            _ => None,
+        })
+    })
+}
+
+fn refusal_reason(experiment: &Experiment, step_results: &[StepResult], missing: &MissingOutput<'_>) -> Option<(String, String)> {
+    let producer = step_results.iter().find(|result| result.step_id == missing.step_id)?;
+    if let StepOutcome::SkippedPendingRefusal { reason, producer_id } = &producer.outcome {
+        return Some((producer_id.clone(), reason.clone()));
+    }
+    let statuses = experiment
+        .steps
+        .iter()
+        .find(|step| step.id == missing.step_id)?
+        .outputs
+        .iter()
+        .find(|output| output.name == missing.output_name)?
+        .when_status
+        .as_ref()?;
+    let status = producer.observation.as_ref().and_then(StepObservation::http_status)?;
+    (producer.outcome == StepOutcome::Completed && producer.copies.is_empty()
+        && (400..500).contains(&status) && !statuses.contains(&status)).then(|| {
+        (producer.step_id.clone(), format!(
+            "step '{}' answered {status}, outside the when_status of output '{}'",
+            missing.step_id, missing.output_name,
+        ))
+    })
 }
 
 impl RuntimeInputs {
@@ -740,37 +1044,28 @@ impl RuntimeInputs {
     ) -> Result<Self, PrepareError> {
         let mut environment = HashMap::new();
         for step in &experiment.steps {
-            let references = step
-                .bindings
-                .iter()
-                .flat_map(|binding| extract_references(&binding.value))
-                .chain(step.auth.iter().map(|auth| auth.bearer.clone()));
-            for reference in references {
-                match reference {
-                    Reference::Env { name, default } => {
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            environment.entry(name)
-                        {
-                            let value = match (read_env(entry.key()), default) {
-                                (Ok(value), Some(default)) if value.is_empty() => default,
-                                (Ok(value), _) => value,
-                                (Err(std::env::VarError::NotPresent), Some(default)) => default,
-                                (Err(_), _) => {
-                                    return Err(PrepareError::Environment {
-                                        step_id: step.id.clone(),
-                                        name: entry.key().clone(),
-                                    })
-                                }
-                            };
-                            entry.insert(value);
+            for (index, overrides) in step.copy_overrides().enumerate() {
+                for reference in step.input_references(overrides) {
+                    let error = match reference {
+                        Reference::Env { name, default } => {
+                            let raw = environment.entry(name.clone()).or_insert_with(|| read_env(name));
+                            if environment_value(raw.as_deref(), default.as_deref()).is_some() {
+                                continue;
+                            }
+                            PrepareError::Environment { step_id: step.id.clone(), name: name.clone() }
                         }
-                    }
-                    Reference::TargetPort if target_port.is_none() => {
-                        return Err(PrepareError::TargetPort {
-                            step_id: step.id.clone(),
+                        Reference::TargetPort if target_port.is_none() => {
+                            PrepareError::TargetPort { step_id: step.id.clone() }
+                        }
+                        _ => continue,
+                    };
+                    if step.concurrency.is_some() {
+                        return Err(PrepareError::ConcurrentCopy {
+                            copy: index + 1,
+                            source: Box::new(error),
                         });
                     }
-                    _ => {}
+                    return Err(error);
                 }
             }
         }
@@ -779,10 +1074,33 @@ impl RuntimeInputs {
             target_port,
         })
     }
+
+    fn env_value<'a>(&'a self, name: &str, default: Option<&'a str>) -> Option<&'a str> {
+        environment_value(self.environment.get(name)?.as_deref(), default)
+    }
 }
 
-fn extract_step_outputs(step: &Step, observation: &StepObservation) -> HashMap<String, Value> {
+pub(crate) fn environment_value<'a>(
+    value: Result<&'a str, &std::env::VarError>,
+    default: Option<&'a str>,
+) -> Option<&'a str> {
+    match value {
+        Ok("") if default.is_some() => default,
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    }
+}
+
+fn extract_step_outputs(
+    step: &Step,
+    observation: &StepObservation,
+    sent: Option<&crate::observation::SentRequest>,
+) -> HashMap<String, Value> {
     let mut outputs = HashMap::new();
+    if step.protocol == ProtocolKind::HttpRaw && observation.is_truncated() {
+        return outputs;
+    }
 
     for output_decl in &step.outputs {
         if let Some(ref statuses) = output_decl.when_status {
@@ -791,9 +1109,11 @@ fn extract_step_outputs(step: &Step, observation: &StepObservation) -> HashMap<S
             }
         }
 
-        if let crate::observation::SelectedValue::Present(value) =
-            observation.select(&output_decl.from)
-        {
+        let selected = match &output_decl.from {
+            OutputSource::Response(selector) => observation.select(selector),
+            OutputSource::Request(selector) => sent.map_or(crate::observation::SelectedValue::Missing, |sent| sent.select(selector)),
+        };
+        if let crate::observation::SelectedValue::Present(value) = selected {
             outputs.insert(output_decl.name.clone(), value);
         }
     }
@@ -846,6 +1166,8 @@ mod tests {
                     result: Ok(StepObservation::InMemory(result)),
                     requests_sent: 0,
                     request_diagnostic: None,
+                    readiness_failure: None,
+                    sent: None,
                 })
             }
 
@@ -872,7 +1194,7 @@ mod tests {
             auth: None,
             outputs: vec![OutputDecl {
                 name: "value".into(),
-                from: body_value.clone(),
+                from: OutputSource::Response(body_value.clone()),
                 when_status: None,
                 secret: true,
             }],
@@ -887,6 +1209,7 @@ mod tests {
             command: None,
             env_config: None,
             cli: None,
+            concurrency: None,
         };
         let sink = Step {
             id: "sink".into(),
@@ -900,7 +1223,7 @@ mod tests {
             }],
             outputs: vec![OutputDecl {
                 name: "variant".into(),
-                from: body_variant,
+                from: OutputSource::Response(body_variant),
                 when_status: None,
                 secret: false,
             }],
@@ -911,7 +1234,7 @@ mod tests {
                 setup: true,
                 select: Some(body_value),
                 when_condition: None,
-                expect: Some(ExpectCondition::Equals(json!("published"))),
+                expect: Some(ExpectCondition::Equals(crate::experiment::types::Expected::Literal(json!("published")))),
                 record_reference: None,
             }],
             mutators: vec![MutatorDecl::Json {
@@ -921,6 +1244,7 @@ mod tests {
                 field_schemas: HashMap::new(),
                 lines: None,
                 file: None,
+                expect: None,
             }],
             ..source.clone()
         };

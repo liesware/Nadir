@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use super::{BodyFlipsRef, CaseRecord, EnvFileRef, EnvarRef, FuzzCaseRef, MalformRef, RegressionPlan};
+use super::{
+    BodyCaseRef, CaseRecord, EnvFileRef, EnvarRef, FuzzCaseRef, MalformRef, RegressionPlan,
+    SourceFingerprints,
+};
 use crate::experiment::types::JsonExample;
 use crate::mutation::{text::CorpusCaseRef, RegressionVariant};
 
@@ -9,6 +12,8 @@ pub(crate) struct ReplayPlan {
     pub version: u32,
     pub experiment_sha256: String,
     pub openapi_fingerprints: BTreeMap<String, String>,
+    pub source_fingerprints: Option<SourceFingerprints>,
+    pub target_state: Option<BTreeMap<String, String>>,
     pub case: SavedCase,
 }
 
@@ -20,7 +25,7 @@ pub(crate) enum SavedCase {
     Fuzz(FuzzCaseRef),
     Corpus(CorpusCaseRef),
     Malform(MalformRef),
-    BodyFlips(BodyFlipsRef),
+    BodyCase(BodyCaseRef),
     Envar(EnvarRef),
     EnvFile(SavedEnvFile),
 }
@@ -44,8 +49,7 @@ impl SavedEnvFile {
         let base = match (version, file, base_sha256) {
             (CaseRecord::LEGACY_ENVFILE_VERSION, _, _) => None,
             (CaseRecord::ENVFILE_VERSION, Some(file), Some(sha256))
-                if !file.is_empty() && sha256.len() == 64
-                    && sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+                if !file.is_empty() && valid_sha256(&sha256) =>
             {
                 Some(SavedEnvFileBase { file, sha256 })
             }
@@ -53,6 +57,10 @@ impl SavedEnvFile {
         };
         Ok(Self { step_id, name, base })
     }
+}
+
+fn valid_sha256(sha256: &str) -> bool {
+    sha256.len() == 64 && sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug)]
@@ -78,7 +86,7 @@ impl SavedCase {
             Self::Fuzz(_) => "fuzz",
             Self::Corpus(_) => "corpus",
             Self::Malform(_) => "malform",
-            Self::BodyFlips(_) => "body flips",
+            Self::BodyCase(_) => "body case",
             Self::Envar(_) => "envar",
             Self::EnvFile(_) => "envfile",
         }
@@ -97,7 +105,9 @@ impl CaseRecord {
                 | Self::ENVAR_VERSION
                 | Self::LEGACY_ENVFILE_VERSION
                 | Self::ENVFILE_VERSION
-                | Self::BODY_FLIPS_VERSION
+                | Self::LEGACY_BODY_CASE_VERSION
+                | Self::SOURCE_FINGERPRINTS_VERSION
+                | Self::TARGET_STATE_VERSION
         ) {
             return Err(format!("unsupported case record version {version}"));
         }
@@ -105,6 +115,8 @@ impl CaseRecord {
         let RegressionPlan {
             experiment_sha256,
             openapi_fingerprints,
+            source_fingerprints,
+            target_state,
             variant,
             example_id,
             example_step_id,
@@ -114,10 +126,27 @@ impl CaseRecord {
             malform,
             envar,
             envfile,
-            body_flips,
+            body_case,
         } = self
             .regression_plan
             .ok_or("record has no replayable regression plan")?;
+
+        let (version, target_state) = match (version, target_state) {
+            (Self::TARGET_STATE_VERSION, Some(state)) => {
+                if !(Self::CURRENT_VERSION..=Self::SOURCE_FINGERPRINTS_VERSION).contains(&state.case_version) {
+                    return Err(format!("invalid target_state.case_version {}", state.case_version));
+                }
+                for (file, fingerprint) in &state.fingerprints {
+                    if file.is_empty() || !valid_sha256(fingerprint) {
+                        return Err(format!("invalid target state fingerprint for '{file}'"));
+                    }
+                }
+                (state.case_version, Some(state.fingerprints))
+            }
+            (Self::TARGET_STATE_VERSION, None) => return Err("version 11 requires target_state".into()),
+            (_, Some(_)) => return Err("target_state requires a version 11 record".into()),
+            (version, None) => (version, None),
+        };
 
         for (required_version, present, error) in [
             (
@@ -129,11 +158,6 @@ impl CaseRecord {
                 Self::MALFORM_VERSION,
                 malform.is_some(),
                 "invalid malform case record version",
-            ),
-            (
-                Self::BODY_FLIPS_VERSION,
-                body_flips.is_some(),
-                "invalid body flips case record version",
             ),
             (
                 Self::CORPUS_VERSION,
@@ -149,6 +173,12 @@ impl CaseRecord {
             if (version == required_version) != present {
                 return Err(error.into());
             }
+        }
+        if (version == Self::LEGACY_BODY_CASE_VERSION && body_case.is_none())
+            || (body_case.is_some()
+                && !matches!(version, Self::LEGACY_BODY_CASE_VERSION | Self::SOURCE_FINGERPRINTS_VERSION))
+        {
+            return Err("invalid body case record version".into());
         }
         if matches!(version, Self::LEGACY_ENVFILE_VERSION | Self::ENVFILE_VERSION) != envfile.is_some() {
             return Err("invalid envfile case record version".into());
@@ -175,7 +205,7 @@ impl CaseRecord {
             fuzz.map(SavedCase::Fuzz),
             corpus.map(SavedCase::Corpus),
             malform.map(SavedCase::Malform),
-            body_flips.map(SavedCase::BodyFlips),
+            body_case.map(SavedCase::BodyCase),
             envar.map(SavedCase::Envar),
             envfile.map(SavedCase::EnvFile),
         ]
@@ -190,11 +220,31 @@ impl CaseRecord {
                 .join(", ");
             return Err(format!("saved case has conflicting case kinds: {kinds}"));
         }
+        if version == Self::SOURCE_FINGERPRINTS_VERSION {
+            if !matches!(case, SavedCase::BodyCase(_) | SavedCase::Fuzz(_)) {
+                return Err("version 10 requires a body or fuzz case".into());
+            }
+            let sources = source_fingerprints.as_ref().ok_or("version 10 requires source_fingerprints")?;
+            for (step, files) in sources {
+                if step.is_empty() || files.is_empty() {
+                    return Err("invalid step in source_fingerprints".into());
+                }
+                for (file, sha256) in files {
+                    if file.is_empty() || !valid_sha256(sha256) {
+                        return Err(format!("invalid source fingerprint for '{file}' in step '{step}'"));
+                    }
+                }
+            }
+        } else if source_fingerprints.is_some() {
+            return Err("source_fingerprints requires a version 10 record".into());
+        }
 
         Ok(ReplayPlan {
             version,
             experiment_sha256,
             openapi_fingerprints,
+            source_fingerprints,
+            target_state,
             case,
         })
     }
@@ -204,6 +254,15 @@ impl CaseRecord {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn a_version_9_record_saved_as_body_flips_still_replays() {
+        let plan = decode(9, json!({"body_flips": {"step_id": "app", "count": 2, "repeat": 1}})).unwrap();
+        assert!(matches!(
+            plan.case,
+            SavedCase::BodyCase(BodyCaseRef { case: crate::mutation::body::BodyCase::Flips { count: 2, repeat: 1 }, .. })
+        ));
+    }
 
     fn decode(version: u32, plan: Value) -> Result<ReplayPlan, String> {
         let mut record = json!({

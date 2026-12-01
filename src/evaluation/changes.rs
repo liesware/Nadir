@@ -3,7 +3,6 @@ use crate::experiment::types::{
     envar_replacement, Experiment, JsonExample, ProtocolKind, ReplacementValue, Step, FILE_SELECTOR_PREFIX,
 };
 use crate::inspect;
-use crate::mutation::body::BodyEdit;
 
 pub(crate) fn describe(
     experiment: &Experiment,
@@ -13,6 +12,13 @@ pub(crate) fn describe(
 ) -> Vec<String> {
     let field = |step_id: &str, selector: &str, value: &ReplacementValue| {
         let step = experiment.steps.iter().find(|step| step.id == step_id);
+        if let ReplacementValue::Edited(edits) = value {
+            let source = step
+                .and_then(|step| step.output_source(selector))
+                .map(|reference| format!(" (value from {reference})"))
+                .unwrap_or_default();
+            return format!("{selector}: {}{source}", crate::mutation::edit::describe(edits));
+        }
         let old = step.and_then(|step| baseline(step, selector)).as_ref().and_then(inspect::replacement_text);
         let removed = if step.is_some_and(|step| is_variable(step, selector)) { "unset" } else { "removed" };
         let target = selector.strip_prefix(FILE_SELECTOR_PREFIX).unwrap_or(selector);
@@ -29,9 +35,7 @@ pub(crate) fn describe(
         ExecutedPlan::Envar { step_id, variable, value, .. } => vec![field(step_id, variable, &envar_replacement(value))],
         ExecutedPlan::EnvFile { file, name, .. } => vec![format!("{file}: {name}")],
         ExecutedPlan::Malform { malformation, .. } => vec![format!("malform {}", malformation.name())],
-        ExecutedPlan::BodyFlips { count, repeat, .. } => {
-            vec![format!("body {}", crate::mutation::text::sweep_case_name(*count, *repeat))]
-        }
+        ExecutedPlan::BodyCase { case, .. } => vec![format!("body {}", case.name())],
         ExecutedPlan::Example { example_id, .. } => vec![format!("example {example_id}")],
         ExecutedPlan::Corpus(reference) => vec![format!(
             "{}: line {}, repetition {}",
@@ -51,18 +55,14 @@ fn example_change(example: &JsonExample) -> String {
     match example {
         JsonExample::Rename { key, destination } => format!("key {key} renamed to {destination}"),
         JsonExample::Syntax { fixture } => format!("body: {fixture:?}"),
-        JsonExample::Edits { edits } if edits.iter().all(|edit| matches!(edit, BodyEdit::Flip { .. })) => {
-            format!("body: {} character{} flipped", edits.len(), if edits.len() == 1 { "" } else { "s" })
-        }
-        JsonExample::Edits { edits } => {
-            format!("body: {} random edit{}", edits.len(), if edits.len() == 1 { "" } else { "s" })
-        }
+        JsonExample::Edits { edits } => format!("body: {}", crate::mutation::edit::describe(edits)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mutation::edit::TextEdit;
     use crate::adapters::http::contract;
     use crate::experiment::types::JsonSyntaxFixture;
     use std::collections::HashMap;
@@ -125,8 +125,8 @@ mod tests {
             )),
             [r#"body.title = 7   (was: "Default")"#, r#"header.X-Key = "k""#, "key title renamed to TITLE"]
         );
-        let insert = BodyEdit::Insert { at: 1, text: "x".into() };
-        let flip = BodyEdit::Flip { at: 1, with: 'a', or: 'b' };
+        let insert = TextEdit::Insert { at: 1, text: "x".into() };
+        let flip = TextEdit::Flip { at: 1, with: 'a', or: 'b' };
         assert_eq!(describe(&fuzz(Vec::new(), Some(JsonExample::Edits { edits: vec![insert.clone(), flip.clone()] }))), ["body: 2 random edits"]);
         assert_eq!(describe(&fuzz(Vec::new(), Some(JsonExample::Edits { edits: vec![flip] }))), ["body: 1 character flipped"]);
         assert_eq!(
@@ -139,7 +139,10 @@ mod tests {
             [format!("malform {}", malformation.name())]
         );
         assert_eq!(
-            describe(&ExecutedPlan::BodyFlips { step_id: "post_record".into(), count: 3, repeat: 2 }),
+            describe(&ExecutedPlan::BodyCase {
+                step_id: "post_record".into(),
+                case: crate::mutation::body::BodyCase::Flips { count: 3, repeat: 2 },
+            }),
             ["body flips 3 #2"]
         );
     }

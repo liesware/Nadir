@@ -42,6 +42,11 @@ pub enum StorageError {
         publication: Box<StorageError>,
         source: io::Error,
     },
+    #[error("{source}. Run publication is pending at {path}")]
+    PendingRun {
+        path: PathBuf,
+        source: Box<StorageError>,
+    },
 }
 
 pub fn generate_run_id() -> String {
@@ -93,6 +98,8 @@ fn is_leap(y: u64) -> bool {
 pub(crate) struct RunDirectory {
     id: String,
     path: PathBuf,
+    final_path: PathBuf,
+    published: bool,
 }
 
 pub(crate) struct WrittenRun {
@@ -113,10 +120,16 @@ impl RunDirectory {
         fs::create_dir_all(&root).map_err(|source| path_error("creating", &root, source))?;
         loop {
             let id = generate_run_id();
-            let path = root.join(&id);
+            let path = root.join(format!(".pending-{id}"));
+            let final_path = root.join(&id);
             match fs::create_dir(&path) {
                 Ok(()) => {
-                    let reserved = Self { id, path };
+                    let reserved = Self { id, path, final_path, published: false };
+                    if reserved.final_path.try_exists()
+                        .map_err(|source| path_error("checking", &reserved.final_path, source))?
+                    {
+                        continue;
+                    }
                     let cases = reserved.path.join("cases");
                     fs::create_dir(&cases)
                         .map_err(|source| path_error("creating", &cases, source))?;
@@ -132,7 +145,7 @@ impl RunDirectory {
     }
 
     pub fn write(
-        self,
+        mut self,
         configuration: &ResolvedExperiment,
         result: &EnumerationResult,
         diagnostic_secrets: &[String],
@@ -146,6 +159,9 @@ impl RunDirectory {
         );
         record.provenance.started_at = self.id.split('-').next().unwrap_or_default().into();
         record.experiment_fingerprint = Some(configuration.sha256.clone());
+        if let Some(target) = &configuration.experiment.target {
+            record.target_state_policy = target.state_policy().into();
+        }
         record.openapi_fingerprints = configuration
             .openapi_fingerprints
             .clone()
@@ -166,7 +182,10 @@ impl RunDirectory {
         let mut case_paths = Vec::new();
         for (index, evaluated) in result.saved_cases().enumerate() {
             let case = case_record(configuration, evaluated, index as u32, diagnostic_secrets);
-            case_paths.push(write_case_record(&self.path, &case)?);
+            write_case_record(&self.path, &case).map_err(|error| {
+                if case_paths.is_empty() { error } else { self.pending_error(error) }
+            })?;
+            case_paths.push(case_record_path(&self.final_path, case.case_number));
             if index == 0 {
                 record.baseline_case = Some(case);
             } else {
@@ -174,18 +193,29 @@ impl RunDirectory {
             }
         }
         record.counters.cases_saved = Some(case_paths.len() as u64);
-        let run_file = self.path.join("run.json");
-        write_json(&run_file, &record)?;
+        write_json(&self.path.join("run.json"), &record)
+            .map_err(|error| if case_paths.is_empty() { error } else { self.pending_error(error) })?;
+        fs::rename(&self.path, &self.final_path).map_err(|source| {
+            self.pending_error(path_error("publishing", &self.final_path, source))
+        })?;
+        self.published = true;
         Ok(WrittenRun {
             record,
-            run_file,
+            run_file: self.final_path.join("run.json"),
             case_paths,
         })
+    }
+
+    fn pending_error(&self, source: StorageError) -> StorageError {
+        StorageError::PendingRun { path: self.path.clone(), source: Box::new(source) }
     }
 }
 
 impl Drop for RunDirectory {
     fn drop(&mut self) {
+        if self.published {
+            return;
+        }
         let _ = fs::remove_dir(self.path.join("cases"));
         let _ = fs::remove_dir(&self.path);
     }
@@ -260,6 +290,8 @@ pub(crate) fn case_record(
     let mut plan = RegressionPlan {
         experiment_sha256: configuration.sha256.clone(),
         openapi_fingerprints: configuration.openapi_fingerprints.clone(),
+        source_fingerprints: None,
+        target_state: None,
         variant: None,
         example_id: None,
         example_step_id: None,
@@ -269,7 +301,7 @@ pub(crate) fn case_record(
         malform: None,
         envar: None,
         envfile: None,
-        body_flips: None,
+        body_case: None,
     };
     match &evaluated.plan {
         ExecutedPlan::Baseline => {}
@@ -280,6 +312,7 @@ pub(crate) fn case_record(
             plan.json_example = json_example.clone();
         }
         ExecutedPlan::Fuzz { seed, iteration, generator, max_fields, .. } => {
+            plan.source_fingerprints = Some(configuration.mutation_sources.fuzz.clone());
             plan.fuzz = Some(FuzzCaseRef {
                 seed: *seed,
                 iteration: *iteration,
@@ -309,15 +342,19 @@ pub(crate) fn case_record(
                 name: malformation.name().into(),
             });
         }
-        ExecutedPlan::BodyFlips { step_id, count, repeat } => {
-            plan.body_flips = Some(crate::artifacts::BodyFlipsRef {
-                step_id: step_id.clone(),
-                count: *count,
-                repeat: *repeat,
-            });
+        ExecutedPlan::BodyCase { step_id, case } => {
+            plan.source_fingerprints = Some(configuration.mutation_sources.body(step_id));
+            plan.body_case = Some(crate::artifacts::BodyCaseRef { step_id: step_id.clone(), case: *case });
         }
     }
     if !matches!(&evaluated.plan, ExecutedPlan::Variant { replay: None, .. }) {
+        if let Some(fingerprints) = &configuration.target_state {
+            plan.target_state = Some(crate::artifacts::SavedTargetState {
+                case_version: case.artifact_version,
+                fingerprints: fingerprints.clone(),
+            });
+            case.artifact_version = CaseRecord::TARGET_STATE_VERSION;
+        }
         case.regression_plan = Some(plan);
     }
     case
@@ -384,12 +421,14 @@ fn path_error(action: &'static str, path: &Path, source: std::io::Error) -> Stor
     }
 }
 
-fn write_case_record(run_dir: &Path, record: &CaseRecord) -> Result<PathBuf, StorageError> {
-    let path = run_dir
+fn case_record_path(run_dir: &Path, number: u32) -> PathBuf {
+    run_dir
         .join("cases")
-        .join(format!("{:04}.json", record.case_number));
-    write_json(&path, record)?;
-    Ok(path)
+        .join(format!("{number:04}.json"))
+}
+
+fn write_case_record(run_dir: &Path, record: &CaseRecord) -> Result<(), StorageError> {
+    write_json(&case_record_path(run_dir, record.case_number), record)
 }
 
 fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), StorageError> {
@@ -518,6 +557,85 @@ mod tests {
         assert_eq!(loaded.case_number, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_publication_preserves_pending_evidence_after_each_failure() {
+        use crate::execution::runner::WorkflowRunner;
+        use crate::exploration::{enumerate::run_enumeration, RunBudget};
+
+        let directory = temp_dir();
+        fs::create_dir(&directory).unwrap();
+        let experiment = directory.join("experiment.yaml");
+        fs::write(&experiment, r#"
+version: 1
+experiment:
+  name: publication
+  max_cases: 2
+  protocols: {}
+  steps:
+    - id: command
+      protocol: cli
+      command: [/bin/true]
+      env: {TEST: base}
+      cases:
+        mutators:
+          - {use: envar, variables: [TEST], values: [variant]}
+"#).unwrap();
+        let configuration = crate::config::load_resolved(&experiment).unwrap();
+        let mut runner = WorkflowRunner::from_resolved(&configuration).unwrap();
+        let result = run_enumeration(
+            &mut runner,
+            &configuration.experiment,
+            &mut RunBudget::new(2, None, None),
+        ).unwrap();
+
+        for failed_path in ["cases/0001.json", "run.json", "."] {
+            let reserved = RunDirectory::reserve(&directory).unwrap();
+            let pending = reserved.path.clone();
+            let published = reserved.final_path.clone();
+            let obstruction = if failed_path == "." {
+                fs::write(&published, b"existing destination").unwrap();
+                published.clone()
+            } else {
+                let obstruction = pending.join(failed_path);
+                fs::create_dir(&obstruction).unwrap();
+                obstruction
+            };
+            let error = reserved.write(&configuration, &result, &[], 0, Duration::ZERO)
+                .err().expect("publication should fail");
+            assert!(matches!(error, StorageError::PendingRun { ref path, .. } if *path == pending));
+            assert!(pending.join("cases/0000.json").is_file());
+            assert!(pending.file_name().unwrap().to_string_lossy().starts_with(".pending-"));
+            assert!(!published.is_dir());
+            if failed_path == "." {
+                assert_eq!(fs::read(&obstruction).unwrap(), b"existing destination");
+                assert!(pending.join("run.json").is_file());
+                assert!(pending.join("cases/0001.json").is_file());
+            } else {
+                assert!(!pending.join("run.json").is_file());
+            }
+        }
+
+        let unused = RunDirectory::reserve(&directory).unwrap();
+        let empty_path = unused.path.clone();
+        drop(unused);
+        assert!(!empty_path.exists());
+
+        let reserved = RunDirectory::reserve(&directory).unwrap();
+        let pending = reserved.path.clone();
+        let published = reserved.final_path.clone();
+        assert!(!published.exists());
+        let written = reserved.write(&configuration, &result, &[], 0, Duration::ZERO).unwrap();
+        assert!(!pending.exists());
+        assert_eq!(written.run_file, published.join("run.json"));
+        assert!(written.run_file.is_file());
+        for number in [0, 1] {
+            let path = written.case_path(number).unwrap();
+            assert_eq!(path, case_record_path(&published, number));
+            assert_eq!(load_case_record(path).unwrap().case_number, number);
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

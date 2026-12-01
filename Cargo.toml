@@ -3,7 +3,6 @@ name = "nadir"
 version = "0.1.0"
 edition = "2021"
 resolver = "2"
-autobenches = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -32,6 +31,7 @@ signal-hook = "0.3"
 crossterm = { version = "0.28", default-features = false, features = ["events"] }
 jiff = "1.0.3"
 percent-encoding = "2.3.2"
+regex = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -118,6 +118,7 @@ pub enum SpecType {
 
 pub const UNREADABLE_FILE: &str = "nadir-unreadable";
 pub const REGULAR_FILE: &str = "nadir-file";
+pub const RESERVED_FILES: [&str; 2] = [REGULAR_FILE, UNREADABLE_FILE];
 
 fn absolute_file() -> String {
     std::env::temp_dir().join("nadir-absolute-file").to_string_lossy().into_owned()

@@ -6,31 +6,32 @@ use crate::experiment::types::{
     envar_replacement, ExampleCase, Experiment, MutatorDecl, ReplacementValue, Step,
 };
 use crate::mutation::text::Corpus;
-use crate::mutation::{CasePlan, PartDescriptor, RegressionVariant, VariantGenerator};
+use crate::mutation::{RegressionVariant, VariantGenerator, VariantSelection};
 
 pub(super) struct DeterministicPlan<'a> {
-    variants: Vec<CasePlan>,
+    variants: VariantSelection,
     examples: Vec<(&'a str, &'a ExampleCase)>,
     corpora: Vec<(&'a str, usize, &'a Corpus)>,
     envfiles: Vec<envbreak::DeclaredCase<'a>>,
     malformations: Vec<(&'a str, Malformation)>,
-    body_flips: Vec<(&'a Step, usize, usize)>,
+    body_cases: Vec<(&'a Step, crate::mutation::body::BodyCase)>,
     envars: Vec<(String, String, EnvarCase, Option<String>)>,
 }
 
 pub(super) enum PlannedCase<'a> {
-    Variant(PartDescriptor, ReplacementValue),
+    Variant(RegressionVariant, ReplacementValue),
     Example(&'a str, &'a ExampleCase),
     Corpus(&'a str, usize, &'a Corpus, u16),
     EnvFile(envbreak::DeclaredCase<'a>),
     Malform(&'a str, Malformation),
-    BodyFlips(&'a Step, usize, usize),
+    BodyCase(&'a Step, crate::mutation::body::BodyCase),
     Envar(String, String, EnvarCase, Option<String>),
 }
 
 impl<'a> DeterministicPlan<'a> {
     pub(super) fn new(
         experiment: &'a Experiment,
+        variant_slots: usize,
         baseline: impl Fn(&Step, &str) -> Option<ReplacementValue>,
     ) -> Self {
         let steps = &experiment.steps;
@@ -60,16 +61,14 @@ impl<'a> DeterministicPlan<'a> {
             })
             .collect();
         Self {
-            variants: VariantGenerator::enumerate_with(experiment, baseline),
+            variants: VariantGenerator::select(experiment, variant_slots, baseline),
             examples,
             corpora,
             envfiles: envbreak::enumerate_cases(experiment),
             malformations,
-            body_flips: steps
+            body_cases: steps
                 .iter()
-                .flat_map(|step| {
-                    crate::mutation::fuzz::body_sweep(step).into_iter().map(move |(count, repeat)| (step, count, repeat))
-                })
+                .flat_map(|step| crate::mutation::fuzz::body_cases(step).into_iter().map(move |case| (step, case)))
                 .collect(),
             envars: envar_enumerated_cases(experiment),
         }
@@ -82,26 +81,24 @@ impl<'a> DeterministicPlan<'a> {
             .map(|(_, _, corpus)| usize::from(corpus.repetitions))
             .fold(0, usize::saturating_add);
         self.variants
-            .len()
+            .total
             .saturating_add(self.examples.len())
             .saturating_add(corpus_cases)
             .saturating_add(self.envfiles.len())
             .saturating_add(self.malformations.len())
-            .saturating_add(self.body_flips.len())
+            .saturating_add(self.body_cases.len())
             .saturating_add(self.envars.len())
     }
 
     pub(super) fn variants_exceed_slots(&self, slots: usize) -> bool {
-        self.variants.len() > slots
+        self.variants.total > slots
     }
 
-    pub(super) fn into_cases(self, slots: usize) -> impl Iterator<Item = PlannedCase<'a>> {
-        let variants = self.variants.into_iter().take(slots).filter_map(|plan| {
-            plan.descriptors
-                .into_iter()
-                .zip(plan.replacements)
-                .find_map(|(descriptor, value)| Some(PlannedCase::Variant(descriptor, value?)))
-        });
+    pub(super) fn into_cases(self) -> impl Iterator<Item = PlannedCase<'a>> {
+        let variants = self
+            .variants
+            .into_variants()
+            .map(|(replay, value)| PlannedCase::Variant(replay, value));
         let examples = self
             .examples
             .into_iter()
@@ -120,9 +117,9 @@ impl<'a> DeterministicPlan<'a> {
                     .map(|(step, case)| PlannedCase::Malform(step, case)),
             )
             .chain(
-                self.body_flips
+                self.body_cases
                     .into_iter()
-                    .map(|(step, count, repeat)| PlannedCase::BodyFlips(step, count, repeat)),
+                    .map(|(step, case)| PlannedCase::BodyCase(step, case)),
             )
             .chain(
                 self.envars
@@ -139,23 +136,17 @@ impl PlannedCase<'_> {
         experiment: &Experiment,
     ) -> Result<EvaluatedCase, RunError> {
         let (execution, plan) = match self {
-            Self::Variant(descriptor, value) => {
-                let baseline = experiment
-                    .steps
-                    .iter()
-                    .find(|step| step.id == descriptor.step_id)
-                    .and_then(|step| runner.baseline_value(step, &descriptor.canonical_selector));
-                let replay = RegressionVariant::from_replacement(experiment, &descriptor, &value, baseline.as_ref());
+            Self::Variant(replay, value) => {
                 let execution = runner.execute_variant(
-                    &descriptor.step_id,
-                    &descriptor.canonical_selector,
+                    &replay.step_id,
+                    &replay.selector,
                     value.clone(),
                 )?;
                 let plan = ExecutedPlan::Variant {
-                    step_id: descriptor.step_id,
-                    selector: descriptor.canonical_selector,
+                    step_id: replay.step_id.clone(),
+                    selector: replay.selector.clone(),
                     replacement: value,
-                    replay,
+                    replay: Some(replay),
                 };
                 (execution, plan)
             }
@@ -192,11 +183,11 @@ impl PlannedCase<'_> {
                 };
                 (execution, plan)
             }
-            Self::BodyFlips(step, count, repeat) => {
-                let case = crate::mutation::fuzz::body_sweep_case(step, count, repeat)
-                    .expect("planned body flips come from the step's own sweep");
-                let execution = runner.execute_fuzz_case(&case)?;
-                let plan = ExecutedPlan::BodyFlips { step_id: step.id.clone(), count, repeat };
+            Self::BodyCase(step, case) => {
+                let fuzz_case = crate::mutation::fuzz::body_case(step, case)
+                    .expect("planned body cases come from the step's own body mutator");
+                let execution = runner.execute_fuzz_case(&fuzz_case)?;
+                let plan = ExecutedPlan::BodyCase { step_id: step.id.clone(), case };
                 (execution, plan)
             }
             Self::Envar(step_id, variable, case, value) => {
@@ -365,13 +356,13 @@ experiment:
         .unwrap();
         let configuration = crate::config::load_resolved(&path).unwrap();
         let experiment = &configuration.experiment;
-        let plan = DeterministicPlan::new(experiment, |_, _| None);
+        let plan = DeterministicPlan::new(experiment, 2, |_, _| None);
         assert_eq!(plan.planned_count(), 12);
         assert!(!plan.variants_exceed_slots(2));
         assert!(plan.variants_exceed_slots(1));
 
         let cases: Vec<_> = plan
-            .into_cases(2)
+            .into_cases()
             .map(|case| match case {
                 PlannedCase::Variant(_, ReplacementValue::JsonString(value)) => {
                     format!("variant {value}")
@@ -383,7 +374,7 @@ experiment:
                 }
                 PlannedCase::EnvFile(case) => format!("envfile {}", case.prepare().evidence().name),
                 PlannedCase::Malform(_, case) => format!("malform {}", case.name()),
-                PlannedCase::BodyFlips(_, count, repeat) => format!("body flips {count}/{repeat}"),
+                PlannedCase::BodyCase(_, case) => format!("body {}", case.name()),
                 PlannedCase::Envar(_, _, EnvarCase::Value(index), Some(value)) => {
                     format!("envar {index}/{value}")
                 }

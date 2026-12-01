@@ -80,7 +80,11 @@ El bloque `protocols.cli` es opcional: sin él, los pasos CLI usan el timeout po
 
 - **`env_file`:** un archivo `.env` (relativo al YAML) con el entorno base. Una asignación `NOMBRE=valor` por línea, LF o CRLF, líneas vacías y comentarios `#` de línea completa. Se quitan espacios y tabuladores alrededor de nombres y valores. Un valor que empieza con comilla termina en la misma comilla y conserva su contenido. Se acepta un `export ` inicial. No hay escapes ni interpolación: `${NOMBRE}` queda literal. Un nombre repetido o una línea inválida dan error con su número. **Prioridad:** `env_file` < `env` < el valor que pone `envar` en el caso. Los nombres del `env_file` se pueden listar en [`hidden`](experiment.md#hidden-qué-se-oculta).
 - **`workdir.copy`:** en cada caso se crea una carpeta temporal nueva, se copian ahí esos archivos (relativos al YAML) y el proceso arranca en ella. El destino (`to`) tiene que ser una ruta relativa sin `..`, para que la copia quede dentro de esa carpeta. Al terminar el caso se borra. **No** se copia el `.env`: así un programa que también lee su `.env` solo ve lo que Nadir le pasa. Las rutas relativas del entorno apuntan a las copias, y los archivos que escriba el programa (bases de datos, logs) no ensucian la carpeta del experimento. Una entrada `{ from: origen, to: destino }` copia un archivo con otro nombre o en otra carpeta del directorio temporal, por ejemplo `{ from: vectis-dotenv.env, to: .env }` o `{ from: vectis.sqlite3, to: db/data.db }`; `to` tiene que ser una ruta relativa sin `..`.
-- **`service.ready`:** en lugar de esperar a que el programa termine, Nadir sondea la URL (solo loopback) hasta que responde 2xx, el proceso termina o pasa `timeout_ms` (3000 por defecto). Si quedó listo, lo detiene con SIGTERM (SIGKILL a los 2 s) y guarda `process.stopped_code`. Si no quedó listo ni terminó a tiempo, lo mata y marca `process.timed_out`.
+- **`service.ready`:** en lugar de esperar a que el programa termine, Nadir sondea la URL (solo loopback; con `https://`, agrega `tls_skip_verify: true` si el servicio usa un certificado autofirmado, y Nadir lo avisa al empezar) hasta que responde 2xx, el proceso termina o pasa `timeout_ms` (3000 por defecto). Si quedó listo, lo detiene con SIGTERM (SIGKILL a los 2 s) y guarda `process.stopped_code`. Si no quedó listo ni terminó a tiempo, lo mata y marca `process.timed_out`.
+
+Si se agota el plazo de la sonda, Nadir muestra la última causa observada y la guarda como `readiness_failure` en el registro del caso. [Resultados y reproducción](output.md#resultados-y-reproducción).
+
+Cada entrada de `workdir.copy` debe tener su propio destino. Si dos rutas se refieren al mismo archivo o si una usa como directorio un destino que es archivo, `validate` rechaza la configuración. Los nombres `nadir-file` y `nadir-unreadable` están reservados: Nadir los escribe en la carpeta para los casos de `mode: spec`, así que un destino con esos nombres también se rechaza.
 - **`print`** muestra el comando y cada regla de `envar` en una línea: `VAR={{values}}   (8 cases)` si muta una variable, o un `for` si muta varias, sin listarlas:
 
   ```
@@ -294,14 +298,14 @@ Si el programa lee un archivo JSON (una petición con `--file`, una configuraci�
 ```
 
 **`use: json` con `file`:**
-- **`fields`** es obligatorio. Son rutas con puntos, y un número indexa un arreglo (`routes.0.path`). Cada campo tiene que existir en el archivo: un nombre mal escrito da error al validar.
+- **`fields`** es obligatorio. Son rutas con puntos, un número indexa un arreglo (`routes.0.path`) y `*` toma todos sus elementos (`routes.*.path`, con las mismas reglas que en [HTTP](cases.md#mutators-catálogos-de-valores); `flips` cambia el texto propio de cada elemento). Cada campo tiene que existir en el archivo: un nombre mal escrito da error al validar.
 - **Modos:** los de `http`: `edge_cases`, `unconstrained`, los generadores (`alpha`, `alphanum`, `num`, `raw`, `hex`, `base64url`) con `length` o con `flips`, `values` y `path`.
 - **`flips: N`:** reemplaza N caracteres del valor del campo en el archivo ([`flips`](cases.md#flips-cambiar-n-caracteres-del-valor-original)). Cada campo tiene que ser una cadena; uno que no lo es da error al validar.
 - **`mode: schema`:** un archivo no tiene esquema, así que el tipo de cada campo es el que tiene su valor en el archivo. Se envía ausente, `null`, con los demás tipos y, en números, `-1`, `1.5` y un entero desbordado. A diferencia de `http`, no se agrega `schema:rejects-invalid`: un tipo deducido de un ejemplo no obliga al programa a rechazar los demás, así que eso lo decide tu oráculo.
 - **Cada caso cambia un campo.** En la fase aleatoria un caso puede cambiar varios. Si cambia un campo y otro dentro de él, gana el de fuera.
 - **Reserialización:** el archivo cambiado se reescribe con sangría y con las claves en orden alfabético. Un archivo que el caso no cambia conserva sus bytes.
 
-**`use: body` con `file`:** las mismas ediciones aleatorias que en `http` (insertar, borrar, reemplazar, duplicar), sobre el **texto original** del archivo, que tiene que ser UTF-8. Hay a lo sumo uno por paso, y requiere `strategy: fuzz`, salvo un recorrido de `flips` con `each`, que es enumerado. Con `flips: N` en lugar de `edits`, cada caso reemplaza exactamente N caracteres del texto, sin insertar ni borrar: `print` lo muestra como `config.json: {{body num}}   (replaces 1 character per case)`.
+**`use: body` con `file`.** Aplica las mismas ediciones que en `http` sobre el **texto original** del archivo, que tiene que ser UTF-8. Se admite uno por paso. Las ediciones aleatorias requieren `strategy: fuzz`. Los recorridos de `flips` con `each` y los casos de `byte_sizes` se enumeran. Si solo declaras tamaños, puedes usar `strategy: enumerate`. Cada tamaño deja el archivo con exactamente N bytes, con relleno de espacios o recorte. Con `flips: N`, la edición intenta reemplazar N caracteres. [Opciones de `body`](cases.md#use-body-caracteres-aleatorios-en-el-cuerpo-json).
 
 **`file:handled`** es la regla implícita de cada caso que cambió un archivo. Exige que el programa termine limpio, acepte o rechace el archivo. Falla con:
 - `Crash` si es un *panic* (101) o una señal;
@@ -311,7 +315,7 @@ Con `use: json`, tus oráculos del paso **también** juzgan cada caso, como las 
 
 ### `expect`: lo que debe pasar con un archivo alterado
 
-A veces el archivo bueno y el alterado deben dar resultados opuestos: la configuración firmada arranca, pero una cambiada no debe arrancar; la firma copiada se verifica, pero una alterada no debe verificarse. Un oráculo del paso no puede pedir las dos cosas. Para eso, el mutador declara `expect`, que **juzga solo los casos de ese mutador** (los campos que lista un `json`, las ediciones de un `body`) en lugar de tus oráculos. El caso base y los demás mutadores siguen con tus oráculos.
+Es la misma opción que en los pasos `http` (ver [cases.md](cases.md#expect-lo-que-deben-dar-los-casos-de-un-mutador)), aplicada al proceso. A veces el archivo bueno y el alterado deben dar resultados opuestos: la configuración firmada arranca, pero una cambiada no debe arrancar; la firma copiada se verifica, pero una alterada no debe verificarse. Un oráculo del paso no puede pedir las dos cosas. Para eso, el mutador declara `expect`, que **juzga solo los casos de ese mutador** (los campos que lista un `json`, las ediciones de un `body`) en lugar de tus oráculos. El caso base y los demás mutadores siguen con tus oráculos.
 
 ```yaml
 - use: json

@@ -60,6 +60,7 @@ impl Drop for Workspace {
 }
 
 struct Request {
+    method: String,
     path: String,
     body: Value,
     raw_body: Vec<u8>,
@@ -115,6 +116,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
     let mut reader = BufReader::new(stream);
     let mut first_line = String::new();
     reader.read_line(&mut first_line).unwrap();
+    let method = first_line.split_whitespace().next().unwrap().to_string();
     let path = first_line.split_whitespace().nth(1).unwrap().to_string();
     let mut content_length = 0;
     let mut content_type = None;
@@ -140,6 +142,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body).unwrap();
     Request {
+        method,
         path,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
         raw_body: body,
@@ -195,6 +198,17 @@ impl Drop for Service {
         let result = self.worker.take().unwrap().join();
         if !thread::panicking() {
             result.unwrap();
+        }
+    }
+}
+
+fn target_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 1_000) as u16 * 10;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2_000;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
         }
     }
 }
@@ -962,21 +976,29 @@ fn replays_array_and_header_bindings_and_redacts_derived_values() {
         assert!(body.get("note").is_some());
     }
 
-    for (output, declaration) in [
-        ("next_id", json!({"from":"response.body.items[9].id"})),
+    for (output, declaration, exit, outcome) in [
+        ("next_id", json!({"from":"response.body.items[9].id"}), 2, "skipped (required output unavailable)"),
         (
             "header",
             json!({"from":"response.header.x-preview", "when_status":201}),
+            2,
+            "skipped (required output unavailable)",
         ),
     ] {
         let original = steps[0]["outputs"][output].clone();
         steps[0]["outputs"][output] = declaration;
         let experiment = workspace.prepare(&service, 1, steps.clone(), paths.clone());
-        let text = stderr(call("run", &experiment, None), 2);
+        let text = stderr(call("run", &experiment, None), exit);
         let run = read_json(&record_path(&text, "Run record: "));
-        let step = &run["baseline_case"]["step_results"][1];
-        assert_eq!(step["step_id"], "intermediate");
-        assert!(step["outcome"].as_str().unwrap().starts_with("skipped"));
+        for (index, step_id) in [(1, "intermediate"), (2, "summary")] {
+            let step = &run["baseline_case"]["step_results"][index];
+            assert_eq!(step["step_id"], step_id);
+            assert!(step["outcome"].as_str().unwrap().starts_with("skipped"), "{step}");
+        }
+        let intermediate = &run["baseline_case"]["step_results"][1];
+        assert_eq!(intermediate["outcome"], outcome);
+        let expected_verdict = if exit == 0 { "skipped" } else { "inconclusive" };
+        assert!(intermediate["oracle_verdicts"].as_array().unwrap().iter().all(|check| check["verdict"] == expected_verdict), "{intermediate}");
         assert!(captured.try_recv().is_err());
         steps[0]["outputs"][output] = original;
     }
@@ -1587,6 +1609,895 @@ fn a_host_outside_loopback_needs_remote_and_target_stays_local() {
     assert!(local.contains("target starts a local process; base_url must be a loopback address"), "{local}");
 }
 
+const HTTPS_APP: &str = r##"
+import http.server, ssl, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(sys.argv[2], sys.argv[3])
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"##;
+
+#[test]
+fn readiness_requires_an_explicit_path_and_uses_it_from_the_origin_root() {
+    let workspace = Workspace::new();
+    let port = target_port();
+    let marker = workspace.0.join("ready-paths");
+    let script = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Ready(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(sys.argv[2], 'a') as requests:
+            requests.write(self.path + '\n')
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+
+HTTPServer(('127.0.0.1', int(sys.argv[1])), Ready).serve_forever()
+"#;
+    workspace.write("openapi.json", &json!({"openapi":"3.1.0","paths":{}}));
+    let mut document = json!({"version":1,"experiment":{
+        "name":"ready","max_cases":1,
+        "protocols":{"http":{"base_url":format!("http://127.0.0.1:{port}/api?base_marker=1#base_fragment"),"openapi":"openapi.json"}},
+        "target":{"command":["python3","-I","-c",script,"${target.port}",marker]},
+        "steps":[{"id":"local","protocol":"cli","command":["/bin/true"]}]
+    }});
+    for (ready, field) in [
+        (None, "ready"),
+        (Some(json!({})), "path"),
+        (Some(json!({"timeout_ms":500})), "path"),
+        (Some(json!({"path":"health?invalid_marker=1"})), "target.ready.path"),
+    ] {
+        if let Some(ready) = ready {
+            document["experiment"]["target"]["ready"] = ready;
+        }
+        let path = workspace.write("experiment.json", &document);
+        for command in ["validate", "run"] {
+            let output = stderr(call(command, &path, None), 2);
+            assert!(output.contains(field), "{output}");
+            assert!(!output.contains("invalid_marker"), "{output}");
+        }
+        assert!(!marker.exists());
+        assert!(!workspace.0.join(".nadir").exists());
+    }
+    for value in ["/health", "/api/health?explicit_marker=1", "/"] {
+        document["experiment"]["target"]["ready"] = json!({"path":value});
+        let path = workspace.write("experiment.json", &document);
+        let output = stderr(call("run", &path, None), 0);
+        assert!(output.contains(&format!("at http://127.0.0.1:{port}")), "{output}");
+        for marker in ["base_marker", "base_fragment", "explicit_marker"] {
+            assert!(!output.contains(marker), "{output}");
+        }
+    }
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "/health\n/api/health?explicit_marker=1\n/\n");
+}
+
+#[test]
+fn output_status_filters_are_validated_before_execution() {
+    let workspace = Workspace::new();
+    let document = static_validation_fixture(&workspace);
+    for status in [
+        json!(null),
+        json!("200"),
+        json!(200.0),
+        json!(99),
+        json!(600),
+        json!(65636),
+        json!([]),
+        json!([200, "201"]),
+        json!([200, 600]),
+    ] {
+        let mut invalid = document.clone();
+        invalid["experiment"]["steps"][0]["outputs"]["token"]["when_status"] = status;
+        assert_static_rejection(
+            &workspace,
+            &invalid,
+            &["step 'preview'", "outputs.token.when_status", "100 to 599"],
+        );
+    }
+
+    let mut invalid = document.clone();
+    invalid["experiment"]["steps"][1]["outputs"] =
+        json!({"token":{"from":"process.stdout","when_status":200}});
+    assert_static_rejection(
+        &workspace,
+        &invalid,
+        &["step 'worker'", "outputs.token.when_status", "requires protocol: http"],
+    );
+
+    for (status, expected) in [
+        (Some(json!(100)), Some(vec![100])),
+        (Some(json!(599)), Some(vec![599])),
+        (Some(json!([100, 599])), Some(vec![100, 599])),
+        (None, None),
+    ] {
+        let mut valid = document.clone();
+        if let Some(status) = status {
+            valid["experiment"]["steps"][0]["outputs"]["token"]["when_status"] = status;
+        }
+        let path = workspace.write("experiment.json", &valid);
+        let resolved = nadir::config::load_resolved(&path).unwrap();
+        assert_eq!(resolved.experiment.steps[0].outputs[0].when_status, expected);
+    }
+}
+
+#[test]
+fn body_mutators_are_unique_per_step() {
+    let workspace = Workspace::new();
+    let document = static_validation_fixture(&workspace);
+    fs::write(workspace.0.join("input.json"), b"{}").unwrap();
+    fs::write(workspace.0.join("other.json"), b"{}").unwrap();
+
+    let mut http = document.clone();
+    http["experiment"]["steps"][0]["cases"]["mutators"] = json!([
+        {"use":"body","byte_sizes":[1]},
+        {"use":"http","fields":["method"],"mode":"methods"},
+        {"use":"body","byte_sizes":[2]},
+    ]);
+    assert_static_rejection(
+        &workspace,
+        &http,
+        &["step 'preview'", "at most one 'use: body'", "positions 1 and 3"],
+    );
+
+    let mut cli = document.clone();
+    cli["experiment"]["steps"][1]["workdir"] = json!({"copy":["input.json","other.json"]});
+    cli["experiment"]["steps"][1]["cases"]["mutators"] = json!([
+        {"use":"body","file":"input.json","byte_sizes":[1]},
+        {"use":"body","file":"other.json","byte_sizes":[2]},
+    ]);
+    assert_static_rejection(
+        &workspace,
+        &cli,
+        &["step 'worker'", "at most one 'use: body'", "positions 1 and 2"],
+    );
+
+    cli["experiment"]["exploration"] = json!({"strategy":"fuzz","duration_s":1});
+    cli["experiment"]["steps"][0]["cases"]["mutators"] =
+        json!([{"use":"body","byte_sizes":[1],"mode":"alpha","edits":{"max":2}}]);
+    cli["experiment"]["steps"][1]["cases"]["mutators"] =
+        json!([{"use":"body","file":"input.json","byte_sizes":[1],"mode":"alpha","edits":{"max":2}}]);
+    let path = workspace.write("experiment.json", &cli);
+    stderr(call("validate", &path, None), 0);
+}
+
+#[test]
+fn timeouts_require_positive_integers_and_keep_their_defaults() {
+    let workspace = Workspace::new();
+    let document = static_validation_fixture(&workspace);
+    let timeouts = [
+        ("/experiment/protocols/http", "protocols.http.timeout_ms"),
+        ("/experiment/protocols/cli", "protocols.cli.timeout_ms"),
+        ("/experiment/target/ready", "target.ready.timeout_ms"),
+        ("/experiment/steps/1/service/ready", "service.ready.timeout_ms"),
+    ];
+    for (pointer, field) in timeouts {
+        for value in [json!(0), json!(-1), json!(1.5), json!("1"), json!(null)] {
+            let mut invalid = document.clone();
+            let mut expected = vec![field];
+            if value == 0 {
+                expected.push("must be at least 1");
+                if field == "service.ready.timeout_ms" {
+                    expected.push("step 'worker'");
+                }
+            }
+            invalid.pointer_mut(pointer).unwrap()["timeout_ms"] = value;
+            assert_static_rejection(&workspace, &invalid, &expected);
+        }
+    }
+
+    let mut explicit_minimum = document.clone();
+    for (pointer, _) in timeouts {
+        explicit_minimum.pointer_mut(pointer).unwrap()["timeout_ms"] = json!(1);
+    }
+    for (valid, expected) in [(document, [2000, 5000, 10000, 3000]), (explicit_minimum, [1; 4])] {
+        let path = workspace.write("experiment.json", &valid);
+        stderr(call("validate", &path, None), 0);
+        let resolved = nadir::config::load_resolved(&path).unwrap();
+        let experiment = &resolved.experiment;
+        let service = experiment.steps[1].cli.as_ref().unwrap().service.as_ref().unwrap();
+        assert_eq!(
+            [
+                experiment.protocols.http.as_ref().unwrap().timeout_ms,
+                experiment.protocols.cli.as_ref().unwrap().timeout_ms,
+                experiment.target.as_ref().unwrap().ready.timeout_ms,
+                service.ready_timeout.as_millis() as u64,
+            ],
+            expected,
+        );
+    }
+}
+
+fn static_validation_fixture(workspace: &Workspace) -> Value {
+    workspace.write("openapi.json", &json!({"openapi":"3.1.0","paths":preview_operation()}));
+    json!({"version":1,"experiment":{
+        "name":"static-validation","max_cases":3,
+        "protocols":{"http":{"base_url":"http://127.0.0.1:9","openapi":"openapi.json"},"cli":{}},
+        "target":{
+            "command":["/bin/sh","-c","touch target-started"],
+            "ready":{"path":"/health"}
+        },
+        "steps":[
+            {"id":"preview","protocol":"http","operation_id":"preview","body_example":{"token":"x"},
+             "outputs":{"token":{"from":"response.body.token"}}},
+            {"id":"worker","protocol":"cli","command":["/bin/true"],
+             "service":{"ready":{"url":"http://127.0.0.1:9/health"}}}
+        ]
+    }})
+}
+
+fn assert_static_rejection(workspace: &Workspace, document: &Value, expected: &[&str]) {
+    let path = workspace.write("experiment.json", document);
+    for command in ["validate", "run"] {
+        let output = stderr(call(command, &path, None), 2);
+        for fragment in expected {
+            assert!(output.contains(fragment), "missing {fragment:?}: {output}");
+        }
+    }
+    assert!(!workspace.0.join("target-started").exists());
+    assert!(!workspace.0.join(".nadir").exists());
+    assert!(!workspace.0.join("artifacts").exists());
+}
+
+#[test]
+fn environment_defaults_belong_to_the_reference() {
+    let workspace = Workspace::new();
+    let name = "NADIR_TEST_PER_REFERENCE_DEFAULT";
+    let step = |id: &str, expression: String, expected: &str| {
+        json!({
+            "id":id,"protocol":"cli","command":["/bin/sh","-c","printf %s \"$CHOICE\""],
+            "env":{"CHOICE":expression},
+            "oracles":[{"id":"expected","use":"assert","select":"process.stdout","expect":{"equals":expected}}]
+        })
+    };
+    let document = |steps| json!({"version":1,"experiment":{
+        "name":"env-defaults","max_cases":1,"protocols":{},"steps":steps
+    }});
+    for configured in [None, Some(""), Some("configured")] {
+        let expected = configured.filter(|value| !value.is_empty());
+        let path = workspace.write("experiment.json", &document(vec![
+            step("first", format!("${{env.{name}:-first-value}}"), expected.unwrap_or("first-value")),
+            step("second", format!("${{env.{name}:-second-value}}"), expected.unwrap_or("second-value")),
+        ]));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nadir"));
+        command.arg("run").arg(&path).env_remove(name);
+        if let Some(value) = configured {
+            command.env(name, value);
+        }
+        let output = stderr(command.output().unwrap(), 0);
+        let run = read_json(&record_path(&output, "Run record: "));
+        assert_eq!(run["status"], "passed");
+    }
+
+    let mut hidden = document(vec![
+        step("first", format!("${{env.{name}:-first-value}}"), "other"),
+        step("second", format!("${{env.{name}:-second-value}}"), "other"),
+    ]);
+    hidden["experiment"]["hidden"] = json!([name]);
+    let path = workspace.write("hidden.json", &hidden);
+    let output = stderr(Command::new(env!("CARGO_BIN_EXE_nadir"))
+        .arg("run").arg(&path).env_remove(name).output().unwrap(), 1);
+    let saved = fs::read_to_string(record_path(&output, "Run record: ")).unwrap();
+    for evidence in [&output, &saved] {
+        assert!(evidence.contains("[hidden]"));
+        assert!(!evidence.contains("first-value") && !evidence.contains("second-value"));
+    }
+
+    let workspace = Workspace::new();
+    let path = workspace.write("experiment.json", &document(vec![
+        step("first", format!("${{env.{name}:-first-value}}"), "first-value"),
+        step("second", format!("${{env.{name}}}"), ""),
+    ]));
+    for args in [&["validate", "--runtime"][..], &["run"][..]] {
+        let output = stderr(Command::new(env!("CARGO_BIN_EXE_nadir"))
+            .args(args).arg(&path).env_remove(name).output().unwrap(), 2);
+        assert!(output.contains("step 'second'") && output.contains(name), "{output}");
+    }
+    assert!(!workspace.0.join(".nadir").exists());
+}
+
+#[test]
+fn runtime_checks_copy_overrides_before_sending_any_request() {
+    let workspace = Workspace::new();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = observed.clone();
+    let service = Service::start(move |request| {
+        let header = request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("X-Probe")).unwrap();
+        requests.lock().unwrap().push((request.path, header.1.clone()));
+        Some(Reply::empty(200))
+    });
+    let path = workspace.prepare(&service, 1, json!([{
+        "id":"parallel","protocol":"http","operation_id":"getItem",
+        "bind":{"path.id":"base","header.X-Probe":"${env.NADIR_TEST_UNUSED_OVERRIDE_BASE}"},
+        "concurrent":{"variants":[
+            {"path.id":"first","header.x-probe":"first-value"},
+            {"path.id":"${env.NADIR_TEST_REQUIRED_COPY}","header.x-probe":"second-value"}
+        ]}
+    }]), items_operation());
+    let execute = |args: &[&str], code| {
+        stderr(Command::new(env!("CARGO_BIN_EXE_nadir"))
+            .args(args).arg(&path)
+            .env_remove("NADIR_TEST_REQUIRED_COPY")
+            .env_remove("NADIR_TEST_UNUSED_OVERRIDE_BASE")
+            .output().unwrap(), code)
+    };
+    for args in [&["validate", "--runtime"][..], &["run"][..]] {
+        let output = execute(args, 2);
+        for fragment in ["step 'parallel'", "concurrent copy 2", "NADIR_TEST_REQUIRED_COPY"] {
+            assert!(output.contains(fragment), "{output}");
+        }
+    }
+    assert!(observed.lock().unwrap().is_empty());
+    assert!(!workspace.0.join(".nadir").exists());
+
+    let mut document = read_json(&path);
+    document["experiment"]["steps"][0]["concurrent"]["variants"][1]["path.id"] =
+        json!("${env.NADIR_TEST_REQUIRED_COPY:-second}");
+    fs::write(&path, document.to_string()).unwrap();
+    execute(&["validate", "--runtime"], 0);
+    execute(&["run"], 0);
+    let mut observed = observed.lock().unwrap().clone();
+    observed.sort_unstable();
+    assert_eq!(observed, [
+        ("/items/first".into(), "first-value".into()),
+        ("/items/second".into(), "second-value".into()),
+    ]);
+}
+
+#[test]
+fn workdir_destination_collisions_are_rejected_for_target_and_cli() {
+    let workspace = Workspace::new();
+    let document = static_validation_fixture(&workspace);
+    fs::write(workspace.0.join("first.txt"), "first").unwrap();
+    fs::write(workspace.0.join("second.txt"), "second").unwrap();
+    for (first, second, error) in [
+        ("data", "data", "refer to the same file"),
+        ("./nested//data", "nested/data", "refer to the same file"),
+        ("data", "data/child", "cannot contain destination"),
+        ("data/child", "data", "cannot contain destination"),
+    ] {
+        let workdir = json!({"copy":[
+            {"from":"first.txt","to":first},
+            {"from":"second.txt","to":second}
+        ]});
+        let mut target = document.clone();
+        target["experiment"]["target"]["workdir"] = workdir.clone();
+        assert_static_rejection(&workspace, &target, &["target.workdir.copy", error, first, second]);
+        let mut cli = document.clone();
+        cli["experiment"]["steps"][1]["workdir"] = workdir;
+        assert_static_rejection(&workspace, &cli, &["step 'worker'", "workdir.copy", error, first, second]);
+    }
+    let mut valid = document;
+    valid["experiment"]["target"]["workdir"] = json!({"copy":[
+        {"from":"first.txt","to":"data/a"},
+        {"from":"second.txt","to":"data/b"}
+    ]});
+    let path = workspace.write("valid.json", &valid);
+    stderr(call("validate", &path, None), 0);
+}
+
+#[test]
+fn url_diagnostics_omit_credential_and_location_markers() {
+    let workspace = Workspace::new();
+    let fixture = RawOrigin("http://127.0.0.1:9");
+    let path = workspace.prepare(&fixture, 1, json!([{
+        "id":"local","protocol":"cli","command":["/bin/true"]
+    }]), json!({}));
+    let mut doc = read_json(&path);
+    let secret_url = "https://synthetic-user:synthetic-password@127.0.0.1:9/synthetic-path?synthetic-query#synthetic-fragment";
+    for (base_url, service_url) in [(secret_url, None), ("https://127.0.0.1:9", Some(secret_url))] {
+        doc["experiment"]["adapters"]["http"]["base_url"] = json!(base_url);
+        if let Some(url) = service_url {
+            doc["experiment"]["steps"][0]["service"] = json!({"ready":{"url":url}});
+        }
+        let path = workspace.write("invalid.json", &doc);
+        let output = stderr(call("validate", &path, None), 2);
+        assert!(output.contains("credentials in URLs are not allowed"), "{output}");
+        assert!(!output.contains("synthetic-"), "{output}");
+    }
+    for invalid in ["ftp://127.0.0.1/synthetic-path?synthetic-query", "invalid synthetic-url"] {
+        doc["experiment"]["adapters"]["http"]["base_url"] = json!(invalid);
+        let path = workspace.write("invalid.json", &doc);
+        let output = stderr(call("validate", &path, None), 2);
+        assert!(output.contains("protocols.http.base_url"), "{output}");
+        assert!(!output.contains("synthetic-"), "{output}");
+    }
+    doc["experiment"]["steps"][0].as_object_mut().unwrap().remove("service");
+    doc["experiment"]["adapters"]["http"]["base_url"] = json!("https://127.0.0.1:9/synthetic-path?synthetic-query#synthetic-fragment");
+    doc["experiment"]["adapters"]["http"]["tls_skip_verify"] = json!(true);
+    let path = workspace.write("tls.json", &doc);
+    let output = stderr(Command::new(env!("CARGO_BIN_EXE_nadir"))
+        .args(["validate", "--runtime"]).arg(&path).output().unwrap(), 0);
+    assert!(output.contains("warning: TLS verification is off for https://127.0.0.1:9"), "{output}");
+    assert!(!output.contains("synthetic-"), "{output}");
+}
+
+fn tls_fixture(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls").join(name).display().to_string()
+}
+
+fn https_experiment(workspace: &Workspace, port: u16, http: Value, target: bool) -> PathBuf {
+    fs::write(workspace.0.join("https.py"), HTTPS_APP).unwrap();
+    workspace.write("openapi.yaml", &json!({"openapi": "3.1.0", "paths": items_operation()}));
+    let mut experiment = json!({
+        "version": 1,
+        "experiment": {
+            "name": "https", "max_cases": 1,
+            "protocols": {"http": http},
+            "steps": [{"id": "item", "protocol": "http", "operation_id": "getItem", "bind": {"path.id": "abc"}}]
+        }
+    });
+    experiment["experiment"]["protocols"]["http"]["base_url"] = json!(format!("https://127.0.0.1:{port}"));
+    experiment["experiment"]["protocols"]["http"]["openapi"] = json!("openapi.yaml");
+    if target {
+        experiment["experiment"]["target"] = json!({
+            "command": ["/usr/bin/env", "python3", "-I", "https.py", "${target.port}", tls_fixture("server.pem"), tls_fixture("server.key")],
+            "ready": {"path": "/items/abc"}
+        });
+    }
+    workspace.write("experiment.yaml", &experiment)
+}
+
+#[test]
+fn service_readiness_reports_last_failure_and_replays_it() {
+    let workspace = Workspace::new();
+    let unavailable = Service::start(|_| Some(Reply::empty(503)));
+    let slow = Service::start(|_| {
+        let mut reply = Reply::empty(200);
+        reply.delay_before_headers = Duration::from_millis(500);
+        Some(reply)
+    });
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+
+    let experiment = |origin: &str, timeout_ms| {
+        workspace.write("service.json", &json!({"version":1,"experiment":{
+            "name":"readiness-diagnostics","max_cases":1,"protocols":{},
+            "steps":[{
+                "id":"serve","protocol":"cli","command":["/bin/sleep","10"],
+                "service":{"ready":{
+                    "url":format!("{origin}/private-path?query=private-marker"),
+                    "timeout_ms":timeout_ms
+                }}
+            }]
+        }}))
+    };
+    for (origin, message, failure) in [
+        (&unavailable.origin, "HTTP 503", json!({"kind":"http_status","status":503})),
+        (&refused, "connection_failed", json!({"kind":"transport","reason":"connection_failed"})),
+        (&slow.origin, "timeout", json!({"kind":"transport","reason":"timeout"})),
+    ] {
+        let path = experiment(origin, 250);
+        let output = stderr(call("run", &path, None), 2);
+        let diagnostic = format!("step serve: last readiness probe: {message}");
+        assert!(output.contains(&diagnostic), "{output}");
+        assert!(!output.contains("private-"), "{output}");
+        let run_file = record_path(&output, "Run record: ");
+        let case_file = run_file.with_file_name("cases").join("0000.json");
+        let saved = read_json(&case_file);
+        assert_eq!(saved["step_results"][0]["readiness_failure"], failure);
+        if origin == &unavailable.origin {
+            let replay = stderr(call("replay", &path, Some(&case_file)), 2);
+            assert!(replay.contains(&diagnostic), "{replay}");
+            assert!(!replay.contains("private-"), "{replay}");
+        }
+    }
+
+    let mut first_request = true;
+    let recovers = Service::start(move |_| {
+        let status = if first_request { 503 } else { 204 };
+        first_request = false;
+        Some(Reply::empty(status))
+    });
+    let path = experiment(&recovers.origin, 1500);
+    let output = stderr(call("run", &path, None), 0);
+    assert!(!output.contains("last readiness probe"), "{output}");
+    let run_file = record_path(&output, "Run record: ");
+    let run = read_json(&run_file);
+    assert!(run["baseline_case"]["step_results"][0].get("readiness_failure").is_none());
+}
+
+#[test]
+fn target_readiness_reports_tls_failure_without_the_probe_url() {
+    let workspace = Workspace::new();
+    let port = target_port();
+    let experiment = https_experiment(&workspace, port, json!({}), true);
+    let mut config = read_json(&experiment);
+    config["experiment"]["target"]["ready"] =
+        json!({"path":"/private-path?query=private-marker","timeout_ms":1000});
+    let path = workspace.write("experiment.yaml", &config);
+    let output = stderr(call("run", &path, None), 2);
+    assert!(output.contains("target not ready"), "{output}");
+    assert!(output.contains("last readiness probe: tls_failed"), "{output}");
+    assert!(!output.contains("private-"), "{output}");
+    assert_eq!(fs::read_dir(workspace.0.join(".nadir/runs")).unwrap().count(), 0);
+}
+
+#[test]
+fn https_targets_and_services_are_reached_when_verification_is_skipped() {
+    let workspace = Workspace::new();
+    let port = target_port();
+    let experiment = https_experiment(&workspace, port, json!({"tls_skip_verify": true}), true);
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(text.contains(&format!("warning: TLS verification is off for https://127.0.0.1:{port}")), "{text}");
+    assert!(text.contains("Findings: 0"), "{text}");
+
+    let mut server = Command::new("python3")
+        .args(["-I", workspace.0.join("https.py").to_str().unwrap(), &port.to_string(), &tls_fixture("server.pem"), &tls_fixture("server.key")])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let verified = https_experiment(&workspace, port, json!({}), false);
+    let refused = stderr(call("run", &verified, None), 2);
+    assert!(refused.contains("Stop reason: BaselineIncomplete"), "{refused}");
+    assert!(refused.contains("tls_failed"), "{refused}");
+    let skipped = https_experiment(&workspace, port, json!({"tls_skip_verify": true}), false);
+    assert!(stderr(call("run", &skipped, None), 0).contains("Findings: 0"));
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    let service = workspace.write("service.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "https-service", "max_cases": 1, "protocols": {},
+            "steps": [{
+                "id": "serve", "protocol": "cli",
+                "command": ["/usr/bin/env", "python3", "-I", "https.py", port.to_string(), tls_fixture("server.pem"), tls_fixture("server.key")],
+                "env": {"PATH": "/usr/bin:/bin"},
+                "service": {"ready": {"url": format!("https://127.0.0.1:{port}/"), "tls_skip_verify": true, "timeout_ms": 5000}},
+                "oracles": [{"id": "ready", "use": "assert", "select": "process.ready", "expect": {"equals": true}}]
+            }]
+        }
+    }));
+    let text = stderr(call("run", &service, None), 0);
+    assert!(text.contains("Findings: 0"), "{text}");
+
+    let plain = workspace.write("plain.yaml", &json!({
+        "version": 1,
+        "experiment": {
+            "name": "plain", "max_cases": 1,
+            "protocols": {"http": {"base_url": "http://127.0.0.1:8080", "openapi": "openapi.yaml", "tls_skip_verify": true}},
+            "steps": [{"id": "item", "protocol": "http", "operation_id": "getItem", "bind": {"path.id": "abc"}}]
+        }
+    }));
+    assert!(stderr(call("validate", &plain, None), 2).contains("tls_skip_verify only applies to an https base_url"));
+}
+
+fn records_operations() -> Value {
+    json!({"/records": {
+        "post": {
+            "operationId": "createRecord",
+            "requestBody": {"content": {"application/json": {"schema": {
+                "type": "object", "properties": {"title": {"type": "string"}}
+            }}}},
+            "responses": {"200": {"description": "OK"}, "405": {"description": "Method"}, "415": {"description": "Type"}}
+        },
+        "get": {"operationId": "listRecords", "responses": {"200": {"description": "OK"}}}
+    }})
+}
+
+#[test]
+fn methods_content_type_and_exact_body_sizes_are_enumerated_cases() {
+    let workspace = Workspace::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let service = Service::start(move |request| {
+        let status = if request.method == "PUT" {
+            500
+        } else if request.method != "POST" {
+            405
+        } else if request.content_type.as_deref() != Some("application/json") {
+            415
+        } else {
+            200
+        };
+        captured.lock().unwrap().push((request.method, request.content_type, request.content_type_count, request.raw_body.len()));
+        Some(Reply::json(status, json!({})))
+    });
+    let experiment = workspace.prepare(&service, 20, json!([{
+        "id": "create", "protocol": "http", "operation_id": "createRecord", "print": true,
+        "body_example": {"title": "x"},
+        "cases": {"mutators": [
+            {"use": "http", "fields": ["method"], "mode": "methods"},
+            {"use": "http", "fields": ["header.Content-Type"], "mode": "absent"},
+            {"use": "http", "fields": ["header.Content-Type"], "values": ["text/plain"]},
+            {"use": "body", "byte_sizes": [0, 100, 101]}
+        ]},
+        "oracles": [{"id": "status", "use": "assert", "select": "response.status", "expect": {"one_of": [200, 405, 415]}}]
+    }]), records_operations());
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(text.contains("{{methods}} /records"), "{text}");
+    assert!(text.contains("body: sizes 0, 100, 101 bytes"), "{text}");
+    assert!(text.contains(r#"status · create · method = "PUT"   (was: "POST") · HTTP 500"#), "{text}");
+
+    let requests = seen.lock().unwrap().clone();
+    let methods: std::collections::BTreeSet<&str> = requests.iter().map(|(method, ..)| method.as_str()).collect();
+    assert_eq!(methods.into_iter().collect::<Vec<_>>(), ["DELETE", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]);
+    assert!(requests.iter().any(|(method, content_type, count, _)| method == "POST" && content_type.is_none() && *count == 0), "{requests:?}");
+    assert!(requests.iter().any(|(_, content_type, count, _)| content_type.as_deref() == Some("text/plain") && *count == 1), "{requests:?}");
+    assert!(requests.iter().all(|(_, _, count, _)| *count <= 1), "{requests:?}");
+    for size in [0, 100, 101] {
+        assert!(requests.iter().any(|(method, _, _, length)| method == "POST" && *length == size), "{size}: {requests:?}");
+    }
+
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    assert!(stderr(call("replay", &experiment, Some(&crashes[0])), 1).contains(r#"change: method = "PUT"   (was: "POST")"#));
+
+    let empty = workspace.prepare(&service, 5, json!([{
+        "id": "create", "protocol": "http", "operation_id": "createRecord",
+        "cases": {"mutators": [{"use": "body", "byte_sizes": [64]}]}
+    }]), records_operations());
+    seen.lock().unwrap().clear();
+    stderr(call("run", &empty, None), 0);
+    assert!(seen.lock().unwrap().iter().any(|(_, _, _, length)| *length == 64), "an empty example body still gets its size");
+
+    for mutator in [
+        json!({"use": "http", "fields": ["method"], "values": ["PATCH"]}),
+        json!({"use": "http", "fields": ["method"], "mode": "values", "values": ["PATCH"]}),
+    ] {
+        let listed = workspace.prepare(&service, 5, json!([{
+            "id": "create", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "x"},
+            "cases": {"mutators": [mutator]}
+        }]), records_operations());
+        seen.lock().unwrap().clear();
+        stderr(call("run", &listed, None), 0);
+        let methods: Vec<String> = seen.lock().unwrap().iter().map(|(method, ..)| method.clone()).collect();
+        assert_eq!(methods, ["POST", "PATCH"], "only the listed methods, without edge cases");
+    }
+}
+
+#[test]
+fn http_method_and_byte_size_options_are_checked() {
+    let workspace = Workspace::new();
+    let service = Service::start(move |_| Some(Reply::json(200, json!({}))));
+    let check = |mutator: Value, expected: &str| {
+        let experiment = workspace.prepare(&service, 5, json!([{
+            "id": "create", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "x"},
+            "cases": {"mutators": [mutator]}
+        }]), records_operations());
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(expected), "{expected}: {output}");
+    };
+    check(json!({"use": "http", "fields": ["method"], "mode": "raw"}), "the http field method takes mode: methods or values");
+    check(json!({"use": "http", "fields": ["method"]}), "the http field method takes mode: methods or values");
+    check(json!({"use": "http", "fields": ["method"], "mode": "values"}), "the http field method takes mode: methods or values");
+    check(json!({"use": "http", "fields": ["method"], "values": ["TRACE"]}), "malformed methods belong to use: malform");
+    check(json!({"use": "http", "fields": ["method", "header.X"], "mode": "methods"}), "the http field method goes in a mutator of its own");
+    check(json!({"use": "http", "fields": ["header.X"], "mode": "methods"}), "mode: methods only applies to the http field method");
+    check(json!({"use": "body", "byte_sizes": []}), "byte_sizes must list at least one size");
+    check(json!({"use": "body", "byte_sizes": [10, 10]}), "byte_sizes lists a size twice");
+    check(json!({"use": "body", "byte_sizes": [67108865]}), "over the limit");
+    check(json!({"use": "json", "fields": ["title"], "byte_sizes": [10]}), "byte_sizes is an option of use: body");
+}
+
+#[test]
+fn a_mutator_expectation_judges_only_its_own_http_cases() {
+    let workspace = Workspace::new();
+    let service = Service::start(move |request| {
+        let status = if request.method == "PUT" {
+            500
+        } else if request.method != "POST" {
+            405
+        } else if request.content_type.as_deref() != Some("application/json") {
+            415
+        } else if request.raw_body.len() > 100 {
+            413
+        } else if request.raw_body.is_empty() || request.body.get("title") == Some(&json!("x")) {
+            200
+        } else {
+            400
+        };
+        Some(Reply::json(status, json!({})))
+    });
+    let experiment = workspace.prepare(&service, 80, json!([{
+        "id": "create", "protocol": "http", "operation_id": "createRecord", "print": true,
+        "body_example": {"title": "x"},
+        "cases": {"mutators": [
+            {"use": "http", "fields": ["method"], "mode": "methods", "expect": {"select": "response.status", "equals": 405}},
+            {"use": "http", "fields": ["header.Content-Type"], "mode": "absent", "expect": {"select": "response.status", "equals": 415}},
+            {"use": "body", "byte_sizes": [0, 101], "expect": "refuses"},
+            {"use": "json", "fields": ["title"], "expect": "refuses"}
+        ]},
+        "oracles": [{"id": "base-ok", "use": "assert", "select": "response.status", "expect": {"equals": 200}}]
+    }]), records_operations());
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+
+    assert!(text.contains(r#"http:expect · create · method = "PUT"   (was: "POST") · HTTP 500"#), "{text}");
+    assert!(text.contains("http:refuses · create · body size 0 · HTTP 200"), "{text}");
+    assert!(!text.contains("body size 101 ·") && !text.contains("title ="), "{text}");
+    assert!(text.contains("expected a refusal: an HTTP 4xx"), "{text}");
+    assert!(!text.contains("rule base-ok: fail"), "{text}");
+    assert!(text.contains("Findings: 2"), "{text}");
+
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(crashes.len(), 2, "{crashes:?}");
+    let method = crashes.iter().find(|crash| read_json(crash).to_string().contains("http:expect")).expect("an http:expect crash");
+    assert!(stderr(call("replay", &experiment, Some(method)), 1).contains(r#"change: method = "PUT"   (was: "POST")"#));
+}
+
+#[test]
+fn http_mutator_expectations_are_checked() {
+    let workspace = Workspace::new();
+    let service = Service::start(move |_| Some(Reply::json(200, json!({}))));
+    let prepare = |mutators: Value| workspace.prepare(&service, 5, json!([{
+        "id": "create", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "x"},
+        "cases": {"mutators": mutators}
+    }]), records_operations());
+    let header = |expect: Value| json!({"use": "http", "fields": ["header.X"], "values": ["a"], "expect": expect});
+    let cases = [
+        (json!([header(json!({"select": "process.exit_code", "equals": 1}))]), "incompatible with protocol 'http'"),
+        (json!([header(json!("refuses")), header(json!({"select": "response.status", "equals": 400}))]),
+            "http field 'header.X' has a different 'expect' in more than one mutator"),
+        (json!([{"use": "headers", "fields": ["X"], "values": ["a"], "expect": "refuses"}]), "expect is an option of use: json, http and body"),
+        (json!([{"use": "json", "keys": ["title"], "rename_to": ["t"], "expect": "refuses"}]), "use expect_status for key renames"),
+    ];
+    for (mutators, expected) in cases {
+        let output = stderr(call("validate", &prepare(mutators), None), 2);
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    stderr(call("validate", &prepare(json!([header(json!("refuses")), header(json!("refuses"))])), None), 0);
+}
+
+fn signing_operations() -> Value {
+    json!({
+        "/sign": {"post": {
+            "operationId": "sign",
+            "responses": {"200": {"description": "OK"}}
+        }},
+        "/verify": {"post": {
+            "operationId": "verify",
+            "requestBody": {"content": {"application/json": {"schema": {
+                "type": "object", "properties": {"kid": {"type": "string"}, "signature": {"type": "string"}}
+            }}}},
+            "responses": {"200": {"description": "OK"}, "400": {"description": "Bad"}}
+        }}
+    })
+}
+
+type SigningEvents = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+fn signing_service(length_only: bool) -> (Service, SigningEvents) {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = events.clone();
+    let service = Service::start(move |request| {
+        let mut events = log.lock().unwrap();
+        if request.path == "/sign" {
+            let signature = format!("sig-{:04}.payload.c2lnbmF0dXJl", events.len());
+            events.push(("sign".into(), signature.clone()));
+            return Some(Reply::json(200, json!({"kid": "k1", "signature": signature})));
+        }
+        let Some(signature) = request.body.get("signature").and_then(Value::as_str).map(str::to_owned) else {
+            return Some(Reply::json(400, json!({"error": "signature"})));
+        };
+        let issued = events.iter().any(|(kind, issued)| {
+            kind == "sign" && if length_only { issued.len() == signature.len() } else { *issued == signature }
+        });
+        let kid = request.body.get("kid").and_then(Value::as_str).unwrap_or_default().to_owned();
+        events.push((format!("verify {kid}"), signature));
+        Some(Reply::json(200, json!({"valid": if issued { "ok" } else { "fail" }})))
+    });
+    (service, events)
+}
+
+fn signing_steps(mutators: Value) -> Value {
+    json!([
+        {"id": "sign", "protocol": "http", "operation_id": "sign",
+         "outputs": {"kid": {"from": "response.body.kid"}, "signature": {"from": "response.body.signature"}}},
+        {"id": "verify", "protocol": "http", "operation_id": "verify", "print": true,
+         "bind": {"body.kid": "${steps.sign.outputs.kid}", "body.signature": "${steps.sign.outputs.signature}"},
+         "cases": {"mutators": mutators},
+         "oracles": [{"id": "base-valid", "use": "assert", "select": "response.body.valid", "expect": {"equals": "ok"}}]}
+    ])
+}
+
+fn never_valid() -> Value {
+    json!({"when": {"select": "response.status", "equals": 200}, "select": "response.body.valid", "equals": "fail", "kind": "security"})
+}
+
+#[test]
+fn flips_corrupt_the_value_each_case_receives_from_the_previous_step() {
+    let workspace = Workspace::new();
+    let (service, events) = signing_service(false);
+    let experiment = workspace.prepare(&service, 40, signing_steps(json!([
+        {"use": "json", "fields": ["signature"], "mode": "base64url", "flips": {"min": 1, "max": 3, "each": 2}, "expect": never_valid()},
+        {"use": "json", "fields": ["signature"], "mode": "schema", "expect": never_valid()}
+    ])), signing_operations());
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(text.contains("Findings: 0"), "{text}");
+    assert!(text.contains("signature: base64url, replaces 1 to 3 characters of the value from ${steps.sign.outputs.signature}, 2 cases each"), "{text}");
+
+    let events = events.lock().unwrap().clone();
+    let mut distances = Vec::new();
+    for pair in events.windows(2) {
+        let [(first, issued), (second, sent)] = pair else { continue };
+        if first != "sign" || second != "verify k1" || sent.len() != issued.len() {
+            continue;
+        }
+        distances.push(issued.chars().zip(sent.chars()).filter(|(left, right)| left != right).count());
+    }
+    distances.sort_unstable();
+    assert_eq!(distances, [0, 1, 1, 2, 2, 3, 3], "{events:?}");
+}
+
+#[test]
+fn a_flipped_value_from_a_previous_step_replays_on_a_new_value() {
+    let workspace = Workspace::new();
+    let (service, events) = signing_service(true);
+    let experiment = workspace.prepare(&service, 20, signing_steps(json!([
+        {"use": "json", "fields": ["signature"], "mode": "base64url", "flips": {"min": 1, "max": 1, "each": 1}, "expect": never_valid()}
+    ])), signing_operations());
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(text.contains("http:expect · verify · body.signature: 1 character flipped (value from ${steps.sign.outputs.signature})"), "{text}");
+    assert!(!text.contains("payload.c2ln"), "the change line shows no value: {text}");
+
+    let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    let issued_before = events.lock().unwrap().iter().filter(|(kind, _)| kind == "sign").count();
+    let replay = stderr(call("replay", &experiment, Some(&crashes[0])), 1);
+    assert!(replay.contains("change: body.signature: 1 character flipped"), "{replay}");
+    let events = events.lock().unwrap().clone();
+    let (_, fresh) = events.iter().rev().find(|(kind, _)| kind == "sign").unwrap();
+    let (_, sent) = events.last().unwrap();
+    assert!(events.iter().filter(|(kind, _)| kind == "sign").count() > issued_before, "replay signs again");
+    assert_eq!(fresh.chars().zip(sent.chars()).filter(|(left, right)| left != right).count(), 1, "{events:?}");
+}
+
+#[test]
+fn only_a_bind_to_a_previous_output_can_be_mutated() {
+    let workspace = Workspace::new();
+    let service = Service::start(move |_| Some(Reply::json(200, json!({}))));
+    let check = |steps: Value, expected: Option<&str>| {
+        let experiment = workspace.prepare(&service, 5, steps, signing_operations());
+        match expected {
+            Some(expected) => {
+                let output = stderr(call("validate", &experiment, None), 2);
+                assert!(output.contains(expected), "{expected}: {output}");
+            }
+            None => {
+                stderr(call("validate", &experiment, None), 0);
+            }
+        }
+    };
+    let flips = json!([{"use": "json", "fields": ["signature"], "mode": "base64url", "flips": 2}]);
+    let mut literal = signing_steps(flips.clone());
+    literal[1]["bind"]["body.signature"] = json!("fixed");
+    check(literal, Some("which is also bound (only a bind to a previous step's output"));
+    let mut env = signing_steps(flips.clone());
+    env[1]["bind"]["body.signature"] = json!("${env.HOME}");
+    check(env, Some("which is also bound"));
+    let mut secret = signing_steps(flips.clone());
+    secret[0]["outputs"]["signature"]["secret"] = json!(true);
+    check(secret.clone(), Some("field 'signature' comes from a secret output; flips would reveal most of it"));
+    secret[1]["cases"]["mutators"] = json!([{"use": "json", "fields": ["signature"], "mode": "edge_cases"}]);
+    check(secret, None);
+    let mut header = signing_steps(json!([{"use": "http", "fields": ["header.X-Sig"], "mode": "raw", "flips": 2}]));
+    header[1]["bind"]["header.X-Sig"] = json!("${steps.sign.outputs.signature}");
+    check(header, None);
+}
+
 #[test]
 fn http_mutator_fields_are_checked() {
     let workspace = Workspace::new();
@@ -1599,8 +2510,8 @@ fn http_mutator_fields_are_checked() {
         let output = stderr(call("validate", &experiment, None), 2);
         assert!(output.contains(expected), "{expected}: {output}");
     };
-    check(json!({"use":"http", "fields":["X-Key"]}), "must start with header. or path.");
-    check(json!({"use":"http", "fields":["query.q"]}), "must start with header. or path.");
+    check(json!({"use":"http", "fields":["X-Key"]}), "must be method or start with header. or path.");
+    check(json!({"use":"http", "fields":["query.q"]}), "must be method or start with header. or path.");
     check(json!({"use":"http", "fields":["path.nope"]}), "path parameter 'nope' is not in the path");
     check(json!({"use":"http", "fields":["header.Bad Name"]}), "invalid header name 'Bad Name'");
     check(json!({"use":"http", "fields":["header.X-Key"], "values":[1]}), "values must be strings");
@@ -1750,6 +2661,34 @@ impl Drop for RawService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.worker.take().unwrap().join();
+    }
+}
+
+#[test]
+fn incomplete_http_raw_response_cannot_pass_an_assertion() {
+    let service = RawService::start(|_| {
+        Some(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{}".to_vec())
+    });
+    let workspace = Workspace::new();
+    let mut steps = vec![json!({
+        "id":"read","protocol":"http_raw","operation_id":"probe",
+        "oracles":[{"id":"ok","use":"assert","select":"response.status","expect":{"equals":200}}]
+    })];
+    for expected_exit in [2, 1] {
+        let experiment = workspace.prepare(&RawOrigin(&service.origin), 1, json!(steps),
+            json!({"/probe":operation("get", "probe", json!({"200":{"description":"OK"}}))}));
+        let output = stderr(call("run", &experiment, None), expected_exit);
+        let run = read_json(&record_path(&output, "Run record: "));
+        let response = run["baseline_case"]["step_results"].as_array().unwrap().last().unwrap();
+        assert_eq!(response["outcome"], "transport_error");
+        assert_eq!(response["transport_reason"], "body_read_failed");
+        assert_eq!(response["transport_phase"], "during_body_read");
+        assert_eq!(response["oracle_verdicts"], json!([]));
+        assert_eq!(response["extracted_outputs"], json!({}));
+        steps.insert(0, json!({
+            "id":"first","protocol":"cli","command":["/bin/true"],
+            "oracles":[{"id":"confirmed","use":"assert","select":"process.exit_code","expect":{"equals":1}}]
+        }));
     }
 }
 
@@ -2802,7 +3741,7 @@ fn envfile_replay_checks_the_saved_base_and_keeps_legacy_selection() {
     fs::write(&second_source, "SECOND=base\n").unwrap();
     let observations = workspace.0.join("observations.txt");
     let target_starts = workspace.0.join("target-starts.txt");
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = target_port();
     workspace.write("openapi.yaml", &json!({"openapi": "3.1.0", "paths": {}}));
     let target_script = r#"
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -2837,7 +3776,7 @@ with open(sys.argv[1], "a") as observations:
             }},
             "target": {
                 "command": ["python3", "-I", "-c", target_script, "${target.port}", target_starts],
-                "ready": {"timeout_ms": 3000}
+                "ready": {"path": "/", "timeout_ms": 3000}
             },
             "steps": [{
                 "id": "app",
@@ -2943,7 +3882,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Ready).serve_fore
 #[test]
 fn service_steps_start_with_spec_violations_and_judge_the_refusal() {
     let workspace = Workspace::new();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = target_port();
     fs::write(workspace.0.join("service.py"), ENV_SERVICE).unwrap();
     fs::write(workspace.0.join("data-source.txt"), "data").unwrap();
     fs::write(workspace.0.join(".env"), "MODE=dev\nLEVEL=info\nTOKEN=abcd\nPORT_HINT=x\nSECRET=super-secret-value\n").unwrap();
@@ -3042,6 +3981,60 @@ fn json_file_experiment(workspace: &Workspace, mutators: Value, exploration: Val
 }
 
 #[test]
+fn capped_variants_keep_their_order_numbers_and_replay_identity() {
+    let workspace = Workspace::new();
+    workspace.write("config.json", &json!({"name":"baseline"}));
+    fs::write(workspace.0.join("values.txt"), "baseline\nAlpha\nAlpha\nBeta\n").unwrap();
+
+    for (limit, expected_variants, stop) in [
+        (1, &[][..], "MaxCasesReached"),
+        (2, &[(2, "Alpha")][..], "MaxCasesReached"),
+        (4, &[(2, "Alpha"), (4, "Beta")][..], "EnumerationComplete"),
+    ] {
+        let path = workspace.write("experiment.json", &json!({"version":1,"experiment":{
+            "name":"bounded-plan","max_cases":limit,"protocols":{},
+            "steps":[{
+                "id":"app","protocol":"cli","command":["/bin/true"],"env":{"LABEL":"base"},
+                "workdir":{"copy":["config.json"]},
+                "cases":{"mutators":[
+                    {"use":"json","file":"config.json","fields":["name"],"path":"values.txt"},
+                    {"use":"envar","variables":["LABEL"],"values":["variant"]}
+                ]}
+            }]
+        }}));
+        let output = stderr(call("run", &path, None), 0);
+        if limit < 4 {
+            assert!(output.contains(&format!("Enumeration cases: {} of 3", limit - 1)), "{output}");
+        } else {
+            assert!(output.contains("Enumeration cases: 3"), "{output}");
+        }
+        let run_file = record_path(&output, "Run record: ");
+        let run = read_json(&run_file);
+        assert_eq!(run["stop_reason"], stop);
+        assert_eq!(run["counters"]["cases_executed"], limit);
+        assert_eq!(run["baseline_case"]["case_number"], 0);
+        assert_eq!(run["cases"].as_array().unwrap().len(), (limit - 1) as usize);
+        for (index, &(line, value)) in expected_variants.iter().enumerate() {
+            let number = index + 1;
+            let case = &run["cases"][index];
+            assert_eq!(case["case_number"], number);
+            let variant_id = &case["regression_plan"]["variant"]["variant_id"];
+            assert_eq!(variant_id["kind"], "line");
+            assert_eq!(variant_id["option"]["line"], line);
+
+            let saved = run_file.with_file_name("cases").join(format!("{number:04}.json"));
+            let replay = stderr(call("replay", &path, Some(&saved)), 0);
+            assert!(replay.contains(&format!("change: config.json:name = \"{value}\"")), "{replay}");
+        }
+        if limit == 4 {
+            let envar = &run["cases"][2];
+            assert_eq!(envar["case_number"], 3);
+            assert_eq!(envar["regression_plan"]["envar"]["variable"], "LABEL");
+        }
+    }
+}
+
+#[test]
 fn json_file_mutations_change_one_field_per_case_and_judge_how_the_program_ends() {
     let workspace = Workspace::new();
     let (experiment, seen) = json_file_experiment(&workspace, json!([
@@ -3107,6 +4100,128 @@ fn a_random_case_says_what_it_changed_in_the_crash_line_the_record_and_replay() 
     assert!(changes[0].as_str().unwrap().starts_with("config.json:limit = -"), "{record}");
     let replayed = stderr(call("replay", &experiment, Some(&crashes[0])), 1);
     assert!(replayed.contains(&format!("change: {}", changes[0].as_str().unwrap())), "{replayed}");
+}
+
+#[test]
+fn replay_verifies_body_and_fuzz_sources_before_launch() {
+    for (mutator, exploration, max_cases, case_kind, legacy_version) in [
+        (
+            json!({"use":"body","file":"config.json","byte_sizes":[3],"expect":"refuses"}),
+            json!({"strategy":"enumerate"}),
+            2,
+            "body_case",
+            9,
+        ),
+        (
+            json!({"use":"json","file":"config.json","fields":["token"],"path":"values.txt","expect":"refuses"}),
+            json!({"strategy":"fuzz","duration_s":10,"max_execs":2,"seed":3}),
+            1,
+            "fuzz",
+            2,
+        ),
+    ] {
+        let workspace = Workspace::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let target_marker = workspace.0.join("target-started");
+        let step_marker = workspace.0.join("step-started");
+        let base = workspace.0.join("base.json");
+        let values = workspace.0.join("values.txt");
+        let original_base = br#"{"token":"fixture"}"#;
+        let original_values = b"alternate\n";
+        fs::write(&base, original_base).unwrap();
+        fs::write(&values, original_values).unwrap();
+        let script = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Ready(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+open(sys.argv[2], "a").close()
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Ready).serve_forever()
+"#;
+        workspace.write("openapi.json", &json!({"openapi":"3.1.0","paths":{}}));
+        let experiment = workspace.write("experiment.json", &json!({"version":1,"experiment":{
+            "name":"replay-sources","max_cases":max_cases,"exploration":exploration,
+            "protocols":{"http":{"base_url":format!("http://{address}"),"openapi":"openapi.json"}},
+            "target":{
+                "command":["python3","-I","-c",script,"${target.port}",target_marker],
+                "ready":{"path":"/health"}
+            },
+            "steps":[{
+                "id":"app","protocol":"cli",
+                "command":["/bin/sh","-c","touch \"$1\"","sh",step_marker],
+                "workdir":{"copy":[{"from":"base.json","to":"config.json"}]},
+                "cases":{"mutators":[mutator]}
+            }]
+        }}));
+        stderr(call("run", &experiment, None), 1);
+        let record_path = fs::read_dir(workspace.0.join("artifacts/crashes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| read_json(path)["regression_plan"][case_kind].is_object())
+            .expect("a saved mutation case");
+        let record = read_json(&record_path);
+        let sources = &record["regression_plan"]["source_fingerprints"]["app"];
+        assert_eq!(record["artifact_version"], 10);
+        assert_eq!(sources["base.json"].as_str().unwrap().len(), 64);
+        assert_eq!(sources["values.txt"].is_string(), case_kind == "fuzz");
+        let replayed = stderr(call("replay", &experiment, Some(&record_path)), 1);
+        assert!(!replayed.contains("sources are unverified"));
+        fs::remove_file(&target_marker).unwrap();
+        fs::remove_file(&step_marker).unwrap();
+
+        let reject = |path: &Path, fragments: &[&str]| {
+            let output = stderr(call("replay", &experiment, Some(path)), 2);
+            for fragment in fragments {
+                assert!(output.contains(fragment), "missing {fragment:?} in {output}");
+            }
+            assert!(!target_marker.exists());
+            assert!(!step_marker.exists());
+        };
+
+        fs::write(&base, br#"{"token":"changed"}"#).unwrap();
+        reject(&record_path, &["source fingerprint", "base.json", "step 'app'"]);
+        fs::remove_file(&base).unwrap();
+        reject(&record_path, &["base.json", "step 'app'"]);
+        fs::write(&base, original_base).unwrap();
+        if case_kind == "fuzz" {
+            fs::write(&values, b"other\n").unwrap();
+            reject(&record_path, &["source fingerprint", "values.txt", "step 'app'"]);
+            fs::write(&values, original_values).unwrap();
+            workspace.write(
+                "openapi.json",
+                &json!({"openapi":"3.1.0","paths":{},"info":{"title":"changed","version":"1"}}),
+            );
+            reject(&record_path, &["contract has changed", "openapi.json"]);
+            workspace.write("openapi.json", &json!({"openapi":"3.1.0","paths":{}}));
+        }
+
+        let mut malformed = record.clone();
+        malformed["regression_plan"]["source_fingerprints"]["app"]["base.json"] = json!("bad");
+        let malformed_path = workspace.write("malformed.json", &malformed);
+        reject(&malformed_path, &["invalid source fingerprint", "base.json", "step 'app'"]);
+
+        malformed["regression_plan"]["source_fingerprints"] = json!({});
+        let omitted_source = workspace.write("omitted-source.json", &malformed);
+        reject(&omitted_source, &["source fingerprint", "base.json", "step 'app'"]);
+
+        let mut older = record;
+        older["regression_plan"].as_object_mut().unwrap().remove("source_fingerprints");
+        let missing = workspace.write("missing-fingerprints.json", &older);
+        reject(&missing, &["version 10 requires source_fingerprints"]);
+
+        older["artifact_version"] = json!(legacy_version);
+        let older_path = workspace.write("legacy.json", &older);
+        let output = stderr(call("replay", &experiment, Some(&older_path)), 1);
+        assert!(output.contains("Original mutation sources are unverified"), "{output}");
+        assert!(target_marker.exists());
+        assert!(step_marker.exists());
+    }
 }
 
 #[test]
@@ -3273,7 +4388,7 @@ fn envar_and_body_sweeps_are_enumerated_cases_too() {
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert!(!crashes.is_empty());
     for crash in &crashes {
-        assert_eq!(read_json(crash)["artifact_version"], 9);
+        assert_eq!(read_json(crash)["artifact_version"], 10);
         stderr(call("replay", &experiment, Some(crash)), 1);
     }
 }
@@ -3485,7 +4600,7 @@ fn file_expectations_are_checked() {
         (json!([json_with(json!({"select": "response.status", "equals": 1}))]), "incompatible with protocol 'cli'"),
         (json!([json_with(json!({"select": "process.exit_code", "equals": 1, "kind": "loud"}))]), "expect kind 'loud' is unknown"),
         (json!([json_with(json!("refuses")), json_with(json!({"select": "process.exit_code", "equals": 1}))]), "field 'a' of c.json has a different 'expect' in more than one mutator"),
-        (json!([{"use": "envar", "variables": ["V"], "mode": "absent", "expect": "refuses"}]), "expect is an option of use: json and body with file"),
+        (json!([{"use": "envar", "variables": ["V"], "mode": "absent", "expect": "refuses"}]), "expect is an option of use: json, http and body in http steps, and of use: json and body in cli steps"),
     ];
     for (mutators, expected) in cases {
         let experiment = workspace.write("experiment.yaml", &json!({
@@ -3516,4 +4631,1022 @@ fn file_expectations_are_checked() {
         }
     }));
     stderr(call("validate", &experiment, None), 0);
+}
+
+fn round_trip_paths() -> Value {
+    json!({
+        "/encrypt/{kid}": {"post": {
+            "operationId": "encrypt",
+            "parameters": [{"name": "kid", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+            "responses": {"200": {"description": "OK"}}
+        }},
+        "/decrypt": operation("post", "decrypt", json!({"200": {"description": "OK"}}))
+    })
+}
+
+fn round_trip_steps(sent: Value, expect: Value) -> Value {
+    json!([
+        {"id":"encrypt", "protocol":"http", "operation_id":"encrypt",
+         "body_example":{"plaintext":"hola"}, "bind":{"path.kid":"k 1"},
+         "outputs":{
+            "sent": sent,
+            "kid": {"from":"request.path.kid", "when_status":200},
+            "envelope": {"from":"response.body.envelope", "when_status":200},
+            "nonce": {"from":"response.body.nonce", "when_status":200}
+         },
+         "cases":{"mutators":[{"use":"json", "fields":["plaintext"], "values":["alpha", "broken"]}]}},
+        {"id":"decrypt", "protocol":"http", "operation_id":"decrypt",
+         "bind":{"body.envelope":"${steps.encrypt.outputs.envelope}", "body.kid":"${steps.encrypt.outputs.kid}"},
+         "oracles":[{"id":"round-trip", "use":"assert",
+            "when":{"select":"response.status", "equals":200},
+            "select":"response.body.plaintext", "expect": expect}]}
+    ])
+}
+
+#[test]
+fn oracles_compare_with_values_a_previous_step_sent_or_received() {
+    let workspace = Workspace::new();
+    let service = Service::start(|request| match request.path.as_str() {
+        "/encrypt/k%201" => Some(Reply::json(200, json!({
+            "envelope": format!("enc:{}", request.body["plaintext"].as_str().unwrap()),
+            "nonce": "fixed-nonce"
+        }))),
+        "/decrypt" => {
+            assert_eq!(request.body["kid"], "k 1");
+            let plaintext = request.body["envelope"].as_str().unwrap().trim_start_matches("enc:").to_owned();
+            let plaintext = if plaintext == "broken" { "BROKEN".to_owned() } else { plaintext };
+            Some(Reply::json(200, json!({"plaintext": plaintext})))
+        }
+        other => panic!("unexpected path {other}"),
+    });
+    let sent = json!({"from":"request.body.plaintext", "when_status":200});
+    let expect = json!({"equals":"${steps.encrypt.outputs.sent}"});
+    let experiment = workspace.prepare(&service, 10, round_trip_steps(sent.clone(), expect.clone()), round_trip_paths());
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let verdicts: Vec<&Value> = run["cases"].as_array().unwrap().iter()
+        .map(|case| &case["step_results"][1]["oracle_verdicts"][0])
+        .filter(|check| check["oracle_id"] == "round-trip" && check["verdict"] == "fail")
+        .collect();
+    assert_eq!(verdicts.len(), 1, "{run}");
+    assert_eq!(verdicts[0]["expected"], "\"broken\"");
+    assert_eq!(verdicts[0]["observed"], "\"BROKEN\"");
+    let path = record_path(&text, "case record: ");
+    assert!(stderr(call("replay", &experiment, Some(&path)), 1).contains("round-trip"));
+
+    let mut secret = sent.clone();
+    secret["secret"] = json!(true);
+    let experiment = workspace.prepare(&service, 10, round_trip_steps(secret, expect.clone()), round_trip_paths());
+    let text = stderr(call("run", &experiment, None), 1);
+    let case = read_json(&record_path(&text, "case record: "));
+    let check = &case["step_results"][1]["oracle_verdicts"][0];
+    assert_eq!((check["expected"].as_str(), check["observed"].as_str()), (Some("[hidden]"), Some("[hidden]")), "{case}");
+
+    let never = json!({"from":"request.body.plaintext", "when_status":201});
+    let experiment = workspace.prepare(&service, 1, round_trip_steps(never, expect), round_trip_paths());
+    let text = stderr(call("run", &experiment, None), 2);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let check = &run["baseline_case"]["step_results"][1]["oracle_verdicts"][0];
+    assert_eq!(check["verdict"], "inconclusive", "{run}");
+    assert_eq!(check["expected"], "${steps.encrypt.outputs.sent} (unavailable)");
+
+    let mut steps = round_trip_steps(sent, json!({"equals":200}));
+    steps[1]["oracles"] = json!([{"id":"fresh-nonce", "use":"assert",
+        "select":"steps.encrypt.response.body.nonce", "expect":{"not_equals":"fixed-nonce"}},
+        {"id":"nonce-differs", "use":"assert", "select":"response.status",
+         "expect":{"not_equals":"${steps.encrypt.outputs.nonce}"}}]);
+    steps[0]["cases"] = json!({"mutators":[]});
+    let experiment = workspace.prepare(&service, 1, steps, round_trip_paths());
+    let text = stderr(call("run", &experiment, None), 1);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let checks = &run["baseline_case"]["step_results"][1]["oracle_verdicts"];
+    assert_eq!(checks[0]["verdict"], "fail", "{run}");
+    assert_eq!(checks[0]["expected"], "not \"fixed-nonce\"");
+    assert_eq!(checks[1]["verdict"], "pass", "{run}");
+}
+
+#[test]
+fn request_outputs_and_expected_references_are_validated_before_execution() {
+    let workspace = Workspace::new();
+    let document = static_validation_fixture(&workspace);
+    let rejections = [
+        (json!({"token":{"from":"request.header.X-Key"}}), 0, "request headers cannot be outputs"),
+        (json!({"token":{"from":"request.query.a"}}), 0, "unknown request selector"),
+        (json!({"token":{"from":"request.body.token"}}), 1, "needs an http step"),
+    ];
+    for (outputs, step, fragment) in rejections {
+        let mut invalid = document.clone();
+        invalid["experiment"]["steps"][step]["outputs"] = outputs;
+        assert_static_rejection(&workspace, &invalid, &[fragment]);
+    }
+    let oracle = |expect: Value| json!([{"id":"same", "use":"assert", "select":"process.stdout", "expect": expect}]);
+    for (expect, fragment) in [
+        (json!({"equals":"${steps.preview.outputs.missing}"}), "missing"),
+        (json!({"equals":"${steps.later.outputs.token}"}), "later"),
+        (json!({"equals":"x-${steps.preview.outputs.token}"}), "not one whole"),
+        (json!({"one_of":["a", "${env.HOME}"]}), "cannot be an expected value"),
+        (json!({"equals":"a", "not_equals":"b"}), "not_equals"),
+    ] {
+        let mut invalid = document.clone();
+        invalid["experiment"]["steps"][1]["oracles"] = oracle(expect);
+        assert_static_rejection(&workspace, &invalid, &["step 'worker'", fragment]);
+    }
+    let mut invalid = document.clone();
+    invalid["experiment"]["steps"][0]["oracles"] = json!([{"id":"same", "use":"assert",
+        "select":"response.status", "expect":{"equals":"${steps.worker.outputs.token}"}}]);
+    assert_static_rejection(&workspace, &invalid, &["step 'preview'", "worker"]);
+    let mut invalid = document.clone();
+    invalid["experiment"]["steps"][0]["cases"] = json!({"mutators":[{"use":"json", "fields":["token"], "values":["y"],
+        "expect":{"select":"response.status", "equals":"${steps.preview.outputs.token}"}}]});
+    assert_static_rejection(&workspace, &invalid, &["only an oracle's expect supports"]);
+
+    let mut valid = document.clone();
+    valid["experiment"]["steps"][0]["outputs"]["sent"] = json!({"from":"request.body.token"});
+    valid["experiment"]["steps"][1]["oracles"] = oracle(json!({"not_equals":"${steps.preview.outputs.sent}"}));
+    let path = workspace.write("experiment.json", &valid);
+    stderr(call("validate", &path, None), 0);
+}
+
+#[test]
+fn a_base_case_with_an_unexpected_upstream_status_is_incomplete() {
+    for status in [400, 503] {
+        let workspace = Workspace::new();
+        let service = Service::start(move |request| {
+            assert_eq!(request.path, "/items/producer");
+            Some(Reply::empty(status))
+        });
+        let path = workspace.prepare(&service, 1, json!([
+            {"id":"producer","protocol":"http","operation_id":"getItem","bind":{"path.id":"producer"},
+             "outputs":{"value":{"from":"response.body.value","when_status":200}}},
+            {"id":"consumer","protocol":"http","operation_id":"getItem",
+             "bind":{"path.id":"consumer","header.X-Value":"${steps.producer.outputs.value}"},
+             "oracles":[{"id":"ok","use":"assert","select":"response.status","expect":{"equals":200}}]}
+        ]), items_operation());
+        let output = stderr(call("run", &path, None), 2);
+        let run = read_json(&record_path(&output, "Run record: "));
+        assert_eq!(run["status"], "incomplete");
+        assert_eq!(run["stop_reason"], "BaselineIncomplete");
+        assert_eq!(run["counters"]["requests_sent"], 1);
+        assert_eq!(run["baseline_case"]["step_results"][1]["oracle_verdicts"][0]["verdict"], "inconclusive");
+    }
+}
+
+#[test]
+fn an_empty_experiment_is_rejected_before_reserving_a_run() {
+    let workspace = Workspace::new();
+    let path = workspace.write("empty.json", &json!({"version":1,"experiment":{
+        "name":"empty","max_cases":1,"protocols":{},"steps":[]
+    }}));
+    for subcommand in ["validate", "run"] {
+        let output = stderr(call(subcommand, &path, None), 2);
+        assert!(output.contains("experiment.steps must contain at least one step"), "{output}");
+    }
+    assert!(!workspace.0.join(".nadir").exists());
+    let raw = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let error = nadir::experiment::resolve_experiment(raw, &Default::default(), &workspace.0)
+        .unwrap_err();
+    assert!(error.to_string().contains("experiment.steps must contain at least one step"));
+}
+
+#[test]
+fn concurrent_response_limits_prevent_a_pass_at_every_copy_position() {
+    let workspace = Workspace::new();
+    let service = Service::start(|request| {
+        let reply = if request.path == "/items/large" {
+            Reply { body: vec![b'x'; 270 * 1024], ..Reply::empty(200) }
+        } else {
+            Reply::empty(200)
+        };
+        Some(reply)
+    });
+    for oracles in [
+        json!([]),
+        json!([{"id":"ok","use":"assert","select":"response.status","expect":{"equals":200}}]),
+    ] {
+        for index in 0..3 {
+            let mut variants = vec![json!({}); 3];
+            variants[index] = json!({"path.id":"large"});
+            let path = workspace.prepare(&service, 1, json!([{
+                "id":"check","protocol":"http","operation_id":"getItem","bind":{"path.id":"small"},
+                "concurrent":{"variants":variants},"oracles":oracles
+            }]), items_operation());
+            let output = stderr(call("run", &path, None), 2);
+            let run = read_json(&record_path(&output, "Run record: "));
+            assert_eq!(run["status"], "incomplete");
+            assert_eq!(run["counters"]["requests_sent"], 3);
+            assert_eq!(
+                run["baseline_case"]["step_results"][0]["copies"][index]["outcome"],
+                "response_limit",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_target_exit_after_a_complete_response_is_a_saved_finding() {
+    let workspace = Workspace::new();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let script = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os, sys
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "1")
+        self.end_headers()
+        self.wfile.write(b"x")
+        self.wfile.flush()
+        if self.path == "/items/complete":
+            os._exit(7)
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+    let path = workspace.prepare(&RawOrigin(&format!("http://127.0.0.1:{port}")), 1, json!([
+        {"id":"request","protocol":"http","operation_id":"getItem","bind":{"path.id":"complete"}},
+        {"id":"wait","protocol":"cli","command":["/bin/sleep","0.15"]}
+    ]), items_operation());
+    let mut config = read_json(&path);
+    config["experiment"]["target"] = json!({
+        "command":["python3","-I","-c",script,"${target.port}"],
+        "ready":{"path":"/health"}
+    });
+    let path = workspace.write("experiment.yaml", &config);
+    let output = stderr(call("run", &path, None), 1);
+    let run = read_json(&record_path(&output, "Run record: "));
+    assert_eq!(run["status"], "failed");
+    assert_eq!(run["stop_reason"], "ProcessExit");
+    assert_eq!(run["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(run["findings"][0]["kind"], "process_exit");
+    assert_eq!(run["findings"][0]["exit_code"], 7);
+    assert_eq!(run["baseline_case"]["process_exit"]["step_id"], "request");
+    assert_eq!(run["baseline_case"]["step_results"][0]["outcome"], "completed");
+}
+
+#[test]
+fn a_step_skipped_because_a_previous_step_refused_the_input_keeps_the_run_complete() {
+    let workspace = Workspace::new();
+    let service = Service::start(|request| match request.path.as_str() {
+        "/encrypt/k%201" if request.body["plaintext"] == "refused" => Some(Reply::json(400, json!({"error": "bad plaintext"}))),
+        "/encrypt/k%201" => Some(Reply::json(200, json!({
+            "envelope": format!("enc:{}", request.body["plaintext"].as_str().unwrap()),
+            "nonce": "n"
+        }))),
+        "/decrypt" => Some(Reply::json(200, json!({
+            "plaintext": request.body["envelope"].as_str().unwrap().trim_start_matches("enc:")
+        }))),
+        other => panic!("unexpected path {other}"),
+    });
+    let mut steps = round_trip_steps(
+        json!({"from":"request.body.plaintext", "when_status":200}),
+        json!({"equals":"${steps.encrypt.outputs.sent}"}),
+    );
+    steps[0]["cases"]["mutators"][0]["values"] = json!(["alpha", "refused"]);
+    steps[0]["oracles"] = json!([{
+        "id":"allowed-status", "use":"assert", "select":"response.status", "expect":{"one_of":[200,400]}
+    }]);
+    let paths = round_trip_paths();
+    let mut document_paths = paths.clone();
+    document_paths["/encrypt/{kid}"]["post"]["responses"]["400"] = json!({"description": "Bad request"});
+    let experiment = workspace.prepare(&service, 10, steps, document_paths);
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(!text.contains("step decrypt: skipped"), "{text}");
+    let run = read_json(&record_path(&text, "Run record: "));
+    let refused: Vec<&Value> = run["cases"].as_array().unwrap().iter()
+        .map(|case| &case["step_results"][1])
+        .filter(|step| step["outcome"] == "skipped (a previous step refused the input)")
+        .collect();
+    assert_eq!(refused.len(), 1, "{run}");
+    assert!(refused[0]["oracle_verdicts"].as_array().unwrap().iter().all(|check| check["verdict"] == "skipped"));
+    let completed = run["cases"].as_array().unwrap().iter()
+        .filter(|case| case["step_results"][1]["oracle_verdicts"][0]["verdict"] == "pass")
+        .count();
+    assert_eq!(completed, run["cases"].as_array().unwrap().len() - 1, "{run}");
+    assert_eq!(run["status"], "passed");
+}
+
+const STATEFUL_TARGET: &str = r#"
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+log, refuse_marker = sys.argv[2], sys.argv[3]
+if refuse_marker != "-":
+    if os.path.exists(refuse_marker):
+        sys.exit(1)
+    open(refuse_marker, "w").close()
+with open(log, "a") as seen:
+    seen.write(os.getcwd() + "\n")
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.headers.get("X-Note") == "crash":
+            os._exit(3)
+        with open("counter.txt") as counter:
+            count = int(counter.read()) + 1
+        with open("counter.txt", "w") as counter:
+            counter.write(str(count))
+        body = ('{"count": %d}' % count).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+
+fn stateful_experiment(workspace: &Workspace, target: Value, notes: Value) -> PathBuf {
+    let port = target_port();
+    fs::write(workspace.0.join("server.py"), STATEFUL_TARGET).unwrap();
+    fs::write(workspace.0.join("counter.txt"), "0").unwrap();
+    workspace.write("openapi.json", &json!({"openapi":"3.1.0","paths":{
+        "/bump": operation("post", "bump", json!({"200":{"description":"OK"}}))
+    }}));
+    let mut target = target;
+    target["ready"] = json!({"path":"/ready"});
+    workspace.write("experiment.json", &json!({"version":1,"experiment":{
+        "name":"stateful","max_cases":10,
+        "protocols":{"http":{"base_url":format!("http://127.0.0.1:{port}"),"openapi":"openapi.json"}},
+        "target": target,
+        "steps":[{"id":"bump","protocol":"http","operation_id":"bump",
+            "cases":{"mutators":[{"use":"http","fields":["header.X-Note"],"values": notes}]},
+            "oracles":[{"id":"first-write","use":"assert","select":"response.body.count","expect":{"equals":1}}]}]
+    }}))
+}
+
+fn stateful_target(workspace: &Workspace, refuse_marker: &str, extra: Value) -> Value {
+    let log = workspace.0.join("cwd.log");
+    let mut target = json!({"command":["python3","-I","server.py","${target.port}",log, refuse_marker]});
+    for (key, value) in extra.as_object().unwrap() {
+        target[key] = value.clone();
+    }
+    target
+}
+
+#[test]
+fn a_target_workdir_isolates_state_per_run_or_per_case_and_is_removed() {
+    let workspace = Workspace::new();
+    let copy = json!({"copy":["server.py","counter.txt"]});
+    let seen_dirs = || fs::read_to_string(workspace.0.join("cwd.log")).unwrap_or_default().lines().map(PathBuf::from).collect::<Vec<_>>();
+
+    let experiment = stateful_experiment(&workspace, stateful_target(&workspace, "-", json!({"workdir": copy})), json!(["a", "b"]));
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(text.contains("(state: fresh_each_run)"), "{text}");
+    let run = read_json(&record_path(&text, "Run record: "));
+    assert_eq!(run["target_state_policy"], "fresh_each_run");
+    assert_eq!(fs::read_to_string(workspace.0.join("counter.txt")).unwrap(), "0");
+    let dirs = seen_dirs();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert!(dirs[0] != workspace.0 && !dirs[0].exists(), "{dirs:?}");
+    let failed = record_path(&text, "case record: ");
+    stderr(call("replay", &experiment, Some(&failed)), 0);
+    assert!(seen_dirs().iter().all(|dir| !dir.exists()));
+
+    fs::remove_file(workspace.0.join("cwd.log")).unwrap();
+    let experiment = stateful_experiment(
+        &workspace,
+        stateful_target(&workspace, "-", json!({"workdir": copy, "restart": "each_case"})),
+        json!(["a", "crash", "b"]),
+    );
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(text.contains("(state: fresh_each_case)"), "{text}");
+    assert!(!text.contains("Stop reason: ProcessExit"), "{text}");
+    let run = read_json(&record_path(&text, "Run record: "));
+    assert_eq!(run["target_state_policy"], "fresh_each_case");
+    let executed = run["counters"]["cases_executed"].as_u64().unwrap() as usize;
+    assert_eq!(run["findings"].as_array().unwrap().len(), 1, "{run}");
+    assert_eq!(run["findings"][0]["kind"], "process_exit");
+    let cases = run["cases"].as_array().unwrap();
+    assert_eq!(cases.len() + 1, executed);
+    let crash = cases.iter().position(|case| case["process_exit"].is_object()).unwrap();
+    assert!(crash + 1 < cases.len(), "the crash was the last case");
+    let passed = cases.iter().filter(|case| case["step_results"][0]["oracle_verdicts"][0]["verdict"] == "pass").count();
+    assert_eq!(passed, cases.len() - 1, "{run}");
+    let dirs = seen_dirs();
+    assert_eq!(dirs.len(), executed, "{dirs:?}");
+    assert!(dirs.iter().all(|dir| !dir.exists()), "{dirs:?}");
+    assert_eq!(fs::read_to_string(workspace.0.join("counter.txt")).unwrap(), "0");
+
+    let experiment = stateful_experiment(&workspace, stateful_target(&workspace, "-", json!({})), json!(["a"]));
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(!text.contains("(state:"), "{text}");
+    assert_eq!(read_json(&record_path(&text, "Run record: "))["target_state_policy"], "best_effort");
+    let executed = read_json(&record_path(&text, "Run record: "))["counters"]["cases_executed"].to_string();
+    assert_eq!(fs::read_to_string(workspace.0.join("counter.txt")).unwrap(), executed);
+}
+
+#[test]
+fn replay_checks_target_state_before_launch_and_allows_a_program_update() {
+    let workspace = Workspace::new();
+    let target = stateful_target(&workspace, "-", json!({
+        "workdir":{"copy":["server.py","counter.txt"],"program_files":["server.py"]},
+        "restart":"each_case"
+    }));
+    let path = stateful_experiment(&workspace, target, json!([]));
+    let mut experiment = read_json(&path);
+    experiment["experiment"]["max_cases"] = json!(1);
+    fs::write(&path, experiment.to_string()).unwrap();
+
+    let output = stderr(call("run", &path, None), 0);
+    let run = record_path(&output, "Run record: ");
+    let case = run.with_file_name("cases").join("0000.json");
+    let record = read_json(&case);
+    assert_eq!(record["artifact_version"], 11);
+    let state = &record["regression_plan"]["target_state"];
+    assert_eq!(state["case_version"], 2);
+    assert_eq!(state["fingerprints"].as_object().unwrap().len(), 1);
+    assert_eq!(state["fingerprints"]["counter.txt"].as_str().unwrap().len(), 64);
+    let starts = || fs::read_to_string(workspace.0.join("cwd.log")).unwrap().lines().count();
+    assert_eq!(starts(), 1);
+
+    fs::write(workspace.0.join("counter.txt"), "8").unwrap();
+    let output = stderr(call("replay", &path, Some(&case)), 2);
+    assert!(output.contains("target state fingerprint for 'counter.txt'"), "{output}");
+    fs::remove_file(workspace.0.join("counter.txt")).unwrap();
+    let output = stderr(call("replay", &path, Some(&case)), 2);
+    assert!(output.contains("counter.txt"), "{output}");
+    assert_eq!(starts(), 1);
+    fs::write(workspace.0.join("counter.txt"), "0").unwrap();
+
+    let mut legacy = record.clone();
+    legacy["regression_plan"].as_object_mut().unwrap().remove("target_state");
+    let missing = workspace.write("missing.json", &legacy);
+    let output = stderr(call("replay", &path, Some(&missing)), 2);
+    assert!(output.contains("version 11 requires target_state"), "{output}");
+    assert_eq!(starts(), 1);
+
+    fs::write(workspace.0.join("server.py"), format!("{STATEFUL_TARGET}\n")).unwrap();
+    stderr(call("replay", &path, Some(&case)), 0);
+    assert_eq!(starts(), 2);
+
+    legacy["artifact_version"] = json!(2);
+    let legacy = workspace.write("legacy.json", &legacy);
+    let output = stderr(call("replay", &path, Some(&legacy)), 0);
+    assert!(output.contains("Original target state is unverified (legacy record)"), "{output}");
+    assert_eq!(starts(), 3);
+}
+
+#[test]
+fn repeated_random_target_exits_count_once_per_execution_and_keep_one_sample() {
+    let workspace = Workspace::new();
+    let target = stateful_target(&workspace, "-", json!({
+        "workdir":{"copy":["server.py","counter.txt"]},
+        "restart":"each_case"
+    }));
+    let path = stateful_experiment(&workspace, target, json!(["fixture"]));
+    let fixture = STATEFUL_TARGET.replace(
+        "self.headers.get(\"X-Note\") == \"crash\"",
+        "self.headers.get(\"X-Note\") is not None",
+    );
+    fs::write(workspace.0.join("server.py"), fixture).unwrap();
+    let mut experiment = read_json(&path);
+    experiment["experiment"]["max_cases"] = json!(1);
+    experiment["experiment"]["exploration"] =
+        json!({"strategy":"fuzz","seed":3,"duration_s":15,"max_execs":6});
+    experiment["experiment"]["steps"][0]["cases"]["mutators"][0]["mode"] = json!("alpha");
+    experiment["experiment"]["steps"][0]["cases"]["mutators"][0]["length"] = json!({"reference":6});
+    fs::write(&path, experiment.to_string()).unwrap();
+
+    let output = stderr(call("run", &path, None), 1);
+    let run_file = record_path(&output, "Run record: ");
+    let run = read_json(&run_file);
+    assert_eq!(run["stop_reason"], "MaxExecsReached");
+    assert_eq!(run["fuzz"]["executed"], 6);
+    assert_eq!(run["fuzz"]["kept"], 1);
+    assert_eq!(run["findings"].as_array().unwrap().len(), 1, "{run}");
+    assert_eq!(run["findings"][0]["kind"], "process_exit");
+    assert_eq!(run["findings"][0]["occurrence_count"], 6);
+    assert_eq!(run["cases"].as_array().unwrap().len(), 1);
+
+    let crashes = workspace.0.join("artifacts/crashes");
+    let mut published: Vec<_> = fs::read_dir(&crashes).unwrap().map(|entry| entry.unwrap().path()).collect();
+    published.sort_unstable();
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert_eq!(published[0].extension().unwrap(), "json");
+    assert_eq!(published[1].extension().unwrap(), "yaml");
+    let sample = run_file.with_file_name("cases").join("0001.json");
+    assert_eq!(read_json(&published[0])["case_id"], read_json(&sample)["case_id"]);
+    stderr(call("replay", &path, Some(&sample)), 1);
+}
+
+#[test]
+fn a_target_that_does_not_restart_stops_the_run_and_keeps_earlier_cases() {
+    let workspace = Workspace::new();
+    let marker = workspace.0.join("started-once");
+    let target = stateful_target(&workspace, marker.to_str().unwrap(),
+        json!({"workdir":{"copy":["server.py","counter.txt"]}, "restart":"each_case"}));
+    let mut target = target;
+    target["ready"] = json!({"path":"/ready", "timeout_ms": 1500});
+    let experiment = stateful_experiment(&workspace, target, json!(["a", "b"]));
+    let text = stderr(call("run", &experiment, None), 2);
+    assert!(text.contains("Stop reason: TargetRestartFailed"), "{text}");
+    assert!(text.contains("target: "), "{text}");
+    let run = read_json(&record_path(&text, "Run record: "));
+    assert_eq!(run["stop_reason"], "TargetRestartFailed");
+    assert_eq!(run["baseline_case"]["step_results"][0]["oracle_verdicts"][0]["verdict"], "pass");
+}
+
+#[test]
+fn cli_workdir_copies_cannot_use_the_names_nadir_writes_itself() {
+    let workspace = Workspace::new();
+    let document = static_validation_fixture(&workspace);
+    for name in ["nadir-file", "nadir-unreadable", "./nadir-file"] {
+        let mut invalid = document.clone();
+        invalid["experiment"]["steps"][1]["workdir"] = json!({"copy": [{"from": "openapi.json", "to": name}]});
+        assert_static_rejection(&workspace, &invalid, &["step 'worker'", "is reserved"]);
+    }
+    let mut valid = document.clone();
+    valid["experiment"]["steps"][1]["workdir"] = json!({"copy": [{"from": "openapi.json", "to": "nadir-file.json"}]});
+    let path = workspace.write("experiment.json", &valid);
+    stderr(call("validate", &path, None), 0);
+}
+
+#[test]
+fn target_workdir_and_restart_are_validated_before_execution() {
+    let workspace = Workspace::new();
+    let copy = json!({"copy":["server.py"]});
+    for (extra, fragment) in [
+        (json!({"restart":"sometimes"}), "'sometimes' is unknown"),
+        (json!({"restart":"each_case"}), "each_case needs target.workdir"),
+        (json!({"workdir": copy, "cwd": "."}), "cannot be combined with target.cwd"),
+        (json!({"workdir":{"copy":["absent.db"]}}), "'absent.db' is not a file next to the experiment"),
+        (json!({"workdir":{"copy":[{"from":"server.py","to":"../escape.py"}]}}), "must be a relative path without '..'"),
+        (json!({"workdir":{"copy":["server.py"],"program_files":["not-copied.py"]}}), "must be a destination of workdir.copy"),
+        (json!({"workdir":{"copy":["server.py"],"program_files":["server.py","./server.py"]}}), "is listed twice"),
+    ] {
+        let experiment = stateful_experiment(&workspace, stateful_target(&workspace, "-", extra), json!(["a"]));
+        for command in ["validate", "run"] {
+            let output = stderr(call(command, &experiment, None), 2);
+            assert!(output.contains(fragment), "{fragment}: {output}");
+        }
+        assert!(!workspace.0.join("cwd.log").exists());
+    }
+}
+
+#[test]
+fn length_matches_and_contains_check_formats_texts_and_mutator_cases() {
+    let workspace = Workspace::new();
+    let service = Service::start(|request| match request.path.as_str() {
+        "/fpe" => {
+            let plaintext = request.body["plaintext"].as_str().unwrap_or_default().to_owned();
+            let extra = if plaintext == "1234567" { "9" } else { "" };
+            Some(Reply::json(200, json!({"ciphertext": format!("{}{extra}", "7".repeat(plaintext.chars().count()))})))
+        }
+        "/metrics" => {
+            let mut reply = Reply::empty(200);
+            reply.body = b"nadir_requests_total 3\n".to_vec();
+            reply.headers = vec![("Content-Type", "text/plain; version=0.0.4".into())];
+            Some(reply)
+        }
+        "/label" => {
+            let code = if request.body["title"] == "weird" { "oops" } else { "E1" };
+            Some(Reply::json(200, json!({"code": code})))
+        }
+        other => panic!("unexpected path {other}"),
+    });
+    let paths = json!({
+        "/fpe": operation("post", "fpe", json!({"200":{"description":"OK"}})),
+        "/metrics": {"get": {"operationId": "metrics", "responses": {"200": {"description": "OK"}}}},
+        "/label": operation("post", "label", json!({"200":{"description":"OK"}}))
+    });
+    let steps = json!([
+        {"id":"encrypt", "protocol":"http", "operation_id":"fpe", "body_example":{"plaintext":"4111111111111111"},
+         "outputs":{"sent":{"from":"request.body.plaintext", "when_status":200}},
+         "cases":{"mutators":[{"use":"json", "fields":["plaintext"], "values":["1234567", "55555"]}]},
+         "oracles":[{"id":"same-length", "use":"assert", "select":"response.body.ciphertext",
+            "expect":{"length_equals":"${steps.encrypt.outputs.sent}"}}]},
+        {"id":"metrics", "protocol":"http", "operation_id":"metrics",
+         "oracles":[
+            {"id":"counts-requests", "use":"assert", "select":"response.text", "expect":{"contains":"requests_total"}},
+            {"id":"exposition-line", "use":"assert", "select":"response.text", "expect":{"matches":"(?m)^nadir_requests_total [0-9]+$"}},
+            {"id":"missing-metric", "use":"assert", "select":"response.text", "expect":{"contains":"absent_metric"}}]},
+        {"id":"label", "protocol":"http", "operation_id":"label", "body_example":{"title":"plain"},
+         "cases":{"mutators":[{"use":"json", "fields":["title"], "values":["weird"],
+            "expect":{"select":"response.body.code", "matches":"^E[0-9]+$"}}]}}
+    ]);
+    let experiment = workspace.prepare(&service, 30, steps, paths);
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let failures: Vec<(String, String, String)> = std::iter::once(&run["baseline_case"])
+        .chain(run["cases"].as_array().unwrap())
+        .flat_map(|case| case["step_results"].as_array().unwrap().iter())
+        .flat_map(|step| step["oracle_verdicts"].as_array().unwrap().iter())
+        .filter(|check| check["verdict"] == "fail")
+        .map(|check| (
+            check["oracle_id"].as_str().unwrap().to_owned(),
+            check["expected"].as_str().unwrap_or_default().to_owned(),
+            check["observed"].as_str().unwrap_or_default().to_owned(),
+        ))
+        .collect();
+    let same_length: Vec<_> = failures.iter().filter(|(id, _, _)| id == "same-length").collect();
+    assert_eq!(same_length.len(), 1, "{failures:?}");
+    assert_eq!(same_length[0].1, "length of ${steps.encrypt.outputs.sent} (7)");
+    assert_eq!(same_length[0].2, "\"77777779\"");
+    assert!(failures.iter().all(|(id, _, _)| id != "counts-requests" && id != "exposition-line"), "{failures:?}");
+    assert!(failures.iter().any(|(id, expected, _)| id == "missing-metric" && expected == "contains \"absent_metric\""), "{failures:?}");
+    let expect_rule: Vec<_> = failures.iter().filter(|(id, _, _)| id == "http:expect").collect();
+    assert_eq!(expect_rule.len(), 1, "{failures:?}");
+    assert_eq!(expect_rule[0].1, "matches /^E[0-9]+$/");
+    assert_eq!(expect_rule[0].2, "\"oops\"");
+}
+
+fn batch_paths() -> Value {
+    let items = |field: &str| json!({"type": "array", "minItems": 1, "items": {"type": "object",
+        "required": ["ref", field], "properties": {"ref": {"type": "string"}, (field): {"type": "string"}}}});
+    let operation = |name: &str, field: &str| json!({"post": {
+        "operationId": name,
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["items"],
+            "properties": {"profile": {"type": "string"}, "items": items(field)}}}}},
+        "responses": {"200": {"description": "OK"}}
+    }});
+    json!({"/enc": operation("enc", "plaintext"), "/dec": operation("dec", "ciphertext")})
+}
+
+#[test]
+fn star_paths_judge_every_element_and_mutate_one_or_all_elements() {
+    let workspace = Workspace::new();
+    let (forwarded, received) = std::sync::mpsc::channel();
+    let reverse = |text: &str| text.chars().rev().collect::<String>();
+    let service = Service::start(move |request| match request.path.as_str() {
+        "/enc" => {
+            forwarded.send(request.body.clone()).unwrap();
+            let items: Vec<Value> = request.body["items"].as_array().unwrap().iter().map(|item| {
+                let plaintext = item["plaintext"].as_str().unwrap_or_default();
+                let extra = if plaintext == "broken" { "X" } else { "" };
+                json!({"ref": item["ref"], "ciphertext": format!("{}{extra}", reverse(plaintext))})
+            }).collect();
+            Some(Reply::json(200, json!({"items": items})))
+        }
+        "/dec" => {
+            let items: Vec<Value> = request.body["items"].as_array().unwrap().iter()
+                .map(|item| json!({"ref": item["ref"], "plaintext": reverse(item["ciphertext"].as_str().unwrap_or_default())}))
+                .collect();
+            Some(Reply::json(200, json!({"items": items})))
+        }
+        other => panic!("unexpected path {other}"),
+    });
+    let original = ["alpha", "bravo", "charlie"];
+    let steps = json!([
+        {"id":"enc", "protocol":"http", "operation_id":"enc",
+         "body_example":{"profile":"p", "items": original.iter().enumerate().map(|(index, text)| json!({"ref": format!("r{index}"), "plaintext": text})).collect::<Vec<_>>()},
+         "outputs":{
+            "sent": {"from":"request.body.items[*].plaintext", "when_status":200},
+            "refs": {"from":"request.body.items[*].ref", "when_status":200},
+            "items": {"from":"response.body.items", "when_status":200}},
+         "cases":{"mutators":[
+            {"use":"json", "fields":["items.*.plaintext"], "values":["zz"]},
+            {"use":"json", "fields":["items.1.plaintext"], "values":["broken"]},
+            {"use":"json", "fields":["items.*.plaintext"], "mode":"alpha", "flips":{"min":1, "max":1, "each":1}}]},
+         "oracles":[
+            {"id":"same-length", "use":"assert", "select":"response.body.items[*].ciphertext",
+             "expect":{"each":{"length_equals":"${steps.enc.outputs.sent}"}}},
+            {"id":"same-order", "use":"assert", "select":"response.body.items[*].ref",
+             "expect":{"equals":"${steps.enc.outputs.refs}"}}]},
+        {"id":"dec", "protocol":"http", "operation_id":"dec",
+         "bind":{"body.items":"${steps.enc.outputs.items}"},
+         "oracles":[{"id":"round-trip", "use":"assert", "select":"response.body.items[*].plaintext",
+            "expect":{"equals":"${steps.enc.outputs.sent}"}}]}
+    ]);
+    let experiment = workspace.prepare(&service, 30, steps, batch_paths());
+    stderr(call("validate", &experiment, None), 0);
+    let text = stderr(call("run", &experiment, None), 1);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let failing: Vec<&Value> = run["cases"].as_array().unwrap().iter()
+        .filter(|case| case["step_results"][0]["oracle_verdicts"].as_array().unwrap().iter()
+            .any(|check| check["oracle_id"] == "same-length" && check["verdict"] == "fail"))
+        .collect();
+    assert_eq!(failing.len(), 1, "{run}");
+    let check = failing[0]["step_results"][0]["oracle_verdicts"].as_array().unwrap().iter()
+        .find(|check| check["oracle_id"] == "same-length").unwrap();
+    assert_eq!(check["expected"], "each: length of ${steps.enc.outputs.sent}");
+    assert_eq!(check["observed"], "element 1: \"nekorbX\"");
+    assert!(run["cases"].as_array().unwrap().iter().all(|case| case["step_results"][0]["oracle_verdicts"].as_array().unwrap().iter()
+        .all(|check| check["oracle_id"] != "same-order" || check["verdict"] == "pass")), "{run}");
+
+    let bodies: Vec<Vec<String>> = received.try_iter()
+        .map(|body| body["items"].as_array().unwrap().iter().map(|item| item["plaintext"].as_str().unwrap_or_default().to_owned()).collect())
+        .collect();
+    assert!(bodies.contains(&vec!["zz".to_owned(), "zz".to_owned(), "zz".to_owned()]), "{bodies:?}");
+    assert!(bodies.contains(&vec!["alpha".to_owned(), "broken".to_owned(), "charlie".to_owned()]), "{bodies:?}");
+    let flipped = bodies.iter().find(|body| {
+        body.iter().zip(original).all(|(sent, base)| {
+            sent.chars().count() == base.chars().count() && sent.chars().zip(base.chars()).filter(|(a, b)| a != b).count() == 1
+        })
+    });
+    assert!(flipped.is_some(), "flips did not change exactly one character of each element: {bodies:?}");
+
+    let case = workspace.0.join(".nadir/runs").read_dir().unwrap().next().unwrap().unwrap().path().join("cases");
+    let failing_number = failing[0]["case_number"].as_u64().unwrap();
+    let record = case.join(format!("{failing_number:04}.json"));
+    let replay = stderr(call("replay", &experiment, Some(&record)), 1);
+    assert!(replay.contains("same-length"), "{replay}");
+}
+
+#[test]
+fn list_fields_are_validated_against_the_schema_and_the_example() {
+    let workspace = Workspace::new();
+    let fixture = RawOrigin("http://127.0.0.1:9");
+    for (field, example, fragment) in [
+        ("profile.*.x", json!({"profile":"p", "items":[{"ref":"a","plaintext":"x"}]}), "'profile' is not a list in the request schema"),
+        ("items.3.plaintext", json!({"profile":"p", "items":[{"ref":"a","plaintext":"x"}]}), "has 1 elements in 'items'"),
+        ("items.*.plaintext", json!({"profile":"p", "items":[]}), "so '*' would change nothing"),
+    ] {
+        let experiment = workspace.prepare(&fixture, 3, json!([{"id":"enc", "protocol":"http", "operation_id":"enc",
+            "body_example": example, "cases":{"mutators":[{"use":"json", "fields":[field], "values":["v"]}]}}]), batch_paths());
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(fragment), "{field}: {output}");
+    }
+}
+
+struct ThreadedService {
+    origin: String,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HasOrigin for ThreadedService {
+    fn origin(&self) -> &str {
+        &self.origin
+    }
+}
+
+impl ThreadedService {
+    fn start(respond: impl Fn(Request) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let respond = Arc::new(respond);
+        let worker = thread::spawn(move || {
+            let mut connections = Vec::new();
+            while !signal.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let respond = respond.clone();
+                        connections.push(thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            let request = read_request(&mut stream);
+                            let _ = respond(request).send(stream);
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("threaded fixture could not accept a request: {error}"),
+                }
+            }
+            for connection in connections {
+                connection.join().unwrap();
+            }
+        });
+        Self { origin, stop, worker: Some(worker) }
+    }
+}
+
+impl Drop for ThreadedService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let result = self.worker.take().unwrap().join();
+        if !thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+fn race_paths() -> Value {
+    json!({
+        "/once": operation("post", "once", json!({"200":{"description":"OK"}, "404":{"description":"Used"}})),
+        "/lifecycle": operation("post", "lifecycle", json!({"200":{"description":"OK"}, "400":{"description":"No"}})),
+        "/reload": operation("post", "reload", json!({"200":{"description":"OK"}}))
+    })
+}
+
+#[test]
+fn concurrent_copies_arrive_together_and_count_finds_a_double_spend() {
+    for racy in [true, false] {
+        let workspace = Workspace::new();
+        let used = Arc::new(std::sync::Mutex::new(false));
+        let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, seen) = (used.clone(), arrivals.clone());
+        let service = ThreadedService::start(move |_request| {
+            seen.lock().unwrap().push(std::time::Instant::now());
+            let first = if racy {
+                let was_used = *state.lock().unwrap();
+                thread::sleep(Duration::from_millis(60));
+                *state.lock().unwrap() = true;
+                !was_used
+            } else {
+                let mut guard = state.lock().unwrap();
+                let first = !*guard;
+                *guard = true;
+                first
+            };
+            match first {
+                true => Reply::json(200, json!({"plaintext": "secret"})),
+                false => Reply::json(404, json!({"error": "used"})),
+            }
+        });
+        let experiment = workspace.prepare(&service, 1, json!([{
+            "id":"race", "protocol":"http", "operation_id":"once", "body_example":{"token":"t"}, "print": true,
+            "concurrent": {"copies": 8},
+            "outputs": {"winners": {"from":"responses[*].body.plaintext", "when_status": 200}},
+            "oracles": [
+                {"id":"single-use", "use":"assert", "kind":"security", "select":"responses[*].status",
+                 "expect":{"count":{"matching":{"equals":200}, "at_most":1}}},
+                {"id":"right-plaintext", "use":"assert", "when":{"select":"response.status", "equals":200},
+                 "select":"response.body.plaintext", "expect":{"equals":"secret"}}]
+        }]), race_paths());
+        stderr(call("validate", &experiment, None), 0);
+        let text = stderr(call("run", &experiment, None), if racy { 1 } else { 0 });
+        assert!(text.contains("concurrent: 8 copies"), "{text}");
+        let arrived = arrivals.lock().unwrap().clone();
+        assert_eq!(arrived.len(), 8);
+        let window = arrived.iter().max().unwrap().duration_since(*arrived.iter().min().unwrap());
+        assert!(window < Duration::from_millis(50), "copies did not arrive together: {window:?}");
+        let run = read_json(&record_path(&text, "Run record: "));
+        let step = &run["baseline_case"]["step_results"][0];
+        assert_eq!(step["copies"].as_array().unwrap().len(), 8, "{step}");
+        let ok = step["copies"].as_array().unwrap().iter().filter(|copy| copy["status"] == 200).count();
+        let check = step["oracle_verdicts"].as_array().unwrap().iter().find(|check| check["oracle_id"] == "single-use").unwrap();
+        if racy {
+            assert!(ok > 1, "{step}");
+            assert_eq!(check["verdict"], "fail");
+            assert_eq!(check["expected"], "count of 200: at most 1");
+            assert_eq!(check["observed"], ok.to_string());
+            let path = record_path(&text, "case record: ");
+            *used.lock().unwrap() = false;
+            let replay = stderr(call("replay", &experiment, Some(&path)), 1);
+            assert!(replay.contains("a race may not reproduce on replay"), "{replay}");
+        } else {
+            assert_eq!(ok, 1, "{step}");
+            assert_eq!(check["verdict"], "pass");
+        }
+    }
+}
+
+#[test]
+fn concurrent_variants_and_groups_send_different_requests_at_once() {
+    let workspace = Workspace::new();
+    let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = arrivals.clone();
+    let service = ThreadedService::start(move |request| {
+        seen.lock().unwrap().push((std::time::Instant::now(), request.path.clone(), request.body["status"].clone()));
+        thread::sleep(Duration::from_millis(30));
+        match (request.path.as_str(), request.body["status"].as_str()) {
+            ("/lifecycle", Some("destroyed")) => Reply::json(400, json!({"error":"no"})),
+            _ => Reply::json(200, json!({"ok": true})),
+        }
+    });
+    let experiment = workspace.prepare(&service, 1, json!([
+        {"id":"lifecycle", "protocol":"http", "operation_id":"lifecycle", "body_example":{"status":"active", "reason":"x"},
+         "concurrent": {"variants": [{"body.status":"disabled"}, {"body.status":"destroyed"}, {"body.status":"retired"}], "group":"together"},
+         "oracles":[{"id":"accepted", "use":"assert", "select":"response.status", "expect":{"equals":200}}]},
+        {"id":"reload", "protocol":"http", "operation_id":"reload", "body_example":{"all":true},
+         "concurrent": {"group":"together"}}
+    ]), race_paths());
+    let text = stderr(call("run", &experiment, None), 1);
+    let arrived = arrivals.lock().unwrap().clone();
+    assert_eq!(arrived.len(), 4, "{arrived:?}");
+    let window = arrived.iter().map(|(at, ..)| *at).max().unwrap().duration_since(arrived.iter().map(|(at, ..)| *at).min().unwrap());
+    assert!(window < Duration::from_millis(25), "the group did not arrive together: {window:?}");
+    let mut statuses: Vec<String> = arrived.iter().filter(|(_, path, _)| path == "/lifecycle").map(|(_, _, status)| status.as_str().unwrap().to_owned()).collect();
+    statuses.sort();
+    assert_eq!(statuses, ["destroyed", "disabled", "retired"]);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let check = &run["baseline_case"]["step_results"][0]["oracle_verdicts"][0];
+    assert_eq!(check["verdict"], "fail", "{run}");
+    assert!(check["observed"].as_str().unwrap().starts_with("element 1: "), "{check}");
+    assert_eq!(run["baseline_case"]["step_results"][1]["outcome"], "completed");
+}
+
+#[test]
+fn diagnostics_hide_responses_derived_from_concurrent_copy_inputs() {
+    let workspace = Workspace::new();
+    let fixture_secret = "synthetic-source-marker";
+    let derived_label = "synthetic-copy-label";
+    let downstream_label = "synthetic-downstream-label";
+    let service = Service::start(move |request| match request.path.as_str() {
+        "/source" => Some(Reply::json(200, json!({"label":fixture_secret}))),
+        "/parallel" => {
+            let label = if request.body["input"] == fixture_secret { derived_label } else { "public-label" };
+            Some(Reply::json(200, json!({"label":label})))
+        }
+        "/consumer" => {
+            assert_eq!(request.body["labels"], json!(["public-label",derived_label]));
+            Some(Reply::json(200, json!({"label":downstream_label})))
+        }
+        path => panic!("unexpected fixture path {path}"),
+    });
+    let paths = json!({
+        "/source":operation("get","source",json!({"200":{"description":"OK"}})),
+        "/parallel":operation("post","parallel",json!({"200":{"description":"OK"}})),
+        "/consumer":operation("post","consumer",json!({"200":{"description":"OK"}}))
+    });
+    let path = workspace.prepare(&service, 1, json!([
+        {"id":"source","protocol":"http","operation_id":"source",
+         "outputs":{"label":{"from":"response.body.label","secret":true}}},
+        {"id":"parallel","protocol":"http","operation_id":"parallel",
+         "bind":{"body.input":"public"},
+         "concurrent":{"variants":[{},{"body.input":"${steps.source.outputs.label}"}]},
+         "outputs":{"labels":{"from":"responses[*].body.label"}},
+         "oracles":[
+             {"id":"labels","use":"assert","select":"responses[*].body.label","expect":{"equals":[]}},
+             {"id":"statuses","use":"assert","select":"responses[*].status","expect":{"equals":[201,201]}}
+         ]},
+        {"id":"consumer","protocol":"http","operation_id":"consumer",
+         "bind":{"body.labels":"${steps.parallel.outputs.labels}"},
+         "oracles":[{"id":"label","use":"assert","select":"response.body.label","expect":{"equals":"other"}}]}
+    ]), paths);
+
+    let run = stderr(call("run", &path, None), 1);
+    let saved = record_path(&run, "case record: ");
+    let evidence = fs::read_to_string(&saved).unwrap();
+    let replay = stderr(call("replay", &path, Some(&saved)), 1);
+    for surface in [&run, &evidence, &replay] {
+        assert!(surface.contains("[hidden]"));
+        for marker in [fixture_secret, derived_label, downstream_label] {
+            assert!(!surface.contains(marker), "private fixture data appeared in diagnostics");
+        }
+    }
+    let evidence = read_json(&saved);
+    let checks = evidence["step_results"][1]["oracle_verdicts"].as_array().unwrap();
+    assert_eq!(checks[0]["observed"], "[hidden]");
+    assert_eq!(checks[1]["observed"], "[structured value omitted]");
+    let copies = evidence["step_results"][1]["copies"].as_array().unwrap();
+    assert!(copies.iter().all(|copy| copy["status"] == 200));
+}
+
+#[test]
+fn concurrent_groups_count_all_copies_before_running() {
+    let workspace = Workspace::new();
+    let fixture = RawOrigin("http://127.0.0.1:9");
+    let steps = |copies| json!([
+        {"id":"first","protocol":"http","operation_id":"getItem","bind":{"path.id":"first"},
+         "concurrent":{"group":"batch","copies":copies}},
+        {"id":"middle","protocol":"http","operation_id":"getItem","bind":{"path.id":"middle"},
+         "concurrent":{"group":"batch","variants":[{},{}]}},
+        {"id":"last","protocol":"http","operation_id":"getItem","bind":{"path.id":"last"},
+         "concurrent":{"group":"batch"}}
+    ]);
+    let at_limit = workspace.prepare(&fixture, 1, steps(29), items_operation());
+    stderr(call("validate", &at_limit, None), 0);
+
+    let over_limit = workspace.prepare(&fixture, 1, steps(30), items_operation());
+    for command in ["validate", "run"] {
+        let output = stderr(call(command, &over_limit, None), 2);
+        assert!(output.contains("concurrent group 'batch' has 33 copies, maximum is 32"), "{output}");
+    }
+    assert!(!workspace.0.join(".nadir").exists());
+}
+
+#[test]
+fn concurrent_steps_are_validated_before_execution() {
+    let workspace = Workspace::new();
+    let fixture = RawOrigin("http://127.0.0.1:9");
+    let step = |extra: Value| {
+        let mut step = json!({"id":"race", "protocol":"http", "operation_id":"once", "body_example":{"token":"t"}});
+        for (key, value) in extra.as_object().unwrap() {
+            step[key] = value.clone();
+        }
+        step
+    };
+    let cases = [
+        (json!([step(json!({"concurrent":{"copies":1}}))]), "between 2 and 32"),
+        (json!([step(json!({"concurrent":{"copies":33}}))]), "between 2 and 32"),
+        (json!([step(json!({"concurrent":{"copies":2, "variants":[{}]}}))]), "copies or variants, not both"),
+        (json!([step(json!({"concurrent":{}}))]), "needs copies, variants or group"),
+        (json!([step(json!({"concurrent":{"copies":2}, "debug":true}))]), "cannot use debug"),
+        (json!([step(json!({"concurrent":{"copies":2}, "outputs":{"x":{"from":"response.body.x"}}}))]), "ambiguous with several copies"),
+        (json!([step(json!({"oracles":[{"id":"c","use":"assert","select":"responses[*].status","expect":{"exists":true}}]}))]), "needs step 'race' to be concurrent"),
+        (json!([{"id":"cli", "protocol":"cli", "command":["/bin/true"], "concurrent":{"copies":2}}]), "needs protocol: http"),
+        (json!([
+            step(json!({"id":"a", "concurrent":{"group":"g"}, "outputs":{"x":{"from":"response.body.x"}}})),
+            step(json!({"id":"b", "concurrent":{"group":"g"}, "bind":{"body.token":"${steps.a.outputs.x}"}}))
+        ]), "same concurrent group"),
+        (json!([
+            step(json!({"id":"a", "concurrent":{"group":"g"}})),
+            step(json!({"id":"b"})),
+            step(json!({"id":"c", "concurrent":{"group":"g"}}))
+        ]), "consecutive steps"),
+        (json!([step(json!({"concurrent":{"copies":2}, "oracles":[{"id":"c","use":"assert","select":"responses[*].status",
+            "expect":{"count":{"matching":{"equals":200}, "at_most":1, "at_least":1}}}]}))]), "exactly one of equals, at_most or at_least"),
+        (json!([step(json!({"concurrent":{"copies":2}, "oracles":[{"id":"c","use":"assert","select":"responses[*].status",
+            "expect":{"count":{"matching":{"each":{"exists":true}}, "equals":1}}}]}))]), "not each or count"),
+    ];
+    for (steps, fragment) in cases {
+        let experiment = workspace.prepare(&fixture, 1, steps.clone(), race_paths());
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(fragment), "{fragment}: {output}");
+    }
 }

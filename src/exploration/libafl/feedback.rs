@@ -21,7 +21,9 @@ pub fn build_case_signature(case: &CaseResult) -> CaseSignature {
             let outcome_kind = match sr.outcome {
                 crate::execution::runner::StepOutcome::Completed => "completed",
                 crate::execution::runner::StepOutcome::DeadlineExpired => "deadline_expired",
-                crate::execution::runner::StepOutcome::Skipped { .. } => "skipped",
+                crate::execution::runner::StepOutcome::Skipped { .. }
+                | crate::execution::runner::StepOutcome::SkippedPendingRefusal { .. } => "skipped",
+                crate::execution::runner::StepOutcome::SkippedAfterRefusal { .. } => "skipped_after_refusal",
                 crate::execution::runner::StepOutcome::TransportError { .. } => {
                     "transport_error"
                 }
@@ -88,6 +90,7 @@ mod tests {
     fn test_signature_deterministic() {
         let step1 = StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "login".into(),
             outcome: StepOutcome::Completed,
             observation: Some(crate::observation::StepObservation::Http(HttpObservation {
@@ -98,6 +101,7 @@ mod tests {
             })),
             extracted_outputs: HashMap::new(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
 
         let case = CaseResult {
@@ -116,6 +120,7 @@ mod tests {
     fn test_signature_differs_on_status() {
         let step_ok = StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "login".into(),
             outcome: StepOutcome::Completed,
             observation: Some(crate::observation::StepObservation::Http(HttpObservation {
@@ -126,10 +131,12 @@ mod tests {
             })),
             extracted_outputs: HashMap::new(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
 
         let step_err = StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "login".into(),
             outcome: StepOutcome::Completed,
             observation: Some(crate::observation::StepObservation::Http(HttpObservation {
@@ -140,6 +147,7 @@ mod tests {
             })),
             extracted_outputs: HashMap::new(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
 
         let sig_ok = build_case_signature(&CaseResult {
@@ -162,6 +170,7 @@ mod tests {
     fn test_signature_excludes_body() {
         let step_a = StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "s1".into(),
             outcome: StepOutcome::Completed,
             observation: Some(crate::observation::StepObservation::Http(HttpObservation {
@@ -172,9 +181,11 @@ mod tests {
             })),
             extracted_outputs: HashMap::new(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
         let step_b = StepResult {
             request_diagnostic: None,
+            readiness_failure: None,
             step_id: "s1".into(),
             outcome: StepOutcome::Completed,
             observation: Some(crate::observation::StepObservation::Http(HttpObservation {
@@ -185,6 +196,7 @@ mod tests {
             })),
             extracted_outputs: HashMap::new(),
             sensitive_response: false,
+            copies: Vec::new(),
         };
 
         let sig_a = build_case_signature(&CaseResult {

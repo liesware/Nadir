@@ -395,7 +395,7 @@ fn cli_checks_configuration_help_and_artifact_errors() {
     let source = fs::read_to_string(&experiment_file).unwrap();
     let coverage = source.replace(
         "  adapters:",
-        "  target:\n    command: [python3]\n    ready: {}\n    coverage:\n      transport: mmap_file\n  adapters:",
+        "  target:\n    command: [python3]\n    ready: {path: /}\n    coverage:\n      transport: mmap_file\n  adapters:",
     );
     fs::write(&experiment_file, coverage).unwrap();
     for args in [
@@ -892,7 +892,7 @@ fn validation_and_unusable_destinations_leave_the_target_unstarted() {
         &directory,
         port,
         r#"["sh", "-c", "touch started; exit 3"]"#,
-        "{}",
+        "{path: /}",
     );
     let experiment = file.to_str().unwrap();
     let source = fs::read_to_string(&file).unwrap();
@@ -908,7 +908,7 @@ experiment:
   max_cases: 1
   target:
     command: [sh, -c, "touch started"]
-    ready: {}
+    ready: {path: /}
   protocols: {}
   steps:
     - id: probe
@@ -922,13 +922,13 @@ experiment:
 
     let variable = format!("NADIR_UNSET_{}", uuid::Uuid::new_v4().simple());
     let target_env = format!("    env: {{REQUIRED: '${{env.{variable}}}'}}\n");
-    fs::write(&file, source.replace("    ready: {}", &format!("{target_env}    ready: {{}}"))).unwrap();
+    fs::write(&file, source.replace("    ready: {path: /}", &format!("{target_env}    ready: {{path: /}}"))).unwrap();
     stderr(&cli_elsewhere(&["validate", experiment]), 0);
     assert!(stderr(&validate_runtime(), 2).contains(&variable));
     assert!(stderr(&run(), 2).contains(&variable));
 
     fs::write(directory.0.join("not-a-directory"), "").unwrap();
-    fs::write(&file, source.replace("    ready: {}", "    cwd: not-a-directory\n    ready: {}")).unwrap();
+    fs::write(&file, source.replace("    ready: {path: /}", "    cwd: not-a-directory\n    ready: {path: /}")).unwrap();
     assert!(stderr(&validate_runtime(), 2).contains("target.cwd"));
     assert!(stderr(&run(), 2).contains("target.cwd"));
 

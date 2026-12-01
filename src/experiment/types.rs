@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::experiment::selectors::{InputSelector, ObservationSelector, Reference};
+use crate::experiment::selectors::{InputSelector, ObservationSelector, OutputSource, Reference};
 
 use serde_json::Value;
 
@@ -21,25 +21,16 @@ impl Experiment {
         let mut found: Vec<(String, Option<String>)> = Vec::new();
         let mut add = |reference: &Reference| {
             if let Reference::Env { name, default } = reference {
-                if !found.iter().any(|(known, _)| known == name) {
+                if !found.iter().any(|(known, fallback)| known == name && fallback == default) {
                     found.push((name.clone(), default.clone()));
                 }
             }
         };
         for step in &self.steps {
-            for binding in &step.bindings {
-                match &binding.value {
-                    BindingValue::Reference(reference) => add(reference),
-                    BindingValue::Composite(parts) => parts.iter().for_each(|part| {
-                        if let CompositePart::Reference(reference) = part {
-                            add(reference);
-                        }
-                    }),
-                    BindingValue::Literal(_) => {}
+            for overrides in step.copy_overrides() {
+                for reference in step.input_references(overrides) {
+                    add(reference);
                 }
-            }
-            if let Some(auth) = &step.auth {
-                add(&auth.bearer);
             }
         }
         if let Some(target) = &self.target {
@@ -97,6 +88,25 @@ pub struct TargetConfig {
     pub coverage: Option<CoverageConfig>,
     pub cwd: Option<String>,
     pub env: HashMap<String, String>,
+    pub workdir_copy: Option<Vec<(String, String)>>,
+    pub workdir_program_files: Vec<String>,
+    pub restart: TargetRestart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetRestart {
+    EachRun,
+    EachCase,
+}
+
+impl TargetConfig {
+    pub fn state_policy(&self) -> &'static str {
+        match (&self.workdir_copy, self.restart) {
+            (None, _) => "best_effort",
+            (Some(_), TargetRestart::EachRun) => "fresh_each_run",
+            (Some(_), TargetRestart::EachCase) => "fresh_each_case",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +140,7 @@ pub struct HttpProtocolConfig {
     pub timeout_ms: u64,
     pub max_path_chars: usize,
     pub remote: bool,
+    pub tls_skip_verify: bool,
 }
 
 pub const DEFAULT_MAX_PATH_CHARS: usize = 4096;
@@ -161,6 +172,17 @@ pub struct Step {
     pub command: Option<Vec<String>>,
     pub env_config: Option<HashMap<String, String>>,
     pub cli: Option<CliSetup>,
+    pub concurrency: Option<Concurrency>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Concurrency {
+    pub copies: Vec<Vec<Binding>>,
+    pub group: Option<String>,
+}
+
+impl Concurrency {
+    pub const MAX_COPIES: usize = 32;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -176,6 +198,7 @@ pub struct CliSetup {
 pub struct ServiceConfig {
     pub ready_url: url::Url,
     pub ready_timeout: std::time::Duration,
+    pub tls_skip_verify: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +236,7 @@ pub enum ExampleAction {
 pub enum JsonExample {
     Rename { key: String, destination: String },
     Syntax { fixture: JsonSyntaxFixture },
-    Edits { edits: Vec<crate::mutation::body::BodyEdit> },
+    Edits { edits: Vec<crate::mutation::edit::TextEdit> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -286,7 +309,7 @@ pub struct AuthConfig {
 #[derive(Debug, Clone)]
 pub struct OutputDecl {
     pub name: String,
-    pub from: ObservationSelector,
+    pub from: OutputSource,
     pub when_status: Option<Vec<u16>>,
     pub secret: bool,
 }
@@ -297,6 +320,7 @@ pub enum ReplacementValue {
     HeaderAscii(String),
     JsonValue(serde_json::Value),
     Absent,
+    Edited(Vec<crate::mutation::edit::TextEdit>),
 }
 
 impl PartialEq for ReplacementValue {
@@ -306,6 +330,7 @@ impl PartialEq for ReplacementValue {
             (Self::HeaderAscii(a), Self::HeaderAscii(b)) => a == b,
             (Self::JsonValue(a), Self::JsonValue(b)) => a == b,
             (Self::Absent, Self::Absent) => true,
+            (Self::Edited(a), Self::Edited(b)) => a == b,
             _ => false,
         }
     }
@@ -325,6 +350,11 @@ impl std::hash::Hash for ReplacementValue {
                 }
             }
             Self::Absent => {}
+            Self::Edited(edits) => {
+                if let Ok(s) = serde_json::to_string(edits) {
+                    s.hash(state);
+                }
+            }
         }
     }
 }
@@ -338,6 +368,7 @@ pub enum MutatorDecl {
         field_schemas: HashMap<String, FieldSchema>,
         lines: Option<ValueLines>,
         file: Option<JsonFile>,
+        expect: Option<MutatorExpect>,
     },
     Http {
         fields: Vec<HttpField>,
@@ -345,11 +376,15 @@ pub enum MutatorDecl {
         values: Vec<String>,
         field_schemas: HashMap<String, FieldSchema>,
         lines: Option<ValueLines>,
+        methods: Vec<crate::adapters::http::contract::HttpMethod>,
+        expect: Option<MutatorExpect>,
     },
     Body {
         alphabet: crate::mutation::text::Alphabet,
-        plan: crate::mutation::body::EditPlan,
+        plan: Option<crate::mutation::body::EditPlan>,
+        byte_sizes: Vec<usize>,
         file: Option<BodyFile>,
+        expect: Option<MutatorExpect>,
     },
     EnvFile {
         file: String,
@@ -372,20 +407,66 @@ pub struct JsonFile {
     pub file: String,
     pub base: Value,
     pub sha256: String,
-    pub expect: Option<FileExpect>,
 }
 
 #[derive(Debug, Clone)]
 pub struct BodyFile {
     pub file: String,
     pub base: String,
-    pub expect: Option<FileExpect>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum FileExpect {
+pub enum MutatorExpect {
     Refuses,
     Assert(Box<OracleDecl>),
+}
+
+impl Step {
+    pub(crate) fn copy_overrides(&self) -> impl Iterator<Item = &[Binding]> {
+        let copies = self.concurrency.as_ref().map_or(&[][..], |concurrent| concurrent.copies.as_slice());
+        copies.iter().map(Vec::as_slice).chain(copies.is_empty().then_some(&[][..]))
+    }
+
+    pub(crate) fn effective_bindings<'a>(&'a self, overrides: &'a [Binding]) -> impl Iterator<Item = &'a Binding> {
+        self.bindings.iter()
+            .filter(move |binding| !overrides.iter().any(|replacement| {
+                match (&replacement.selector, &binding.selector) {
+                    (InputSelector::HeaderParam(left), InputSelector::HeaderParam(right)) => left.eq_ignore_ascii_case(right),
+                    (left, right) => left == right,
+                }
+            }))
+            .chain(overrides)
+    }
+
+    pub(crate) fn input_references<'a>(&'a self, overrides: &'a [Binding]) -> impl Iterator<Item = &'a Reference> {
+        self.effective_bindings(overrides)
+            .flat_map(|binding| binding.value.references())
+            .chain(self.auth.iter().map(|auth| &auth.bearer))
+    }
+
+    pub fn output_source(&self, selector: &str) -> Option<&crate::experiment::selectors::Reference> {
+        use crate::experiment::selectors::{parse_input_selector, InputSelector, Reference};
+        let target = parse_input_selector(selector).ok()?;
+        self.bindings.iter().find_map(|binding| {
+            let same = match (&binding.selector, &target) {
+                (InputSelector::HeaderParam(bound), InputSelector::HeaderParam(name)) => bound.eq_ignore_ascii_case(name),
+                (bound, name) => bound == name,
+            };
+            match &binding.value {
+                BindingValue::Reference(reference @ Reference::StepOutput { .. }) if same => Some(reference),
+                _ => None,
+            }
+        })
+    }
+}
+
+impl MutatorDecl {
+    pub fn expect(&self) -> Option<&MutatorExpect> {
+        match self {
+            Self::Json { expect, .. } | Self::Http { expect, .. } | Self::Body { expect, .. } => expect.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 pub fn file_selector(file: &str, field: &str) -> String {
@@ -443,10 +524,16 @@ pub fn envar_replacement(value: &Option<String>) -> ReplacementValue {
 pub enum HttpField {
     Header(String),
     Path(String),
+    Method,
 }
+
+pub const METHOD_SELECTOR: &str = "method";
 
 impl HttpField {
     pub fn parse(selector: &str) -> Option<Self> {
+        if selector == METHOD_SELECTOR {
+            return Some(Self::Method);
+        }
         let (location, name) = selector.split_once('.')?;
         if name.is_empty() {
             return None;
@@ -462,6 +549,7 @@ impl HttpField {
         match self {
             Self::Header(name) => format!("header.{name}"),
             Self::Path(name) => format!("path.{name}"),
+            Self::Method => METHOD_SELECTOR.to_owned(),
         }
     }
 
@@ -479,6 +567,7 @@ pub enum ValueMode {
     Absent,
     Values,
     Lines,
+    Methods,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -513,6 +602,26 @@ pub enum OracleKind {
     Check,
 }
 
+impl ExpectCondition {
+    pub fn expected(&self) -> &[Expected] {
+        match self {
+            Self::Equals(expected) | Self::NotEquals(expected) | Self::LengthEquals(expected) | Self::Contains(expected) => {
+                std::slice::from_ref(expected)
+            }
+            Self::OneOf(options) => options,
+            Self::Each { condition, .. } | Self::Count { condition, .. } => condition.expected(),
+            _ => &[],
+        }
+    }
+
+    pub fn outputs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.expected().iter().filter_map(|expected| match expected {
+            Expected::Output { step_id, output_name } => Some((step_id.as_str(), output_name.as_str())),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhenCondition {
     pub select: ObservationSelector,
@@ -520,9 +629,92 @@ pub struct WhenCondition {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Expected {
+    Literal(Value),
+    CaseId,
+    Output { step_id: String, output_name: String },
+}
+
+impl std::fmt::Display for Expected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Literal(value) => write!(f, "{value}"),
+            Self::CaseId => write!(f, "${{case.id}}"),
+            Self::Output { step_id, output_name } => write!(f, "${{steps.{step_id}.outputs.{output_name}}}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    source: String,
+    regex: regex::Regex,
+}
+
+impl Pattern {
+    pub fn new(source: &str) -> Result<Self, String> {
+        if source.contains("${steps.") {
+            return Err("matches takes a regex, not a value from another step; compare values with equals or contains".into());
+        }
+        regex::Regex::new(source)
+            .map(|regex| Self { source: source.to_owned(), regex })
+            .map_err(|error| format!("matches: invalid regex: {error}"))
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+}
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl std::fmt::Display for Pattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "/{}/", self.source)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountComparison {
+    Equals(usize),
+    AtMost(usize),
+    AtLeast(usize),
+}
+
+impl CountComparison {
+    pub fn accepts(self, found: usize) -> bool {
+        match self {
+            Self::Equals(count) => found == count,
+            Self::AtMost(count) => found <= count,
+            Self::AtLeast(count) => found >= count,
+        }
+    }
+}
+
+impl std::fmt::Display for CountComparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Equals(count) => write!(f, "exactly {count}"),
+            Self::AtMost(count) => write!(f, "at most {count}"),
+            Self::AtLeast(count) => write!(f, "at least {count}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExpectCondition {
-    Equals(Value),
-    OneOf(Vec<Value>),
+    Equals(Expected),
+    OneOf(Vec<Expected>),
+    NotEquals(Expected),
+    Matches(Pattern),
+    LengthEquals(Expected),
+    Contains(Expected),
+    Each { condition: Box<ExpectCondition>, paired: Vec<(String, String)> },
+    Count { condition: Box<ExpectCondition>, comparison: CountComparison },
     Exists,
     Absent,
     Rejected,
@@ -531,4 +723,5 @@ pub enum ExpectCondition {
     StartsWithDefault,
     EndsCleanly,
     RefusesFile,
+    ClientError,
 }

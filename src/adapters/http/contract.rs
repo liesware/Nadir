@@ -30,6 +30,15 @@ impl ResolvedContract {
     pub(crate) fn operation(&self, key: &str) -> Option<&ResolvedOperation> {
         self.operations.by_key.get(key)
     }
+
+    pub(crate) fn path_methods(&self, path_template: &str) -> Vec<HttpMethod> {
+        self.operations
+            .by_key
+            .values()
+            .filter(|operation| operation.path_template == path_template)
+            .map(|operation| operation.method)
+            .collect()
+    }
 }
 
 pub(crate) fn parse_operation_path(selector: &str) -> Option<String> {
@@ -76,7 +85,8 @@ impl ResolvedOperation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum HttpMethod {
     Get,
     Post,
@@ -88,6 +98,12 @@ pub enum HttpMethod {
 }
 
 impl HttpMethod {
+    pub const ALL: [Self; 7] = [Self::Get, Self::Head, Self::Post, Self::Put, Self::Patch, Self::Delete, Self::Options];
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Self::from_str(s)
+    }
+
     fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "get" => Some(Self::Get),
@@ -730,7 +746,8 @@ pub(crate) fn request_body_with_example(
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     for binding in bindings {
         if let InputSelector::BodyField(path) = &binding.selector {
-            crate::formats::json::set(&mut input, path, resolve_binding_value_to_json(binding));
+            let value = resolve_binding_value_to_json(binding);
+            crate::formats::json::write_path(&mut input, &path.join("."), &mut |_| Some(value.clone()));
         }
     }
     input
