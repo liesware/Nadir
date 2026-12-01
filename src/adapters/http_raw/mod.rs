@@ -63,7 +63,7 @@ impl StepProtocol for HttpRawStepProtocol {
     fn execute(&mut self, step: &Step, input: StepInput<'_>) -> Result<AdapterExecution, RunError> {
         let operation = self
             .contract()
-            .and_then(|contract| contract.operation(&step.operation_key))
+            .and_then(|contract| contract.operation_of(step))
             .ok_or(RunError::MissingContract)?;
         let bindings = match bindings_with_auth(input.bindings, input.authorization.as_ref()) {
             Ok(bindings) => bindings,
@@ -71,7 +71,7 @@ impl StepProtocol for HttpRawStepProtocol {
         };
         let request = match request::build_step_request_with_example(
             operation, &bindings, input.replacements, &self.base_url,
-            step.body_example.as_ref(), step.format, input.json_example,
+            step.http().and_then(|http| http.body_example.as_ref()), step.format, input.json_example,
         ) {
             Ok(request) => request,
             Err(error) => return Ok(AdapterExecution::input_error(error.to_string())),
@@ -156,7 +156,7 @@ impl StepProtocol for HttpRawStepProtocol {
     }
 
     fn request_template(&self, step: &Step) -> Option<RequestTemplate> {
-        let operation = self.contract()?.operation(&step.operation_key)?;
+        let operation = self.contract()?.operation_of(step)?;
         let mut template = template::request_template(operation, step, &self.base_url)?;
         template.request.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("connection"));
         template.request.headers.push(("Connection".into(), "close".into()));

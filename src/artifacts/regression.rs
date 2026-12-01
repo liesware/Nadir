@@ -39,7 +39,6 @@ pub(crate) fn regression_record<'a>(
         .iter()
         .zip(&evaluated.checks)
         .map(|(step, checks)| {
-            let cli = step.observation.as_ref().and_then(StepObservation::as_cli);
             let outcome = outcome_label(&step.outcome, step.observation.as_ref());
             let oracle_verdicts = checks
                 .iter()
@@ -59,7 +58,7 @@ pub(crate) fn regression_record<'a>(
                         observed = step
                             .observation
                             .as_ref()
-                            .and_then(|observation| observation.http_status())
+                            .and_then(|observation| observation.status())
                             .map(|status| format!("HTTP {status}"));
                     }
                     if verdict == "fail"
@@ -119,8 +118,8 @@ pub(crate) fn regression_record<'a>(
                                             .steps
                                             .iter()
                                             .find(|source| source.id == step.step_id)
-                                            .map(|source| source.declared_statuses.as_slice())
-                                            .unwrap_or(&[]);
+                                            .and_then(crate::experiment::types::Step::http)
+                                            .map_or(&[][..], |http| http.declared_statuses.as_slice());
                                         openapi_expectation(declared)
                                     }
                                     crate::experiment::types::OracleType::OpenApiSchema => {
@@ -155,14 +154,14 @@ pub(crate) fn regression_record<'a>(
                 } => (*reason, *phase),
                 _ => (None, None),
             };
-            let mut process_diagnostic = cli.and_then(|run| run.process_diagnostic.clone());
+            let mut process_diagnostic = step.observation.as_ref().and_then(StepObservation::process_diagnostic).cloned();
             if let Some(message) = process_diagnostic.as_mut().and_then(ProcessDiagnostic::message_mut) {
                 *message = redact_values(message, secret_values.iter().copied());
             }
             StepResultRecord {
                 step_id: step.step_id.clone(),
                 outcome: outcome.into(),
-                status: step.observation.as_ref().and_then(|observation| observation.http_status()),
+                status: step.observation.as_ref().and_then(|observation| observation.status()),
                 body_sha256: None,
                 extracted_outputs: Default::default(),
                 oracle_verdicts,
@@ -175,7 +174,7 @@ pub(crate) fn regression_record<'a>(
                     .iter()
                     .map(|copy| super::CopyRecord {
                         outcome: outcome_label(&copy.outcome, copy.observation.as_ref()).into(),
-                        status: copy.observation.as_ref().and_then(StepObservation::http_status),
+                        status: copy.observation.as_ref().and_then(StepObservation::status),
                     })
                     .collect(),
             }
@@ -231,14 +230,8 @@ fn collect_secret_strings<'a>(value: &'a serde_json::Value, secrets: &mut Vec<&'
 }
 
 fn outcome_label(outcome: &StepOutcome, observation: Option<&StepObservation>) -> &'static str {
-    let cli = observation.and_then(StepObservation::as_cli);
     match outcome {
-        StepOutcome::Completed if cli.is_some_and(|run| run.timed_out) => "process_timeout",
-        StepOutcome::Completed if cli.is_some_and(|run| matches!(run.process_diagnostic, Some(ProcessDiagnostic::SpawnError { .. }))) => {
-            "process_spawn_error"
-        }
-        StepOutcome::Completed if observation.is_some_and(StepObservation::is_truncated) => "response_limit",
-        StepOutcome::Completed => "completed",
+        StepOutcome::Completed => observation.and_then(StepObservation::incomplete_label).unwrap_or("completed"),
         StepOutcome::DeadlineExpired => "deadline_expired",
         StepOutcome::Skipped { .. } | StepOutcome::SkippedPendingRefusal { .. } => "skipped (required output unavailable)",
         StepOutcome::SkippedAfterRefusal { .. } => "skipped (a previous step refused the input)",

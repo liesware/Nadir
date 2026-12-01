@@ -235,7 +235,7 @@ pub(crate) fn envar_enumerated_cases(
                         for (name, value) in crate::adapters::cli::spec::cases_for(
                             &var.name,
                             rule,
-                            step.env_config.as_ref(),
+                            step.env_config(),
                         ) {
                             match value {
                                 Some(value) => push(EnvarCase::Spec(name), Some(value)),
@@ -261,7 +261,7 @@ pub(crate) fn envar_enumerated_cases(
                         }
                     }
                     EnvarVariableRule::Text(generator) => {
-                        let base = step.env_config.as_ref().and_then(|env| env.get(&var.name));
+                        let base = step.env_config().and_then(|env| env.get(&var.name));
                         let key = format!("{}/{}", step.id, var.name);
                         for (count, repeat, value) in generator.flip_sweep(base.map_or("", String::as_str), &key) {
                             push(EnvarCase::Flips { count, repeat }, Some(value));

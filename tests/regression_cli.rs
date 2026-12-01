@@ -558,7 +558,7 @@ experiment:
     );
     assert_eq!(case.requests_sent, 1);
     assert_eq!(
-        case.step_results[0].observation.as_ref().unwrap().http_status().unwrap(),
+        case.step_results[0].observation.as_ref().unwrap().status().unwrap(),
         200
     );
 }

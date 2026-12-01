@@ -11,6 +11,24 @@ pub struct HttpObservation {
     pub truncated: bool,
 }
 
+impl HttpObservation {
+    pub(crate) fn error_payload(&self) -> Option<serde_json::Value> {
+        if self.status < 400 || self.truncated {
+            return None;
+        }
+        self.payload()
+    }
+
+    pub(crate) fn payload(&self) -> Option<serde_json::Value> {
+        let media_type = self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str());
+        crate::formats::PayloadFormat::of_media_type(media_type).decode(&self.body)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailurePhase {

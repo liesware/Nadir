@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use crate::adapters::http::transport::HttpObservation;
 use crate::observation::StepObservation;
 use crate::execution::runner::StepResult;
 use crate::experiment::selectors::ObservationSelector;
@@ -11,9 +10,9 @@ use serde_json::Value;
 pub mod case;
 pub(crate) mod changes;
 pub(crate) mod expectations;
-pub mod schema_validator;
 
-use schema_validator::{ResponseCheck, SchemaValidatorCache};
+use crate::adapters::http::conformance;
+use crate::adapters::http::schema_validator::SchemaValidatorCache;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -155,12 +154,12 @@ fn evaluate_rule(
     }
     match oracle_type {
         OracleType::OpenApi => make(
-            evaluate_openapi(ctx.current_step.observation.as_ref().and_then(StepObservation::as_http), ctx.declared_statuses),
+            conformance::openapi(ctx.current_step.observation.as_ref(), ctx.declared_statuses),
             None,
             None,
         ),
-        OracleType::OpenApiSchema => schema_evaluation(
-            ctx.current_step.observation.as_ref().and_then(StepObservation::as_http),
+        OracleType::OpenApiSchema => conformance::openapi_schema(
+            ctx.current_step.observation.as_ref(),
             ctx.operation_id,
             ctx.schema_cache,
         ),
@@ -220,12 +219,7 @@ fn evaluate_rule(
             OracleEvaluation { element, ..make(verdict, Some(observed), None) }
         }
         OracleType::RecordAbsent => {
-            let response = ctx
-                .current_step
-                .observation
-                .as_ref()
-                .and_then(StepObservation::as_http);
-            match response.map(|response| response.status) {
+            match ctx.current_step.observation.as_ref().and_then(StepObservation::status) {
                 Some(404) => make(Verdict::Pass, None, None),
                 Some(200) if oracle.record_reference.as_ref().is_none_or(|selector| {
                     matches!(resolve_observation_selector(selector, ctx), SelectedValue::Present(value) if !value.is_null())
@@ -233,104 +227,6 @@ fn evaluate_rule(
                 _ => make(Verdict::Inconclusive, None, Some("response did not establish record presence")),
             }
         }
-    }
-}
-
-pub fn evaluate_openapi(observation: Option<&HttpObservation>, declared: &[u16]) -> Verdict {
-    let Some(response) = observation.filter(|response| !response.truncated) else {
-        return Verdict::Inconclusive;
-    };
-    if (500..600).contains(&response.status) {
-        return Verdict::Fail {
-            category: ViolationCategory::ServerError,
-        };
-    }
-    let documented = declared.is_empty()
-        || declared.contains(&0)
-        || declared.contains(&response.status);
-    let json = response
-        .headers
-        .iter()
-        .any(|(key, value)| key.eq_ignore_ascii_case("content-type") && value.contains("json"));
-    if !(200..600).contains(&response.status)
-        || !documented
-        || (json
-            && !response.body.is_empty()
-            && crate::formats::json::decode(&response.body).is_err())
-    {
-        Verdict::Fail {
-            category: ViolationCategory::Conformance,
-        }
-    } else {
-        Verdict::Pass
-    }
-}
-
-pub fn evaluate_openapi_schema(
-    observation: Option<&HttpObservation>,
-    operation_id: &str,
-    schema_cache: &SchemaValidatorCache,
-) -> Verdict {
-    schema_evaluation(observation, operation_id, schema_cache).verdict
-}
-
-fn schema_evaluation(
-    observation: Option<&HttpObservation>,
-    operation_id: &str,
-    schema_cache: &SchemaValidatorCache,
-) -> OracleEvaluation {
-    let make = |verdict, reason, schema_location| OracleEvaluation {
-        verdict,
-        observed: None,
-        reason,
-        schema_location, element: None,
-    };
-    let fail = |reason, location| {
-        make(
-            Verdict::Fail {
-                category: ViolationCategory::Conformance,
-            },
-            Some(reason),
-            location,
-        )
-    };
-    let Some(response) = observation.filter(|response| !response.truncated) else {
-        return make(
-            Verdict::Inconclusive,
-            Some("response unavailable or truncated"),
-            None,
-        );
-    };
-    let response_location = || Some(format!("response {}", response.status));
-    let Some(check) = schema_cache
-        .get(operation_id)
-        .and_then(|responses| responses.get(&response.status))
-    else {
-        return fail(
-            "status is not declared in the OpenAPI contract",
-            response_location(),
-        );
-    };
-    match check {
-        ResponseCheck::Bodyless if response.body.is_empty() => make(Verdict::Pass, None, None),
-        ResponseCheck::Bodyless => fail("response must have no body", response_location()),
-        ResponseCheck::Json(_) if response.body.is_empty() => {
-            fail("response requires a JSON body", response_location())
-        }
-        ResponseCheck::Json(validator) => match crate::formats::json::decode(&response.body) {
-            Err(_) => fail("response body is not valid JSON", response_location()),
-            Ok(instance) => match validator.validate(&instance) {
-                Ok(()) => make(Verdict::Pass, None, None),
-                Err(error) => fail(
-                    "response does not match the declared schema",
-                    Some(format!(
-                        "response {} schema {}",
-                        response.status,
-                        error.location()
-                    )),
-                ),
-            },
-        },
     }
 }
 

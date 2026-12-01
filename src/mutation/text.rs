@@ -246,6 +246,15 @@ impl TextGenerator {
         (0..length).map(|_| self.alphabet.pick(rng)).collect()
     }
 
+    pub(crate) fn max_chars(self) -> Option<usize> {
+        match self.length {
+            TextLength::Bounds { max, .. } => Some(max),
+            TextLength::NearBaseline => Some(NEAR_BASELINE_MAX_CHARS),
+            TextLength::Short => Some(SHORT_MAX_CHARS),
+            TextLength::Flips(_) => None,
+        }
+    }
+
     pub(crate) fn flips(self) -> Option<FlipCount> {
         match self.length {
             TextLength::Flips(flips) => Some(flips),

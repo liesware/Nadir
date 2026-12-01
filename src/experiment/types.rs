@@ -156,8 +156,7 @@ pub struct Step {
     pub id: String,
     pub protocol: ProtocolKind,
     pub format: crate::formats::PayloadFormat,
-    pub operation_key: String,
-    pub body_example: Option<serde_json::Value>,
+    pub target: StepTarget,
     pub bindings: Vec<Binding>,
     pub auth: Option<AuthConfig>,
     pub outputs: Vec<OutputDecl>,
@@ -166,13 +165,49 @@ pub struct Step {
     pub key_mutators: Vec<crate::mutation::fuzz::KeyMutator>,
     pub oracles: Vec<OracleDecl>,
     pub examples: Vec<ExampleCase>,
-    pub declared_statuses: Vec<u16>,
     pub print: bool,
     pub debug: Option<DebugMode>,
+    pub concurrency: Option<Concurrency>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StepTarget {
+    Http(HttpTarget),
+    Cli(CliTarget),
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpTarget {
+    pub operation_key: String,
+    pub body_example: Option<serde_json::Value>,
+    pub declared_statuses: Vec<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliTarget {
     pub command: Option<Vec<String>>,
     pub env_config: Option<HashMap<String, String>>,
-    pub cli: Option<CliSetup>,
-    pub concurrency: Option<Concurrency>,
+    pub setup: CliSetup,
+}
+
+impl Step {
+    pub fn http(&self) -> Option<&HttpTarget> {
+        match &self.target {
+            StepTarget::Http(http) => Some(http),
+            StepTarget::Cli(_) => None,
+        }
+    }
+
+    pub fn cli(&self) -> Option<&CliTarget> {
+        match &self.target {
+            StepTarget::Cli(cli) => Some(cli),
+            StepTarget::Http(_) => None,
+        }
+    }
+
+    pub fn env_config(&self) -> Option<&HashMap<String, String>> {
+        self.cli().and_then(|cli| cli.env_config.as_ref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,8 +299,6 @@ pub enum ProtocolKind {
     Http,
     HttpRaw,
     Cli,
-    #[cfg(test)]
-    InMemory,
 }
 
 #[derive(Debug, Clone)]
@@ -314,7 +347,8 @@ pub struct OutputDecl {
     pub secret: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ReplacementValue {
     JsonString(String),
     HeaderAscii(String),

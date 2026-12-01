@@ -1,4 +1,4 @@
-use crate::experiment::types::{parse_file_selector, JsonExample, MutatorDecl, MutatorExpect, ProtocolKind, Step};
+use crate::experiment::types::{parse_file_selector, JsonExample, MutatorDecl, MutatorExpect, Step};
 
 use super::case::ExecutedPlan;
 
@@ -41,6 +41,6 @@ pub(crate) fn case_expectations<'a>(step: &'a Step, plan: &ExecutedPlan) -> Case
             expectations.push(expect);
         }
     }
-    let file_changed = step.protocol == ProtocolKind::Cli && (!file_fields.is_empty() || body_edits);
+    let file_changed = step.protocol.definition().runs_processes && (!file_fields.is_empty() || body_edits);
     CaseExpectations { file_changed, expectations }
 }

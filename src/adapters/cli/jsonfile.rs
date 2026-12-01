@@ -156,8 +156,11 @@ mod tests {
             id: "app".into(),
             protocol: crate::experiment::types::ProtocolKind::Cli,
             format: crate::formats::PayloadFormat::Json,
-            operation_key: String::new(),
-            body_example: None,
+            target: crate::experiment::types::StepTarget::Cli(crate::experiment::types::CliTarget {
+                command: None,
+                env_config: None,
+                setup: Default::default(),
+            }),
             bindings: Vec::new(),
             auth: None,
             outputs: Vec::new(),
@@ -174,12 +177,8 @@ mod tests {
             key_mutators: Vec::new(),
             oracles: Vec::new(),
             examples: Vec::new(),
-            declared_statuses: Vec::new(),
             print: false,
             debug: None,
-            command: None,
-            env_config: None,
-            cli: None,
             concurrency: None,
         }
     }

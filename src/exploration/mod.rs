@@ -1,8 +1,9 @@
 pub mod budget;
 pub mod campaign;
+pub(crate) mod corpus;
 pub mod enumerate;
 pub mod fuzz;
-pub mod libafl;
+pub mod signature;
 
 pub use budget::{RunBudget, RunStopReason};
 #[allow(deprecated)]

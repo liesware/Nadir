@@ -1419,7 +1419,8 @@ fn json_and_http_take_num_and_value_files() {
         .filter_map(|(path, _)| path.strip_prefix("/items/"))
         .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
         .collect();
-    assert!(!digits.is_empty() && digits.iter().all(|id| id.len() <= 2 || (4..=12).contains(&id.len())), "{digits:?}");
+    assert!(!digits.is_empty() && digits.iter().all(|id| id.len() <= 12), "{digits:?}");
+    assert!(digits.iter().any(|id| id.len() <= 2 || (4..=12).contains(&id.len())), "{digits:?}");
 
     let crashes: Vec<PathBuf> = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().map(|entry| entry.unwrap().path()).collect();
     let line_case = crashes.iter()
@@ -1807,7 +1808,7 @@ fn timeouts_require_positive_integers_and_keep_their_defaults() {
         stderr(call("validate", &path, None), 0);
         let resolved = nadir::config::load_resolved(&path).unwrap();
         let experiment = &resolved.experiment;
-        let service = experiment.steps[1].cli.as_ref().unwrap().service.as_ref().unwrap();
+        let service = experiment.steps[1].cli().unwrap().setup.service.as_ref().unwrap();
         assert_eq!(
             [
                 experiment.protocols.http.as_ref().unwrap().timeout_ms,
@@ -3291,7 +3292,10 @@ fn cli_rejects_invalid_commands_in_steps_constructed_through_rust() {
         (Some(vec!["".into()]), "requires a non-empty executable"),
     ] {
         let mut configuration = nadir::config::load_resolved(&path).unwrap();
-        Arc::make_mut(&mut configuration.experiment).steps[0].command = command;
+        let nadir::experiment::StepTarget::Cli(cli) = &mut Arc::make_mut(&mut configuration.experiment).steps[0].target else {
+            panic!("the first step is a cli step");
+        };
+        cli.command = command;
         let mut runner = WorkflowRunner::new(configuration.experiment, configuration.contracts)
             .expect("the public constructor accepts the experiment");
         let result = runner.execute_baseline();
@@ -5648,5 +5652,66 @@ fn concurrent_steps_are_validated_before_execution() {
         let experiment = workspace.prepare(&fixture, 1, steps.clone(), race_paths());
         let output = stderr(call("validate", &experiment, None), 2);
         assert!(output.contains(fragment), "{fragment}: {output}");
+    }
+}
+
+fn sixteen_digit_experiment(workspace: &Workspace, service: &impl HasOrigin, oracle_status: u16) -> PathBuf {
+    let experiment = workspace.prepare(service, 1, json!([{
+        "id":"fpe", "protocol":"http", "operation_id":"fpe", "body_example":{"plaintext":"4111111111111111"},
+        "cases":{"mutators":[{"use":"json", "fields":["plaintext"], "mode":"num", "length":{"reference":16, "max":40}}]},
+        "oracles":[{"id":"refused", "use":"assert", "select":"response.status", "expect":{"equals": oracle_status}}]
+    }]), json!({"/fpe": operation("post", "fpe", json!({"200":{"description":"OK"}, "400":{"description":"No"}}))}));
+    let mut document = read_json(&experiment);
+    document["experiment"]["exploration"] = json!({"strategy":"fuzz", "duration_s":60, "max_execs":300, "seed":7});
+    fs::write(&experiment, document.to_string()).unwrap();
+    experiment
+}
+
+#[test]
+fn derived_cases_reach_inputs_the_generators_never_draw_and_replay_from_saved_values() {
+    let workspace = Workspace::new();
+    let (forwarded, received) = std::sync::mpsc::channel();
+    let service = Service::start(move |request| {
+        let plaintext = request.body["plaintext"].as_str().unwrap_or_default().to_owned();
+        forwarded.send(plaintext.clone()).unwrap();
+        if plaintext.len() == 16 && plaintext.chars().all(|character| character.is_ascii_digit()) {
+            Some(Reply::json(200, json!({"ciphertext": "x"})))
+        } else {
+            Some(Reply::json(400, json!({"error": format!("plaintext must be 16 digits, got {}", plaintext.len())})))
+        }
+    });
+    let experiment = sixteen_digit_experiment(&workspace, &service, 400);
+    let text = stderr(call("run", &experiment, None), 1);
+    let run = read_json(&record_path(&text, "Run record: "));
+    let fuzz = &run["fuzz"];
+    let accepted = fuzz["responses"]["fpe"]["200"].as_u64().unwrap_or(0);
+    let refused = fuzz["responses"]["fpe"]["400"].as_u64().unwrap_or(0);
+    assert!(accepted > 0, "{fuzz}");
+    assert_eq!(accepted + refused, fuzz["executed"].as_u64().unwrap(), "{fuzz}");
+    assert!(fuzz["derived"].as_u64().unwrap() > 0 && fuzz["signatures"].as_u64().unwrap() >= 2, "{fuzz}");
+    assert!(text.contains(&format!("Random responses · fpe: 400 ×{refused}, 200 ×{accepted}")), "{text}");
+    assert!(text.contains(&format!("Signatures: {}", fuzz["signatures"])), "{text}");
+
+    let derived = run["cases"].as_array().unwrap().iter()
+        .find(|case| case["regression_plan"]["fuzz"]["generator"] == 3)
+        .unwrap_or_else(|| panic!("no derived case was kept: {run}"));
+    let saved = derived["regression_plan"]["fuzz"]["case"]["replacements"][0][1]["value"].as_str().unwrap().to_owned();
+    assert_eq!(saved.len(), 16, "{derived}");
+    let record = record_path(&text, "Run record: ").parent().unwrap()
+        .join(format!("cases/{:04}.json", derived["case_number"].as_u64().unwrap()));
+    received.try_iter().for_each(drop);
+    let replay = stderr(call("replay", &experiment, Some(&record)), 1);
+    assert!(replay.contains("refused"), "{replay}");
+    assert_eq!(received.try_iter().collect::<Vec<_>>(), [saved]);
+}
+
+#[test]
+fn a_campaign_that_is_almost_always_refused_says_so_unless_the_refusals_were_declared() {
+    for (status, oracle_status, exit, warned) in [(400, 200, 1, true), (400, 400, 0, false), (200, 200, 0, false)] {
+        let workspace = Workspace::new();
+        let service = Service::start(move |_| Some(Reply::json(status, json!({"error": "no"}))));
+        let experiment = sixteen_digit_experiment(&workspace, &service, oracle_status);
+        let text = stderr(call("run", &experiment, None), exit);
+        assert_eq!(text.contains("warning: step 'fpe' accepted 0% of random cases"), warned, "{status}/{oracle_status}: {text}");
     }
 }

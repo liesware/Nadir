@@ -211,6 +211,30 @@ pub(crate) fn print_regression_run(
                 fuzz.incomplete
             );
         }
+        if !fuzz.responses.is_empty() {
+            let steps: Vec<String> = fuzz
+                .responses
+                .iter()
+                .map(|(step, counts)| {
+                    let mut counts: Vec<(&String, &u64)> = counts.iter().collect();
+                    counts.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+                    let counts: Vec<String> = counts.into_iter().map(|(label, count)| format!("{label} ×{count}")).collect();
+                    format!("{step}: {}", counts.join(", "))
+                })
+                .collect();
+            eprintln!("Random responses · {}", steps.join(" · "));
+        }
+        let unsaved = match fuzz.unsaved_signatures {
+            0 => String::new(),
+            count => format!(" · {count} more beyond the corpus limit"),
+        };
+        eprintln!(
+            "Signatures: {} · corpus {} · {} cases derived from the corpus{unsaved}",
+            fuzz.signatures, fuzz.corpus, fuzz.derived
+        );
+        for (step, percent) in fuzz.rarely_accepted() {
+            eprintln!("warning: step '{step}' accepted {percent}% of random cases; most of the campaign tested refusals");
+        }
     }
     eprintln!("{cases_line}");
     if let Some(saved) = written.record.counters.cases_saved {
@@ -252,7 +276,7 @@ fn case_label(case: &CaseRecord) -> String {
     let random = case
         .regression_plan
         .as_ref()
-        .and_then(|plan| plan.fuzz)
+        .and_then(|plan| plan.fuzz.as_ref())
         .map(|fuzz| format!("random {}", fuzz.iteration));
     match variant.or(random) {
         Some(label) => format!("{:04}.json ({label})", case.case_number),

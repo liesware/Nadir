@@ -5,8 +5,6 @@ use crate::formats::json;
 pub enum StepObservation {
     Http(HttpObservation),
     Cli(crate::adapters::cli::CliObservation),
-    #[cfg(test)]
-    InMemory(serde_json::Value),
 }
 
 impl StepObservation {
@@ -14,12 +12,10 @@ impl StepObservation {
         match self {
             Self::Http(response) => Some(response),
             Self::Cli(_) => None,
-            #[cfg(test)]
-            Self::InMemory(_) => None,
         }
     }
 
-    pub fn http_status(&self) -> Option<u16> {
+    pub fn status(&self) -> Option<u16> {
         self.as_http().map(|response| response.status)
     }
 
@@ -37,39 +33,37 @@ impl StepObservation {
     pub(crate) fn select(&self, selector: &ObservationSelector) -> SelectedValue {
         match self {
             Self::Http(response) => select_response(selector, response),
-            Self::Cli(cli) => match selector {
-                ObservationSelector::ProcessExitCode => {
-                    SelectedValue::Present(serde_json::Value::from(cli.exit_code))
-                }
-                ObservationSelector::ProcessStdout => {
-                    SelectedValue::Present(serde_json::Value::String(cli.stdout.clone()))
-                }
-                ObservationSelector::ProcessStdoutJson(path) => match json::decode(cli.stdout.trim().as_bytes()) {
-                    Ok(root) => select_json_path(&root, path),
-                    Err(_) => SelectedValue::Missing,
-                },
-                ObservationSelector::ProcessStderr => {
-                    SelectedValue::Present(serde_json::Value::String(cli.stderr.clone()))
-                }
-                ObservationSelector::ProcessTimedOut => {
-                    SelectedValue::Present(serde_json::Value::Bool(cli.timed_out))
-                }
-                ObservationSelector::ProcessReady => match cli.ready {
-                    Some(ready) => SelectedValue::Present(serde_json::Value::Bool(ready)),
-                    None => SelectedValue::Missing,
-                },
-                ObservationSelector::ProcessStoppedCode => match cli.stopped_code {
-                    Some(code) => SelectedValue::Present(serde_json::Value::from(code)),
-                    None => SelectedValue::Missing,
-                },
-                _ => SelectedValue::Unavailable(ObservationError::NoResponse),
-            },
-            #[cfg(test)]
-            Self::InMemory(value) => match selector {
-                ObservationSelector::Body(path) => select_json_path(value, path),
-                _ => SelectedValue::Unavailable(ObservationError::NoResponse),
-            },
+            Self::Cli(run) => run.select(selector),
         }
+    }
+
+    pub(crate) fn is_usable(&self) -> bool {
+        match self {
+            Self::Http(response) => !response.truncated,
+            Self::Cli(run) => !run.is_incomplete(),
+        }
+    }
+
+    pub(crate) fn incomplete_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Http(response) => response.truncated.then_some("response_limit"),
+            Self::Cli(run) => run.incomplete_label(),
+        }
+    }
+
+    pub(crate) fn response_label(&self) -> Option<String> {
+        match self {
+            Self::Http(response) => Some(response.status.to_string()),
+            Self::Cli(run) => Some(format!("exit {}", run.exit_code)),
+        }
+    }
+
+    pub(crate) fn error_payload(&self) -> Option<serde_json::Value> {
+        self.as_http().and_then(HttpObservation::error_payload)
+    }
+
+    pub(crate) fn process_diagnostic(&self) -> Option<&crate::adapters::cli::ProcessDiagnostic> {
+        self.as_cli().and_then(|run| run.process_diagnostic.as_ref())
     }
 }
 use crate::experiment::selectors::{JsonPathSegment, ObservationSelector, RequestSelector};
@@ -138,7 +132,7 @@ pub(crate) fn select_response(
         ObservationSelector::Text => Some(Value::String(String::from_utf8_lossy(&response.body).into_owned())),
         ObservationSelector::Body(_) if response.body.is_empty() => None,
         ObservationSelector::Body(path) => {
-            let Ok(root) = json::decode(&response.body) else {
+            let Some(root) = response.payload() else {
                 return SelectedValue::Unavailable(ObservationError::InvalidJson);
             };
             return select_json_path(&root, path);

@@ -1,14 +1,15 @@
 use crate::adapters::cli::envbreak::CaseEvidence as EnvFileEvidence;
-use crate::adapters::cli::{CliObservation, ProcessDiagnostic};
+use crate::adapters::cli::checks as cli_checks;
+use crate::adapters::http::checks as http_checks;
 use crate::execution::runner::{CaseResult, StepOutcome};
 use crate::experiment::selectors::ObservationSelector;
 use crate::experiment::types::{
     ExpectCondition, Expected, Experiment, OracleDecl, OracleType, ReplacementValue,
 };
 use crate::mutation::RegressionVariant;
-use crate::observation::{SelectedValue, StepObservation};
+use crate::observation::StepObservation;
 
-use super::schema_validator::SchemaValidatorCache;
+use crate::adapters::http::schema_validator::SchemaValidatorCache;
 
 pub(crate) const SCHEMA_REJECTION_RULE: &str = "schema:rejects-invalid";
 pub(crate) const WIRE_HANDLED_RULE: &str = "wire:handled";
@@ -21,14 +22,6 @@ pub(crate) const FILE_REFUSES_RULE: &str = "file:refuses";
 pub(crate) const FILE_EXPECT_RULE: &str = "file:expect";
 pub(crate) const HTTP_REFUSES_RULE: &str = "http:refuses";
 pub(crate) const HTTP_EXPECT_RULE: &str = "http:expect";
-
-pub(crate) fn expect_rule(protocol: &str) -> &'static str {
-    if protocol == "cli" {
-        FILE_EXPECT_RULE
-    } else {
-        HTTP_EXPECT_RULE
-    }
-}
 
 enum SpecJudgement<'a> {
     Refuses(&'a str, &'a str),
@@ -109,7 +102,7 @@ pub(crate) struct CaseCheck {
 }
 
 impl CaseCheck {
-    fn confirms_http_refusal(&self) -> bool {
+    pub(crate) fn confirms_http_refusal(&self) -> bool {
         self.evaluation.verdict == Verdict::Pass
             && matches!(self.oracle.select, Some(ObservationSelector::Status))
             && matches!(self.oracle.expect, Some(
@@ -120,9 +113,7 @@ impl CaseCheck {
 }
 
 fn usable_response(observation: &Option<StepObservation>) -> bool {
-    observation.as_ref().is_some_and(|response| {
-        !response.is_truncated() && !response.as_cli().is_some_and(CliObservation::is_incomplete)
-    })
+    observation.as_ref().is_some_and(StepObservation::is_usable)
 }
 
 impl EvaluatedCase {
@@ -183,7 +174,7 @@ impl EvaluatedCase {
                     .steps
                     .iter()
                     .find(|step| step.id == result.step_id);
-                if step.is_some_and(|step| step.protocol == crate::experiment::types::ProtocolKind::HttpRaw)
+                if step.is_some_and(|step| step.protocol.definition().tolerates_cut_responses)
                     && (result.observation.as_ref().is_some_and(StepObservation::is_truncated)
                         || matches!(result.outcome, StepOutcome::TransportError {
                             transport_phase: Some(crate::adapters::http::transport::FailurePhase::DuringBodyRead),
@@ -192,8 +183,9 @@ impl EvaluatedCase {
                 {
                     return Vec::new();
                 }
-                let operation_id = step.map(|s| s.operation_key.as_str()).unwrap_or("");
-                let declared_statuses = step.map(|s| s.declared_statuses.as_slice()).unwrap_or(&[]);
+                let http = step.and_then(crate::experiment::types::Step::http);
+                let operation_id = http.map_or("", |http| http.operation_key.as_str());
+                let declared_statuses = http.map_or(&[][..], |http| http.declared_statuses.as_slice());
                 let context = OracleContext {
                     current_step: result,
                     previous_steps: &execution.step_results[..index],
@@ -204,7 +196,7 @@ impl EvaluatedCase {
                     schema_cache,
                 };
                 let malformed = matches!(&plan, ExecutedPlan::Malform { step_id, .. } if step_id == &result.step_id);
-                let cli = step.is_some_and(|step| step.protocol == crate::experiment::types::ProtocolKind::Cli);
+                let cli = step.is_some_and(|step| step.protocol.definition().runs_processes);
                 let edited = matches!(
                     &plan,
                     ExecutedPlan::Fuzz { step_id, json_example: Some(crate::experiment::types::JsonExample::Edits { .. }), .. }
@@ -248,10 +240,10 @@ impl EvaluatedCase {
                 if let Some(judgement) = spec_case {
                     let (id, expect, evaluation) = match judgement {
                         SpecJudgement::Refuses(variable, value) => {
-                            (STARTUP_REFUSES_RULE, ExpectCondition::Refused, startup_refuses(result, variable, value))
+                            (STARTUP_REFUSES_RULE, ExpectCondition::Refused, cli_checks::startup_refuses(result, variable, value))
                         }
                         SpecJudgement::Defaults(variable) => {
-                            (STARTUP_DEFAULTS_RULE, ExpectCondition::StartsWithDefault, startup_defaults(result, variable))
+                            (STARTUP_DEFAULTS_RULE, ExpectCondition::StartsWithDefault, cli_checks::startup_defaults(result, variable))
                         }
                     };
                     checks.push(CaseCheck {
@@ -281,15 +273,15 @@ impl EvaluatedCase {
                             expect: Some(ExpectCondition::Handled),
                             record_reference: None,
                         },
-                        evaluation: body_handled(result),
+                        evaluation: http_checks::body_handled(result),
                         record_observation_on_pass: true,
                     });
                 }
                 if refuses {
                     let (id, select, expect, evaluation) = if cli {
-                        (FILE_REFUSES_RULE, ObservationSelector::ProcessExitCode, ExpectCondition::RefusesFile, file_refuses(result))
+                        (FILE_REFUSES_RULE, ObservationSelector::ProcessExitCode, ExpectCondition::RefusesFile, cli_checks::file_refuses(result))
                     } else {
-                        (HTTP_REFUSES_RULE, ObservationSelector::Status, ExpectCondition::ClientError, http_refuses(result))
+                        (HTTP_REFUSES_RULE, ObservationSelector::Status, ExpectCondition::ClientError, http_checks::http_refuses(result))
                     };
                     checks.push(CaseCheck {
                         oracle: OracleDecl {
@@ -327,7 +319,7 @@ impl EvaluatedCase {
                             expect: Some(ExpectCondition::EndsCleanly),
                             record_reference: None,
                         },
-                        evaluation: file_handled(result),
+                        evaluation: cli_checks::file_handled(result),
                         record_observation_on_pass: true,
                     });
                 }
@@ -343,7 +335,7 @@ impl EvaluatedCase {
                             expect: Some(ExpectCondition::Refused),
                             record_reference: None,
                         },
-                        evaluation: envfile_refuses(result, evidence),
+                        evaluation: cli_checks::envfile_refuses(result, evidence),
                         record_observation_on_pass: true,
                     });
                 }
@@ -359,7 +351,7 @@ impl EvaluatedCase {
                             expect: Some(ExpectCondition::Handled),
                             record_reference: None,
                         },
-                        evaluation: wire_handled(result),
+                        evaluation: http_checks::wire_handled(result),
                         record_observation_on_pass: true,
                     });
                 }
@@ -510,287 +502,11 @@ impl RunStatus {
     }
 }
 
-const ECHO_MARKER: &str = "nadir";
-
-fn process_diagnostic_verdict(run: &CliObservation) -> Option<OracleEvaluation> {
-    let diagnosis = run.exit_diagnostic()?;
-    let (verdict, reason) = match diagnosis {
-        ProcessDiagnostic::Signaled { .. } => (
-            Verdict::Fail { category: super::ViolationCategory::Crash },
-            None,
-        ),
-        ProcessDiagnostic::StatusError { .. } => (
-            Verdict::Inconclusive,
-            Some("process status unavailable"),
-        ),
-        ProcessDiagnostic::SpawnError { .. } => (
-            Verdict::Inconclusive,
-            Some("process failed to start"),
-        ),
-    };
-    Some(OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(diagnosis.to_string()))),
-        reason,
-        schema_location: None,
-        element: None,
-    })
-}
-
-fn file_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
-    use super::ViolationCategory::*;
-    let verdict = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
-    };
-    if let Some(evaluation) = process_diagnostic_verdict(run) {
-        return evaluation;
-    }
-    if run.ready == Some(true) {
-        return verdict(Verdict::Pass, "started (ready)".into());
-    }
-    if run.timed_out {
-        let observed = if run.ready.is_some() {
-            "neither ready nor exited before the timeout"
-        } else {
-            "did not exit before the timeout"
-        };
-        return verdict(Verdict::Fail { category: Unresponsive }, observed.into());
-    }
-    if run.exit_code == 101 || run.exit_code < 0 {
-        return verdict(Verdict::Fail { category: Crash }, format!("exited {} (panic or signal)", run.exit_code));
-    }
-    verdict(Verdict::Pass, format!("exited {}", run.exit_code))
-}
-
-fn file_refuses(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
-    use super::ViolationCategory::*;
-    let verdict = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
-    };
-    if let Some(evaluation) = process_diagnostic_verdict(run) {
-        return evaluation;
-    }
-    if run.ready == Some(true) {
-        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "started (ready)".into());
-    }
-    if run.timed_out {
-        return verdict(Verdict::Fail { category: Unresponsive }, "neither refused nor exited before the timeout".into());
-    }
-    if run.exit_code == 101 || run.exit_code < 0 {
-        return verdict(Verdict::Fail { category: Crash }, format!("exited {} (panic or signal)", run.exit_code));
-    }
-    if run.exit_code == 0 {
-        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "exited 0".into());
-    }
-    verdict(Verdict::Pass, format!("exited {}", run.exit_code))
-}
-
-fn startup_refuses(result: &crate::execution::runner::StepResult, variable: &str, value: &str) -> OracleEvaluation {
-    use super::ViolationCategory::*;
-    let verdict = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
-    };
-    if let Some(evaluation) = process_diagnostic_verdict(run) {
-        return evaluation;
-    }
-    let output = format!("{}\n{}", run.stdout, run.stderr);
-    if run.ready == Some(true) {
-        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "started (ready)".into());
-    }
-    if run.timed_out {
-        return verdict(Verdict::Fail { category: Unresponsive }, "neither ready nor exited before the timeout".into());
-    }
-    if run.exit_code == 101 || run.exit_code < 0 {
-        return verdict(Verdict::Fail { category: Crash }, format!("exited {} (panic or signal)", run.exit_code));
-    }
-    if run.exit_code == 0 {
-        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "exited 0".into());
-    }
-    let token = crate::adapters::cli::osvalue::echo_token(value);
-    if token.contains(ECHO_MARKER) && output.contains(&token) {
-        return verdict(Verdict::Fail { category: Security }, format!("exited {}, echoing the value", run.exit_code));
-    }
-    if !output.contains(variable) {
-        return verdict(Verdict::Fail { category: Assertion }, format!("exited {} without naming {variable}", run.exit_code));
-    }
-    verdict(Verdict::Pass, format!("exited {}, naming {variable}", run.exit_code))
-}
-
-fn envfile_refuses(
-    result: &crate::execution::runner::StepResult,
-    evidence: EnvFileEvidence<'_>,
-) -> OracleEvaluation {
-    use crate::adapters::cli::envbreak::Location;
-    use super::ViolationCategory::*;
-    let verdict = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
-    };
-    if let Some(evaluation) = process_diagnostic_verdict(run) {
-        return evaluation;
-    }
-    let output = format!("{}\n{}", run.stdout, run.stderr);
-    if run.ready == Some(true) {
-        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "started (ready)".into());
-    }
-    if run.timed_out {
-        return verdict(Verdict::Fail { category: Unresponsive }, "neither ready nor exited before the timeout".into());
-    }
-    if run.exit_code == 101 || run.exit_code < 0 {
-        return verdict(Verdict::Fail { category: Crash }, format!("exited {} (panic or signal)", run.exit_code));
-    }
-    if run.exit_code == 0 {
-        return verdict(Verdict::Fail { category: AcceptedInvalidConfig }, "exited 0".into());
-    }
-    if evidence.token.is_some_and(|token| output.contains(token)) {
-        return verdict(Verdict::Fail { category: Security }, format!("exited {}, printing the value", run.exit_code));
-    }
-    let file = evidence.file;
-    let name = std::path::Path::new(file).file_name().and_then(|name| name.to_str()).unwrap_or(file);
-    let (expected, found) = match evidence.location {
-        Location::Line(line) => (format!("line {line}"), output.contains(&format!("line {line}"))),
-        Location::File => (name.to_owned(), output.contains(name)),
-    };
-    if !found {
-        return verdict(Verdict::Fail { category: Assertion }, format!("exited {} without naming {expected}", run.exit_code));
-    }
-    verdict(Verdict::Pass, format!("exited {}, naming {expected}", run.exit_code))
-}
-
-fn startup_defaults(result: &crate::execution::runner::StepResult, variable: &str) -> OracleEvaluation {
-    use super::ViolationCategory::*;
-    let verdict = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    let Some(StepObservation::Cli(run)) = &result.observation else {
-        return OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None };
-    };
-    if let Some(evaluation) = process_diagnostic_verdict(run) {
-        return evaluation;
-    }
-    let last = |text: &str| text.lines().rfind(|line| !line.trim().is_empty()).map(str::to_owned);
-    let last_line = last(&run.stderr).or_else(|| last(&run.stdout)).unwrap_or_default();
-    match (run.ready, run.timed_out, run.exit_code) {
-        (Some(true), _, _) => verdict(Verdict::Pass, "started with the default (ready)".into()),
-        (None, false, 0) => verdict(Verdict::Pass, "exited 0 with the default".into()),
-        (_, true, _) => verdict(Verdict::Fail { category: Unresponsive }, "neither ready nor exited before the timeout".into()),
-        (_, _, code) if code == 101 || code < 0 => {
-            verdict(Verdict::Fail { category: Crash }, format!("exited {code} (panic or signal) without {variable}"))
-        }
-        (_, _, code) => verdict(
-            Verdict::Fail { category: Assertion },
-            format!("exited {code} without {variable}, which has a default: {last_line}"),
-        ),
-    }
-}
-
-fn http_refuses(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
-    use super::ViolationCategory::*;
-    let evaluation = body_handled(result);
-    let status = match (&result.outcome, result.observation.as_ref().and_then(|observation| observation.http_status())) {
-        (StepOutcome::Completed, Some(status)) => status,
-        _ => return evaluation,
-    };
-    if !matches!(evaluation.verdict, Verdict::Pass) || (400..500).contains(&status) {
-        return evaluation;
-    }
-    OracleEvaluation { verdict: Verdict::Fail { category: Assertion }, ..evaluation }
-}
-
-fn body_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
-    use crate::adapters::http::transport::TransportReason;
-    use crate::observation::SelectedValue;
-    let evaluation = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    match (&result.outcome, result.observation.as_ref().and_then(|observation| observation.http_status())) {
-        (StepOutcome::Completed, Some(status)) if (500..600).contains(&status) => {
-            evaluation(Verdict::Fail { category: super::ViolationCategory::ServerError }, format!("HTTP {status}"))
-        }
-        (StepOutcome::Completed, Some(status)) => evaluation(Verdict::Pass, format!("HTTP {status}")),
-        (StepOutcome::TransportError { transport_reason: Some(TransportReason::Timeout), .. }, _) => evaluation(
-            Verdict::Fail { category: super::ViolationCategory::Unresponsive },
-            "no answer before the timeout".into(),
-        ),
-        (StepOutcome::TransportError { transport_reason: Some(TransportReason::ConnectionClosed | TransportReason::Reset), .. }, _) => {
-            evaluation(
-                Verdict::Fail { category: super::ViolationCategory::Unresponsive },
-                "closed the connection without an answer".into(),
-            )
-        }
-        _ => OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None },
-    }
-}
-
-fn wire_handled(result: &crate::execution::runner::StepResult) -> OracleEvaluation {
-    use crate::adapters::http::transport::TransportReason;
-    use crate::observation::SelectedValue;
-    let evaluation = |verdict, observed: String| OracleEvaluation {
-        verdict,
-        observed: Some(SelectedValue::Present(serde_json::Value::String(observed))),
-        reason: None,
-        schema_location: None,
-        element: None,
-    };
-    match (&result.outcome, result.observation.as_ref().and_then(|observation| observation.http_status())) {
-        (StepOutcome::Completed, Some(status)) if (500..600).contains(&status) => evaluation(
-            Verdict::Fail { category: super::ViolationCategory::ServerError },
-            format!("HTTP {status}"),
-        ),
-        (StepOutcome::Completed, Some(status)) => evaluation(Verdict::Pass, format!("HTTP {status}")),
-        (StepOutcome::TransportError { transport_reason: Some(TransportReason::ConnectionClosed), .. }, _) => {
-            evaluation(Verdict::Pass, "connection closed".into())
-        }
-        (StepOutcome::TransportError { transport_reason: Some(TransportReason::Reset), .. }, _) => {
-            evaluation(Verdict::Pass, "connection reset".into())
-        }
-        (StepOutcome::TransportError { transport_reason: Some(TransportReason::Timeout), .. }, _) => evaluation(
-            Verdict::Fail { category: super::ViolationCategory::Unresponsive },
-            "no answer and no close before the timeout".into(),
-        ),
-        (StepOutcome::TransportError { error, .. }, _) => evaluation(Verdict::Inconclusive, error.clone()),
-        _ => OracleEvaluation { verdict: Verdict::Inconclusive, observed: None, reason: None, schema_location: None, element: None },
-    }
-}
 
 #[cfg(test)]
 mod tests {
-    use super::{CliObservation, ProcessDiagnostic, RunStatus, StepObservation};
+    use super::{RunStatus, StepObservation};
+    use crate::adapters::cli::{CliObservation, ProcessDiagnostic};
     use crate::adapters::cli::ProcessStatusOperation;
     use crate::execution::runner::{StepOutcome, StepResult};
 
@@ -813,64 +529,6 @@ mod tests {
             readiness_failure: None,
             copies: Vec::new(),
         }
-    }
-
-    #[test]
-    fn cli_rules_distinguish_signals_from_unavailable_status() {
-        use super::{envfile_refuses, startup_defaults, startup_refuses, EnvFileEvidence, SelectedValue, Verdict};
-        use crate::adapters::cli::envbreak::Location;
-        use crate::evaluation::ViolationCategory::{AcceptedInvalidConfig, Crash, Unresponsive};
-
-        let evidence = EnvFileEvidence {
-            step_id: "app",
-            file: ".env",
-            name: "case",
-            base_sha256: "",
-            location: Location::File,
-            token: None,
-        };
-        let status_error = ProcessDiagnostic::StatusError {
-            operation: ProcessStatusOperation::TryWait,
-            message: "child status unavailable".into(),
-            os_error: None,
-        };
-        let signal = ProcessDiagnostic::Signaled { signal: 15 };
-        for (run, verdict, detail) in [
-            (cli_result(signal.clone(), Some(false), false), Verdict::Fail { category: Crash }, "signal 15"),
-            (cli_result(status_error.clone(), None, false), Verdict::Inconclusive, "child status unavailable"),
-            (
-                cli_result(ProcessDiagnostic::SpawnError {
-                    message: "could not start the test command".into(),
-                    os_error: None,
-                }, Some(false), false),
-                Verdict::Inconclusive,
-                "could not start",
-            ),
-        ] {
-            for evaluation in [
-                startup_refuses(&run, "MODE", "invalid"),
-                startup_defaults(&run, "MODE"),
-                envfile_refuses(&run, evidence),
-            ] {
-                assert_eq!(evaluation.verdict, verdict);
-                assert!(matches!(
-                    evaluation.observed,
-                    Some(SelectedValue::Present(serde_json::Value::String(message)))
-                        if message.contains(detail)
-                ));
-            }
-        }
-        let ready = cli_result(signal, Some(true), false);
-        assert_eq!(startup_defaults(&ready, "MODE").verdict, Verdict::Pass);
-        assert_eq!(
-            envfile_refuses(&ready, evidence).verdict,
-            Verdict::Fail { category: AcceptedInvalidConfig },
-        );
-        let timed_out = cli_result(status_error, Some(false), true);
-        assert_eq!(
-            startup_refuses(&timed_out, "MODE", "invalid").verdict,
-            Verdict::Fail { category: Unresponsive },
-        );
     }
 
     #[test]
@@ -926,94 +584,5 @@ experiment:
         );
         assert_eq!(RunStatus::classify(false, true, true), RunStatus::Failed);
         assert_eq!(RunStatus::classify(true, true, true), RunStatus::Incomplete);
-    }
-
-    #[test]
-    fn startup_refuses_wants_a_clean_named_exit_without_the_value() {
-        use super::{startup_refuses, Verdict};
-        use crate::adapters::cli::CliObservation;
-        use crate::evaluation::ViolationCategory::*;
-        use crate::execution::runner::{StepOutcome, StepResult};
-        use crate::observation::StepObservation;
-        let run = |exit_code, stderr: &str, ready, timed_out| StepResult {
-            step_id: "serve".into(),
-            outcome: StepOutcome::Completed,
-            observation: Some(StepObservation::Cli(CliObservation {
-                exit_code,
-                stdout: String::new(),
-                stderr: stderr.into(),
-                timed_out,
-                ready: Some(ready),
-                stopped_code: ready.then_some(0),
-                process_diagnostic: None,
-            })),
-            extracted_outputs: Default::default(),
-            sensitive_response: false,
-            request_diagnostic: None,
-            readiness_failure: None,
-            copies: Vec::new(),
-        };
-        let verdict = |result| startup_refuses(&result, "MODE", "nadir-invalid").verdict;
-        assert_eq!(verdict(run(1, "MODE (process): must be dev or prod", false, false)), Verdict::Pass);
-        assert_eq!(verdict(run(0, "", true, false)), Verdict::Fail { category: AcceptedInvalidConfig });
-        assert_eq!(verdict(run(101, "panicked", false, false)), Verdict::Fail { category: Crash });
-        assert_eq!(verdict(run(-1, "", false, false)), Verdict::Fail { category: Crash });
-        assert_eq!(verdict(run(-1, "", false, true)), Verdict::Fail { category: Unresponsive });
-        assert_eq!(verdict(run(0, "MODE bad", false, false)), Verdict::Fail { category: AcceptedInvalidConfig });
-        assert_eq!(verdict(run(1, "bad MODE nadir-invalid", false, false)), Verdict::Fail { category: Security });
-        assert_eq!(verdict(run(1, "something failed", false, false)), Verdict::Fail { category: Assertion });
-        let plain = startup_refuses(&run(1, "MODE must be dev or prod", false, false), "MODE", " dev ");
-        assert_eq!(plain.verdict, Verdict::Pass);
-    }
-
-    #[test]
-    fn wire_handled_accepts_answers_and_closes_and_flags_5xx_and_silence() {
-        use super::{wire_handled, Verdict};
-        use crate::evaluation::ViolationCategory;
-        use crate::adapters::http::transport::{FailurePhase, HttpObservation, TransportReason};
-        use crate::execution::runner::{StepOutcome, StepResult};
-        use crate::observation::StepObservation;
-        let answered = |status| StepResult {
-            request_diagnostic: None,
-            readiness_failure: None,
-            step_id: "axum".into(),
-            outcome: StepOutcome::Completed,
-            observation: Some(StepObservation::Http(HttpObservation {
-                status,
-                headers: Vec::new(),
-                body: Vec::new(),
-                truncated: false,
-            })),
-            extracted_outputs: Default::default(),
-            sensitive_response: false,
-            copies: Vec::new(),
-        };
-        let lost = |reason| StepResult {
-            request_diagnostic: None,
-            readiness_failure: None,
-            step_id: "axum".into(),
-            outcome: StepOutcome::TransportError {
-                error: "lost".into(),
-                transport_reason: Some(reason),
-                transport_phase: Some(FailurePhase::BeforeHeaders),
-            },
-            observation: None,
-            extracted_outputs: Default::default(),
-            sensitive_response: false,
-            copies: Vec::new(),
-        };
-        assert_eq!(wire_handled(&answered(400)).verdict, Verdict::Pass);
-        assert_eq!(wire_handled(&answered(200)).verdict, Verdict::Pass);
-        assert_eq!(wire_handled(&lost(TransportReason::ConnectionClosed)).verdict, Verdict::Pass);
-        assert_eq!(wire_handled(&lost(TransportReason::Reset)).verdict, Verdict::Pass);
-        assert_eq!(
-            wire_handled(&answered(502)).verdict,
-            Verdict::Fail { category: ViolationCategory::ServerError }
-        );
-        assert_eq!(
-            wire_handled(&lost(TransportReason::Timeout)).verdict,
-            Verdict::Fail { category: ViolationCategory::Unresponsive }
-        );
-        assert_eq!(wire_handled(&lost(TransportReason::ConnectionFailed)).verdict, Verdict::Inconclusive);
     }
 }

@@ -1150,7 +1150,10 @@ experiment:
 
         let step = exp.steps.iter_mut().find(|step| step.id == "post_record")
             .unwrap();
-        step.body_example = Some(serde_json::json!({"title": "RESERVED"}));
+        let crate::experiment::types::StepTarget::Http(http) = &mut step.target else {
+            panic!("post_record is an http step");
+        };
+        http.body_example = Some(serde_json::json!({"title": "RESERVED"}));
         assert_eq!(title_variants(&exp), 4);
     }
 

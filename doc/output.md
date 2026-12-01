@@ -100,6 +100,8 @@ En `run.json`, `counters.cases_executed` incluye el caso base, los casos inconcl
 
 **`Duration:`** mide la ejecución activa desde el inicio del arranque del target, o desde el inicio de la corrida si no se declara un target. Mientras corre aparece debajo de `Findings:` en segundos enteros y se actualiza con cada caso. Al final queda con un decimal, por ejemplo `Duration: 55.3s`.
 
+**Fase aleatoria en `run.json`.** Con `strategy: fuzz`, `"fuzz"` resume la fase aleatoria: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado, contando cada copia de un paso concurrente), `signatures`, `corpus`, `derived` y `unsaved_signatures` (firmas que no entraron porque el corpus estaba lleno). Un caso derivado guarda en su `regression_plan.fuzz` el generador `3` y sus valores (`case`). [Retroalimentación por firmas](experiment.md#exploration-enumeración-o-fuzzing).
+
 **Motivos de parada** (`Stop reason`): `EnumerationComplete` (todo ejecutado), `MaxCasesReached` (se acabó `max_cases`), `DeadlineExpired` y `MaxExecsReached` (con `fuzz`: se acabó `duration_s` o `max_execs`; ninguno de los dos cuenta como error), `SetupCheckFailed` (falló una regla `setup` en el caso base), `BaselineIncomplete` (el caso base no obtuvo respuesta en algún paso) `ProcessExit` (el servicio arrancado con `target` se cayó; queda un hallazgo con `"kind": "process_exit"`, `exit_code` y `signal` en `run.json`) y `StoppedByUser` (se presionó `q` en `debug`; no cuenta como error y lo ya ejecutado se guarda) y `TargetRestartFailed` (con `restart: each_case`, el servicio no volvió a quedar listo antes de un caso; sale con código `2` y guarda los casos anteriores).
 
 ### `artifacts/crashes/`: cada crash en cuanto ocurre

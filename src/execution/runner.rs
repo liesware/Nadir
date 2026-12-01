@@ -4,15 +4,15 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::adapters::registry::Protocols;
 use crate::adapters::http::contract::ResolvedContract;
-use crate::adapters::http::execution::HttpStepProtocol;
 use crate::adapters::http::transport::{FailurePhase, TransportReason};
 use crate::adapters::{AdapterExecution, Inspection, StepProtocol, StepInput};
 use crate::inspect::{RequestInspector, RequestTemplate};
-use crate::evaluation::schema_validator::SchemaValidatorCache;
+use crate::adapters::http::schema_validator::SchemaValidatorCache;
 use crate::experiment::selectors::{OutputSource, Reference};
 use crate::experiment::types::{
-    ProtocolKind, Binding, BindingValue, CompositePart, ExampleAction, ExampleCase, Experiment, JsonExample, ReplacementValue, Step,
+    Binding, BindingValue, CompositePart, ExampleAction, ExampleCase, Experiment, JsonExample, ReplacementValue, Step,
 };
 use crate::observation::StepObservation;
 
@@ -44,7 +44,7 @@ pub struct CaseResult {
 impl CaseResult {
     pub(crate) fn last_observed_step(&self) -> Option<&str> {
         self.step_results.iter().rfind(|step| {
-            step.observation.as_ref().and_then(StepObservation::as_http).is_some()
+            step.observation.as_ref().and_then(StepObservation::status).is_some()
         }).or_else(|| self.step_results.last()).map(|step| step.step_id.as_str())
     }
 }
@@ -140,7 +140,7 @@ pub struct WorkflowRunner {
     deadline: super::deadline::Deadline,
     totals: ExecutionTotals,
     experiment: Arc<Experiment>,
-    protocols: HashMap<ProtocolKind, Box<dyn StepProtocol>>,
+    protocols: Protocols,
     runtime: RuntimeInputs,
     hidden_values: Vec<String>,
     short_hidden: Vec<String>,
@@ -155,7 +155,7 @@ pub struct WorkflowRunner {
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
     #[error(transparent)]
-    Schema(#[from] crate::evaluation::schema_validator::SchemaPreparationError),
+    Schema(#[from] crate::adapters::http::schema_validator::SchemaPreparationError),
     #[error("target.coverage is unavailable in this release")]
     CoverageUnavailable,
     #[error("an HTTP protocol configuration is required")]
@@ -181,7 +181,7 @@ impl WorkflowRunner {
         contracts: Arc<HashMap<String, ResolvedContract>>,
     ) -> Result<Self, PrepareError> {
         let schema_cache =
-            crate::evaluation::schema_validator::build_schema_cache(&experiment, &contracts)?;
+            crate::adapters::http::schema_validator::build_schema_cache(&experiment, &contracts)?;
         Self::prepare(experiment, contracts, Arc::new(schema_cache))
     }
 
@@ -201,29 +201,7 @@ impl WorkflowRunner {
         schema_cache: Arc<SchemaValidatorCache>,
     ) -> Result<Self, PrepareError> {
         Self::check_capabilities(&experiment)?;
-        let mut protocols: HashMap<ProtocolKind, Box<dyn StepProtocol>> = HashMap::new();
-        let mut target_port = None;
-        let uses_http = experiment
-            .steps
-            .iter()
-            .any(|step| matches!(step.protocol, ProtocolKind::Http | ProtocolKind::HttpRaw));
-        if experiment.protocols.http.is_some() || uses_http {
-            let http = HttpStepProtocol::prepare(&experiment, contracts.clone())?;
-            target_port = http.target_port();
-            protocols.insert(ProtocolKind::Http, Box::new(http));
-            if experiment.steps.iter().any(|step| step.protocol == ProtocolKind::HttpRaw) {
-                let raw = crate::adapters::http_raw::HttpRawStepProtocol::prepare(&experiment, contracts)?;
-                protocols.insert(ProtocolKind::HttpRaw, Box::new(raw));
-            }
-        }
-        if experiment.protocols.cli.is_some()
-            || experiment.steps.iter().any(|step| step.protocol == ProtocolKind::Cli)
-        {
-            let cli = crate::adapters::cli::CliStepProtocol::prepare(
-                experiment.protocols.cli.as_ref().map_or(5000, |c| c.timeout_ms),
-            );
-            protocols.insert(ProtocolKind::Cli, Box::new(cli));
-        }
+        let (protocols, target_port) = crate::adapters::registry::open(&experiment, contracts)?;
         Self::with_protocols(experiment, protocols, target_port, schema_cache)
     }
 
@@ -241,7 +219,7 @@ impl WorkflowRunner {
 
     fn with_protocols(
         experiment: Arc<Experiment>,
-        protocols: HashMap<ProtocolKind, Box<dyn StepProtocol>>,
+        protocols: Protocols,
         target_port: Option<u16>,
         schema_cache: Arc<SchemaValidatorCache>,
     ) -> Result<Self, PrepareError> {
@@ -260,7 +238,7 @@ impl WorkflowRunner {
             let cli_values = experiment
                 .steps
                 .iter()
-                .filter_map(|step| step.env_config.as_ref()?.get(name))
+                .filter_map(|step| step.env_config()?.get(name))
                 .filter(|value| !value.contains("${"))
                 .map(String::as_str);
             let raw = read_env(name);
@@ -379,8 +357,8 @@ impl WorkflowRunner {
         self.experiment
             .steps
             .iter()
-            .filter(|step| matches!(step.protocol, ProtocolKind::Http | ProtocolKind::HttpRaw))
-            .map(|step| step.operation_key.as_str())
+            .filter(|step| step.protocol.definition().uses_openapi)
+            .filter_map(|step| step.http().map(|http| http.operation_key.as_str()))
             .collect::<std::collections::HashSet<_>>()
             .len()
     }
@@ -674,7 +652,7 @@ struct PreparedCopy<'s> {
 }
 
 struct BatchRun<'r> {
-    protocols: &'r mut HashMap<ProtocolKind, Box<dyn StepProtocol>>,
+    protocols: &'r mut Protocols,
     totals: &'r mut ExecutionTotals,
     experiment: &'r Experiment,
     deadline: super::deadline::Deadline,
@@ -839,7 +817,7 @@ fn extract_copy_outputs(step: &Step, copies: &[CopyResult]) -> HashMap<String, V
                 .iter()
                 .filter_map(|copy| copy.observation.as_ref())
                 .filter(|observation| {
-                    output.when_status.as_ref().is_none_or(|statuses| observation.http_status().is_some_and(|status| statuses.contains(&status)))
+                    output.when_status.as_ref().is_none_or(|statuses| observation.status().is_some_and(|status| statuses.contains(&status)))
                 })
                 .map(|observation| match observation.select(inner) {
                     crate::observation::SelectedValue::Present(value) => value,
@@ -1026,7 +1004,7 @@ fn refusal_reason(experiment: &Experiment, step_results: &[StepResult], missing:
         .find(|output| output.name == missing.output_name)?
         .when_status
         .as_ref()?;
-    let status = producer.observation.as_ref().and_then(StepObservation::http_status)?;
+    let status = producer.observation.as_ref().and_then(StepObservation::status)?;
     (producer.outcome == StepOutcome::Completed && producer.copies.is_empty()
         && (400..500).contains(&status) && !statuses.contains(&status)).then(|| {
         (producer.step_id.clone(), format!(
@@ -1098,13 +1076,13 @@ fn extract_step_outputs(
     sent: Option<&crate::observation::SentRequest>,
 ) -> HashMap<String, Value> {
     let mut outputs = HashMap::new();
-    if step.protocol == ProtocolKind::HttpRaw && observation.is_truncated() {
+    if step.protocol.definition().tolerates_cut_responses && observation.is_truncated() {
         return outputs;
     }
 
     for output_decl in &step.outputs {
         if let Some(ref statuses) = output_decl.when_status {
-            if !observation.http_status().is_some_and(|status| statuses.contains(&status)) {
+            if !observation.status().is_some_and(|status| statuses.contains(&status)) {
                 continue;
             }
         }
@@ -1136,6 +1114,7 @@ mod tests {
             MaxCases, MutatorDecl, OracleDecl, OracleType, OutputDecl,
         };
         use crate::exploration::{run_enumeration, RunBudget};
+        use crate::experiment::types::ProtocolKind;
         use serde_json::json;
 
         struct InMemory;
@@ -1163,7 +1142,12 @@ mod tests {
                     json!({"value": value, "variant": variant})
                 };
                 Ok(AdapterExecution {
-                    result: Ok(StepObservation::InMemory(result)),
+                    result: Ok(StepObservation::Http(crate::adapters::http::transport::HttpObservation {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: result.to_string().into_bytes(),
+                        truncated: false,
+                    })),
                     requests_sent: 0,
                     request_diagnostic: None,
                     readiness_failure: None,
@@ -1186,10 +1170,13 @@ mod tests {
         let body_variant = ObservationSelector::Body(vec![JsonPathSegment::Key("variant".into())]);
         let source = Step {
             id: "source".into(),
-            protocol: ProtocolKind::InMemory,
+            protocol: ProtocolKind::Http,
             format: crate::formats::PayloadFormat::Json,
-            operation_key: "publish".into(),
-            body_example: None,
+            target: crate::experiment::types::StepTarget::Http(crate::experiment::types::HttpTarget {
+                operation_key: "publish".into(),
+                body_example: None,
+                declared_statuses: Vec::new(),
+            }),
             bindings: Vec::new(),
             auth: None,
             outputs: vec![OutputDecl {
@@ -1205,15 +1192,15 @@ mod tests {
             debug: None,
             oracles: Vec::new(),
             examples: Vec::new(),
-            declared_statuses: Vec::new(),
-            command: None,
-            env_config: None,
-            cli: None,
             concurrency: None,
         };
         let sink = Step {
             id: "sink".into(),
-            operation_key: "consume".into(),
+            target: crate::experiment::types::StepTarget::Http(crate::experiment::types::HttpTarget {
+                operation_key: "consume".into(),
+                body_example: None,
+                declared_statuses: Vec::new(),
+            }),
             bindings: vec![Binding {
                 selector: InputSelector::BodyField(vec!["value".into()]),
                 value: BindingValue::Reference(Reference::StepOutput {
@@ -1257,7 +1244,7 @@ mod tests {
             steps: vec![source, sink],
             hidden: Vec::new(),
         });
-        let protocols = HashMap::from([(ProtocolKind::InMemory, Box::new(InMemory) as Box<dyn StepProtocol>)]);
+        let protocols = HashMap::from([(ProtocolKind::Http, Box::new(InMemory) as Box<dyn StepProtocol>)]);
         let mut runner = WorkflowRunner::with_protocols(
             experiment.clone(), protocols, None, Arc::new(SchemaValidatorCache::new()),
         ).unwrap();

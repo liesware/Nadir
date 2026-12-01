@@ -1,3 +1,6 @@
+pub(crate) mod checks;
+pub(crate) mod resolve;
+pub(crate) mod validate;
 pub mod envfile;
 pub(crate) mod jsonfile;
 pub mod spec;
@@ -20,7 +23,9 @@ use crate::experiment::cli_command::CliCommand;
 use crate::workdir::Workdir;
 use crate::experiment::types::{BindingValue, CliSetup, ReplacementValue, ServiceConfig, Step};
 use crate::inspect::{Control, RequestTemplate, RequestView, ResponseView};
-use crate::observation::StepObservation;
+use crate::experiment::selectors::ObservationSelector;
+use crate::observation::{ObservationError, SelectedValue, StepObservation};
+use serde_json::Value;
 
 use crate::execution::deadline::Deadline;
 use crate::target::process::{Capture, ProcessGroup, OUTPUT_GRACE, TERM_GRACE};
@@ -49,6 +54,30 @@ impl CliObservation {
             self.exit_diagnostic(),
             Some(ProcessDiagnostic::SpawnError { .. } | ProcessDiagnostic::StatusError { .. })
         )
+    }
+
+    pub(crate) fn incomplete_label(&self) -> Option<&'static str> {
+        if self.timed_out {
+            return Some("process_timeout");
+        }
+        matches!(self.process_diagnostic, Some(ProcessDiagnostic::SpawnError { .. })).then_some("process_spawn_error")
+    }
+
+    pub(crate) fn select(&self, selector: &ObservationSelector) -> SelectedValue {
+        let present = SelectedValue::Present;
+        match selector {
+            ObservationSelector::ProcessExitCode => present(Value::from(self.exit_code)),
+            ObservationSelector::ProcessStdout => present(Value::String(self.stdout.clone())),
+            ObservationSelector::ProcessStdoutJson(path) => crate::formats::json::decode(self.stdout.trim().as_bytes())
+                .ok()
+                .and_then(|root| crate::formats::json::select(&root, path))
+                .map_or(SelectedValue::Missing, present),
+            ObservationSelector::ProcessStderr => present(Value::String(self.stderr.clone())),
+            ObservationSelector::ProcessTimedOut => present(Value::Bool(self.timed_out)),
+            ObservationSelector::ProcessReady => self.ready.map_or(SelectedValue::Missing, |ready| present(Value::Bool(ready))),
+            ObservationSelector::ProcessStoppedCode => self.stopped_code.map_or(SelectedValue::Missing, |code| present(Value::from(code))),
+            _ => SelectedValue::Unavailable(ObservationError::NoResponse),
+        }
     }
 }
 
@@ -267,10 +296,10 @@ fn summary(observation: &CliObservation) -> String {
 
 impl StepProtocol for CliStepProtocol {
     fn execute(&mut self, step: &Step, input: StepInput<'_>) -> Result<AdapterExecution, RunError> {
-        let command = CliCommand::parse(step.command.as_deref())
+        let command = CliCommand::parse(step.cli().and_then(|cli| cli.command.as_deref()))
             .map_err(|error| RunError::Infrastructure(format!("step '{}': {error}", step.id)))?;
 
-        let base_env: HashMap<String, String> = step.env_config.clone().unwrap_or_default();
+        let base_env: HashMap<String, String> = step.env_config().cloned().unwrap_or_default();
 
         let mut env = base_env.clone();
         for binding in input.bindings {
@@ -301,7 +330,7 @@ impl StepProtocol for CliStepProtocol {
             }
         }
 
-        let setup = step.cli.clone().unwrap_or_default();
+        let setup = step.cli().map(|cli| cli.setup.clone()).unwrap_or_default();
         let workdir = match &setup.workdir_copy {
             Some(files) => match cli_workdir(&setup, files) {
                 Ok(workdir) => Some(workdir),
@@ -413,14 +442,14 @@ impl StepProtocol for CliStepProtocol {
         if jsonfile::is_file_selector(selector) {
             return jsonfile::baseline_value(step, selector);
         }
-        step.env_config.as_ref()?.get(selector).filter(|v| !v.contains("${")).map(|v| {
+        step.env_config()?.get(selector).filter(|v| !v.contains("${")).map(|v| {
             ReplacementValue::JsonString(v.clone())
         })
     }
 
     fn accepts_variant(&self, step: &Step, selector: &str, _value: &ReplacementValue) -> bool {
         jsonfile::is_file_selector(selector)
-            || step.env_config.as_ref().is_some_and(|env| env.contains_key(selector))
+            || step.env_config().is_some_and(|env| env.contains_key(selector))
     }
 
     fn contract_fingerprint(&self) -> Option<[u8; 32]> {
@@ -429,7 +458,7 @@ impl StepProtocol for CliStepProtocol {
 
     fn request_template(&self, step: &Step) -> Option<RequestTemplate> {
         use crate::experiment::types::{EnvarVariableRule, MutatorDecl};
-        let command = CliCommand::parse(step.command.as_deref()).ok()?;
+        let command = CliCommand::parse(step.cli().and_then(|cli| cli.command.as_deref())).ok()?;
         let mut lines = vec![command.to_string()];
         let mut notes = Vec::new();
         for mutator in &step.mutators {
@@ -465,7 +494,7 @@ impl StepProtocol for CliStepProtocol {
                         "file"
                     }
                     EnvarVariableRule::Spec(rule) => {
-                        cases += spec::cases_for(&variable.name, rule, step.env_config.as_ref()).len();
+                        cases += spec::cases_for(&variable.name, rule, step.env_config()).len();
                         "spec"
                     }
                     EnvarVariableRule::Absent => {
@@ -507,10 +536,10 @@ impl StepProtocol for CliStepProtocol {
             }
         }
         lines.extend(jsonfile::template_lines(step));
-        let setup = step.cli.clone().unwrap_or_default();
+        let setup = step.cli().map(|cli| cli.setup.clone()).unwrap_or_default();
         let mut literal: Vec<(&String, &String)> = step
-            .env_config
-            .iter()
+            .env_config()
+            .into_iter()
             .flatten()
             .filter(|(name, _)| !setup.from_env_file.contains(name))
             .collect();

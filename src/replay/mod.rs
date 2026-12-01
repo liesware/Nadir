@@ -161,7 +161,7 @@ pub(crate) fn prepare_replay<'a>(
         (SavedCase::BodyCase(reference), Some(saved)) => {
             verify_sources(saved, &configuration.mutation_sources.body(&reference.step_id))?;
             if configuration.experiment.steps.iter().any(|step| {
-                step.id == reference.step_id && step.protocol == crate::experiment::types::ProtocolKind::Http
+                step.id == reference.step_id && step.protocol.definition().uses_openapi
             }) {
                 require_original_contract(&contract)?;
             }
@@ -263,6 +263,12 @@ pub(crate) fn prepare_replay<'a>(
                 return Err(ReplayError::InputError("saved corpus reference is incompatible with the experiment".into()));
             }
             PendingCase::Corpus { reference, value }
+        }
+        SavedCase::Fuzz(reference) if reference.generator == crate::mutation::fuzz::GeneratorVersion::Derived.number() => {
+            let case = reference.case.clone().ok_or_else(|| {
+                ReplayError::InputError("a derived random case must carry its values".into())
+            })?;
+            PendingCase::Fuzz { case, reference }
         }
         SavedCase::Fuzz(reference) => {
             let version = crate::mutation::fuzz::GeneratorVersion::from_number(reference.generator)

@@ -369,7 +369,8 @@ mod tests {
                 seed: 12,
                 iteration: 2,
                 generator: 1,
-                max_fields: None
+                max_fields: None,
+                case: None,
             })
         ));
     }

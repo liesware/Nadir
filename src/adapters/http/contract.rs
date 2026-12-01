@@ -27,6 +27,10 @@ impl ResolvedContract {
         self.operation(self.operations.by_id.get(id)?)
     }
 
+    pub(crate) fn operation_of(&self, step: &crate::experiment::types::Step) -> Option<&ResolvedOperation> {
+        self.operation(&step.http()?.operation_key)
+    }
+
     pub(crate) fn operation(&self, key: &str) -> Option<&ResolvedOperation> {
         self.operations.by_key.get(key)
     }
@@ -74,6 +78,10 @@ pub struct ResolvedOperation {
 impl ResolvedOperation {
     pub(crate) fn key(&self) -> String {
         operation_key(&self.path_template, self.method)
+    }
+
+    pub(crate) fn takes_body_in(&self, format: crate::formats::PayloadFormat) -> bool {
+        self.request_body.as_ref().is_some_and(|body| body.content_type == format.media_type())
     }
 
     pub(crate) fn label(&self) -> String {

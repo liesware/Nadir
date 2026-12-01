@@ -29,11 +29,14 @@ pub fn build_schema_cache(
             .iter()
             .any(|oracle| oracle.oracle_type == OracleType::OpenApiSchema)
     }) {
-        if cache.contains_key(&step.operation_key) {
+        let Some(http) = step.http() else {
+            continue;
+        };
+        if cache.contains_key(&http.operation_key) {
             continue;
         }
         let error = |status, reason| SchemaPreparationError {
-            operation: step.operation_key.clone(),
+            operation: http.operation_key.clone(),
             status,
             reason,
         };
@@ -50,7 +53,7 @@ pub fn build_schema_cache(
             ));
         }
         let operation = contract
-            .operation(&step.operation_key)
+            .operation(&http.operation_key)
             .ok_or_else(|| error(None, "OpenAPI operation is unavailable".into()))?;
         let mut checks = HashMap::new();
         for (&status, response) in operation
@@ -60,7 +63,7 @@ pub fn build_schema_cache(
         {
             let check = match (response.content_type.as_deref(), &response.schema) {
                 (None, None) => ResponseCheck::Bodyless,
-                (Some("application/json"), Some(schema)) => {
+                (Some(media_type), Some(schema)) if media_type == crate::formats::PayloadFormat::Json.media_type() => {
                     ResponseCheck::Json(SchemaValidator::compile(&schema.0).map_err(|failure| {
                         error(
                             Some(status),
@@ -82,7 +85,7 @@ pub fn build_schema_cache(
                 "openapi_schema requires at least one exact response status".into(),
             ));
         }
-        cache.insert(step.operation_key.clone(), checks);
+        cache.insert(http.operation_key.clone(), checks);
     }
     Ok(cache)
 }

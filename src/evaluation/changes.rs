@@ -1,6 +1,6 @@
 use crate::evaluation::case::ExecutedPlan;
 use crate::experiment::types::{
-    envar_replacement, Experiment, JsonExample, ProtocolKind, ReplacementValue, Step, FILE_SELECTOR_PREFIX,
+    envar_replacement, Experiment, JsonExample, ReplacementValue, Step, FILE_SELECTOR_PREFIX,
 };
 use crate::inspect;
 
@@ -48,7 +48,7 @@ pub(crate) fn describe(
 }
 
 fn is_variable(step: &Step, selector: &str) -> bool {
-    step.protocol == ProtocolKind::Cli && !selector.starts_with(FILE_SELECTOR_PREFIX)
+    step.protocol.definition().runs_processes && !selector.starts_with(FILE_SELECTOR_PREFIX)
 }
 
 fn example_change(example: &JsonExample) -> String {
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn environment_changes_say_unset_and_secrets_stay_hidden() {
         let mut experiment = experiment();
-        experiment.steps[2].protocol = ProtocolKind::Cli;
+        experiment.steps[2].protocol = crate::experiment::types::ProtocolKind::Cli;
         let envar = |value: Option<&str>| ExecutedPlan::Envar {
             step_id: "post_record".into(),
             variable: "APP_MODE".into(),

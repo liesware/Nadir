@@ -16,7 +16,7 @@ pub struct KeyMutator {
     pub(crate) expect_status: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeyRenameCase {
     pub(crate) action: JsonExample,
     pub(crate) expect_status: Option<u16>,
@@ -87,7 +87,7 @@ pub(crate) fn body_case(step: &crate::experiment::types::Step, case: super::body
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FuzzCase {
     pub step_id: String,
     pub replacements: Vec<(String, ReplacementValue)>,
@@ -98,6 +98,7 @@ pub struct FuzzCase {
 pub enum GeneratorVersion {
     V1,
     V2,
+    Derived,
 }
 
 impl GeneratorVersion {
@@ -107,6 +108,7 @@ impl GeneratorVersion {
         match self {
             Self::V1 => 1,
             Self::V2 => 2,
+            Self::Derived => 3,
         }
     }
 
@@ -114,6 +116,7 @@ impl GeneratorVersion {
         match number {
             1 => Some(Self::V1),
             2 => Some(Self::V2),
+            3 => Some(Self::Derived),
             _ => None,
         }
     }
@@ -141,6 +144,7 @@ pub(crate) fn generate_case_with(
     match version {
         GeneratorVersion::V1 => generate_v1(experiment, baseline_value, seed, iteration),
         GeneratorVersion::V2 => generate_v2(experiment, baseline_value, seed, iteration, max_fields),
+        GeneratorVersion::Derived => None,
     }
 }
 
@@ -258,6 +262,183 @@ fn generate_v2(
         })
         .collect();
     Some(FuzzCase { step_id, replacements, key_rename: None })
+}
+
+impl FuzzCase {
+    pub(crate) fn from_parts(
+        step_id: String,
+        replacements: Vec<(String, ReplacementValue)>,
+        action: Option<JsonExample>,
+        expect_status: Option<u16>,
+    ) -> Self {
+        Self { step_id, replacements, key_rename: action.map(|action| KeyRenameCase { action, expect_status }) }
+    }
+}
+
+const DERIVE_STREAM: u64 = 0x0de5_17ed_ca5e_0003;
+const PARENT_STREAM: u64 = 0x0a2e_17ca_5e00_0003;
+
+pub(crate) fn derive_from_corpus(
+    experiment: &Experiment,
+    baseline_value: impl Fn(&crate::experiment::types::Step, &str) -> Option<ReplacementValue>,
+    corpus: &[FuzzCase],
+    seed: u64,
+    iteration: u64,
+    max_fields: Option<u16>,
+) -> Option<FuzzCase> {
+    if corpus.is_empty() {
+        return None;
+    }
+    let parent = &corpus[Rng::for_case(seed ^ PARENT_STREAM, iteration).below(corpus.len())];
+    derive_case(experiment, baseline_value, parent, seed, iteration, max_fields)
+}
+
+pub(crate) fn derive_case(
+    experiment: &Experiment,
+    baseline_value: impl Fn(&crate::experiment::types::Step, &str) -> Option<ReplacementValue>,
+    parent: &FuzzCase,
+    seed: u64,
+    iteration: u64,
+    max_fields: Option<u16>,
+) -> Option<FuzzCase> {
+    let mut rng = Rng::for_case(seed ^ DERIVE_STREAM, iteration);
+    let step = experiment.steps.iter().find(|step| step.id == parent.step_id)?;
+    if parent.key_rename.is_some() || parent.replacements.is_empty() {
+        return None;
+    }
+    let descriptors: Vec<(usize, PartDescriptor)> = build_descriptors(experiment)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, descriptor)| descriptor.step_id == parent.step_id)
+        .collect();
+    let descriptor_of = |selector: &str| descriptors.iter().find(|(_, descriptor)| descriptor.canonical_selector == selector);
+    let baseline = collect_baseline_values(experiment, baseline_value, &build_descriptors(experiment));
+    let tokens = tokens(experiment);
+    let draw = |rng: &mut Rng, (index, descriptor): &(usize, PartDescriptor)| {
+        let catalog = enumerate_values_for_descriptor(step, descriptor, None);
+        case_value(rng, step, descriptor, &catalog, baseline.get(index), &tokens)
+    };
+    let mut replacements = parent.replacements.clone();
+    let limit = max_fields.map_or(usize::MAX, |max| usize::from(max).max(1));
+    let unused: Vec<&(usize, PartDescriptor)> = descriptors
+        .iter()
+        .filter(|(_, descriptor)| !replacements.iter().any(|(selector, _)| fields_overlap(selector, &descriptor.canonical_selector)))
+        .collect();
+    let field = rng.below(replacements.len());
+    let operation = rng.below(4);
+    let (selector, value) = &replacements[field];
+    let text = match value {
+        ReplacementValue::JsonString(text) | ReplacementValue::HeaderAscii(text) => Some(text.clone()),
+        _ => None,
+    };
+    let same_field: Vec<&PartDescriptor> = descriptors
+        .iter()
+        .filter(|(_, descriptor)| &descriptor.canonical_selector == selector)
+        .map(|(_, descriptor)| descriptor)
+        .collect();
+    let text_mode = same_field.iter().copied().find(|descriptor| matches!(descriptor.mutation_mode, Some(ValueMode::Text(_))));
+    match (operation, text, descriptor_of(selector)) {
+        (0 | 1, Some(text), Some((_, descriptor))) if same_field.iter().all(|descriptor| editable(descriptor)) => {
+            let alphabet = derive_alphabet(text_mode.unwrap_or(descriptor), &text);
+            let changed = match operation {
+                0 => length_step(&mut rng, alphabet, &text),
+                _ => small_edit(&mut rng, alphabet, &text),
+            };
+            let changed = match same_field.iter().filter_map(|descriptor| length_cap(descriptor)).min() {
+                Some(cap) => changed.chars().take(cap).collect(),
+                None => changed,
+            };
+            replacements[field].1 = text_like(value, transport_safe(descriptor, changed));
+        }
+        (3, _, _) if replacements.len() < limit && !unused.is_empty() => {
+            let added = unused[rng.below(unused.len())];
+            replacements.push((added.1.canonical_selector.clone(), draw(&mut rng, added)));
+        }
+        (_, _, Some(found)) => replacements[field].1 = draw(&mut rng, found),
+        (_, _, None) => return None,
+    }
+    let max_path_chars = experiment.protocols.http.as_ref()
+        .map_or(crate::experiment::types::DEFAULT_MAX_PATH_CHARS, |http| http.max_path_chars);
+    let replacements = replacements
+        .into_iter()
+        .map(|(selector, value)| match descriptor_of(&selector) {
+            Some((_, descriptor)) => (selector, sendable_path(descriptor, value, max_path_chars)),
+            None => (selector, value),
+        })
+        .collect();
+    Some(FuzzCase { step_id: parent.step_id.clone(), replacements, key_rename: parent.key_rename.clone() })
+}
+
+fn fields_overlap(first: &str, second: &str) -> bool {
+    let contains = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    contains(first, second) || contains(second, first)
+}
+
+fn editable(descriptor: &PartDescriptor) -> bool {
+    !matches!(descriptor.mutation_mode, Some(ValueMode::Text(generator)) if generator.flips().is_some())
+        && !matches!(descriptor.mutation_mode, Some(ValueMode::Absent))
+        && descriptor.input_kind != InputKind::Method
+}
+
+fn length_cap(descriptor: &PartDescriptor) -> Option<usize> {
+    match descriptor.mutation_mode {
+        Some(ValueMode::Text(generator)) => generator.max_chars(),
+        _ => None,
+    }
+}
+
+fn derive_alphabet(descriptor: &PartDescriptor, text: &str) -> super::text::Alphabet {
+    use super::text::Alphabet;
+    if let Some(ValueMode::Text(generator)) = descriptor.mutation_mode {
+        return generator.alphabet;
+    }
+    match text {
+        "" => Alphabet::Alphanum,
+        text if text.chars().all(|character| character.is_ascii_digit()) => Alphabet::Num,
+        text if text.chars().all(|character| character.is_ascii_hexdigit()) => Alphabet::Hex,
+        _ => Alphabet::Alphanum,
+    }
+}
+
+fn length_step(rng: &mut Rng, alphabet: super::text::Alphabet, text: &str) -> String {
+    let delta = 1 + rng.below(4);
+    let mut characters: Vec<char> = text.chars().collect();
+    if characters.is_empty() || rng.below(2) == 0 {
+        characters.extend((0..delta).map(|_| alphabet.pick(rng)));
+    } else {
+        characters.truncate(characters.len().saturating_sub(delta));
+    }
+    characters.into_iter().collect()
+}
+
+fn small_edit(rng: &mut Rng, alphabet: super::text::Alphabet, text: &str) -> String {
+    use super::edit::TextEdit;
+    let edits: Vec<TextEdit> = (0..1 + rng.below(3))
+        .map(|_| {
+            let at = rng.below(1 << 30) as u32;
+            match rng.below(3) {
+                0 => TextEdit::Insert { at, text: alphabet.pick(rng).to_string() },
+                1 => TextEdit::Delete { at, len: 1 },
+                _ => TextEdit::Replace { at, with: alphabet.pick(rng) },
+            }
+        })
+        .collect();
+    super::edit::apply(text, &edits)
+}
+
+fn transport_safe(descriptor: &PartDescriptor, text: String) -> String {
+    match descriptor.input_kind {
+        InputKind::HeaderField => text.chars().filter(|character| super::text::header_safe(*character)).collect(),
+        InputKind::EnvVar => text.chars().filter(|character| *character != '\0').collect(),
+        _ => text,
+    }
+}
+
+fn text_like(original: &ReplacementValue, text: String) -> ReplacementValue {
+    match original {
+        ReplacementValue::HeaderAscii(_) => ReplacementValue::HeaderAscii(text),
+        _ => ReplacementValue::JsonString(text),
+    }
 }
 
 fn sendable_path(descriptor: &PartDescriptor, value: ReplacementValue, max: usize) -> ReplacementValue {
@@ -705,9 +886,10 @@ experiment:
             serde_json::from_value(serde_json::json!({"seed": 7, "iteration": 3})).unwrap();
         assert_eq!((old.generator, old.max_fields), (1, None));
         assert_eq!(GeneratorVersion::from_number(old.generator), Some(GeneratorVersion::V1));
-        let new = crate::artifacts::FuzzCaseRef { seed: 7, iteration: 3, generator: 2, max_fields: None };
+        let new = crate::artifacts::FuzzCaseRef { seed: 7, iteration: 3, generator: 2, max_fields: None, case: None };
         assert_eq!(serde_json::to_value(new).unwrap(), serde_json::json!({"seed": 7, "iteration": 3, "generator": 2}));
-        assert_eq!(GeneratorVersion::from_number(3), None);
+        assert_eq!(GeneratorVersion::from_number(3), Some(GeneratorVersion::Derived));
+        assert_eq!(GeneratorVersion::from_number(4), None);
     }
 
     #[test]
@@ -742,6 +924,64 @@ experiment:
         .into_iter()
         .collect();
         (experiment::resolve_experiment(raw, &contracts, &examples).unwrap(), contract)
+    }
+
+    #[test]
+    fn derived_cases_are_reproducible_change_their_parent_and_respect_max_fields() {
+        let (experiment, contract) = load("create-record");
+        let baseline = |step: &crate::experiment::types::Step, selector: &str| {
+            crate::adapters::http::execution::baseline_value(&contract, step, selector)
+        };
+        let parent = generate_case(&experiment, Some(&contract), 42, 0).unwrap();
+        let derived: Vec<FuzzCase> = (0..40).filter_map(|iteration| derive_case(&experiment, baseline, &parent, 42, iteration, None)).collect();
+        assert_eq!(derived.len(), 40);
+        assert!(derived.iter().filter(|case| **case != parent).count() >= 30);
+        for (iteration, case) in derived.iter().enumerate() {
+            assert_eq!(Some(case), derive_case(&experiment, baseline, &parent, 42, iteration as u64, None).as_ref());
+            let saved: FuzzCase = serde_json::from_value(serde_json::to_value(case).unwrap()).unwrap();
+            assert_eq!(&saved, case);
+        }
+        let single = FuzzCase { replacements: parent.replacements[..1].to_vec(), ..parent.clone() };
+        for iteration in 0..40 {
+            let case = derive_case(&experiment, baseline, &single, 42, iteration, Some(1)).unwrap();
+            assert_eq!(case.replacements.len(), 1, "iteration {iteration}");
+        }
+        assert_eq!(derive_from_corpus(&experiment, baseline, &[], 42, 1, None), None);
+    }
+
+    #[test]
+    fn derivation_never_combines_a_list_with_a_field_inside_it() {
+        assert!(fields_overlap("body.items", "body.items.*.plaintext"));
+        assert!(fields_overlap("body.items.*.plaintext", "body.items"));
+        assert!(fields_overlap("body.items", "body.items"));
+        assert!(!fields_overlap("body.items", "body.items_count"));
+        assert!(!fields_overlap("body.profile", "body.items.*.plaintext"));
+    }
+
+    #[test]
+    fn derivation_steps_lengths_within_the_policy_and_keeps_flips_as_flips() {
+        use crate::mutation::text::{Alphabet, FlipCount, TextGenerator, TextLength};
+        let mut rng = Rng::for_case(9, 9);
+        for _ in 0..50 {
+            let changed = length_step(&mut rng, Alphabet::Num, "411111111111111");
+            let delta = changed.chars().count().abs_diff(15);
+            assert!((1..=4).contains(&delta), "{changed}");
+            assert!(changed.chars().all(|character| character.is_ascii_digit()), "{changed}");
+        }
+        let descriptor = |length| PartDescriptor {
+            step_id: "s".into(),
+            canonical_selector: "body.x".into(),
+            input_kind: InputKind::JsonField,
+            representation: crate::mutation::ValueRepresentation::JsonString,
+            mutation_mode: Some(ValueMode::Text(TextGenerator { alphabet: Alphabet::Num, length })),
+            mutator_index: None,
+        };
+        let bounded = descriptor(TextLength::Bounds { below: 0, above: 17, max: 40 });
+        assert!(editable(&bounded));
+        assert_eq!(length_cap(&bounded), Some(40));
+        let flips = descriptor(TextLength::Flips(FlipCount { min: 1, max: 2, each: None }));
+        assert!(!editable(&flips));
+        assert_eq!(derive_alphabet(&PartDescriptor { mutation_mode: None, ..bounded.clone() }, "abc123"), Alphabet::Hex);
     }
 
     #[test]

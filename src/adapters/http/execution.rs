@@ -48,7 +48,7 @@ impl HttpStepProtocol {
     fn build_request(&self, step: &Step, input: &StepInput<'_>) -> Result<Prepared<'_>, RunError> {
         let operation = self
             .contract()
-            .and_then(|contract| contract.operation(&step.operation_key))
+            .and_then(|contract| contract.operation_of(step))
             .ok_or(RunError::MissingContract)?;
         let bindings = match bindings_with_auth(input.bindings, input.authorization.as_ref()) {
             Ok(bindings) => bindings,
@@ -59,7 +59,7 @@ impl HttpStepProtocol {
             &bindings,
             input.replacements,
             self.client.base_url(),
-            step.body_example.as_ref(),
+            step.http().and_then(|http| http.body_example.as_ref()),
             step.format,
             input.json_example,
         ) {
@@ -230,7 +230,7 @@ impl StepProtocol for HttpStepProtocol {
     fn accepts_variant(&self, step: &Step, selector: &str, value: &ReplacementValue) -> bool {
         let operation = self
             .contract()
-            .and_then(|contract| contract.operation(&step.operation_key));
+            .and_then(|contract| contract.operation_of(step));
         let Some(operation) = operation else {
             return false;
         };
@@ -284,7 +284,7 @@ impl StepProtocol for HttpStepProtocol {
     }
 
     fn request_template(&self, step: &Step) -> Option<RequestTemplate> {
-        let operation = self.contract()?.operation(&step.operation_key)?;
+        let operation = self.contract()?.operation_of(step)?;
         template::request_template(operation, step, self.client.base_url())
     }
 }
@@ -334,7 +334,7 @@ pub(crate) fn baseline_value(
     selector: &str,
 ) -> Option<ReplacementValue> {
     if selector == crate::experiment::types::METHOD_SELECTOR {
-        let operation = contract.operation(&step.operation_key)?;
+        let operation = contract.operation_of(step)?;
         return Some(ReplacementValue::JsonString(operation.method.as_str().into()));
     }
     if let Ok(target @ (InputSelector::HeaderParam(_) | InputSelector::PathParam(_))) =
@@ -357,7 +357,7 @@ pub(crate) fn baseline_value(
         let literal = match (literal, &target) {
             (Some(literal), _) => literal,
             (None, InputSelector::HeaderParam(name)) if name.eq_ignore_ascii_case("content-type") => {
-                let operation = contract.operation(&step.operation_key)?;
+                let operation = contract.operation_of(step)?;
                 operation.request_body.as_ref()?;
                 crate::formats::PayloadFormat::Json.media_type().to_owned()
             }
@@ -369,9 +369,9 @@ pub(crate) fn baseline_value(
         });
     }
     let path = selector.strip_prefix("body.")?;
-    let operation = contract.operation(&step.operation_key)?;
+    let operation = contract.operation_of(step)?;
     let body =
-        build_baseline_input_with_example(operation, &step.bindings, step.body_example.as_ref())
+        build_baseline_input_with_example(operation, &step.bindings, step.http().and_then(|http| http.body_example.as_ref()))
             .ok()?;
     let value = crate::formats::json::get_path(&body, path)?;
     let text = value

@@ -1,10 +1,11 @@
+use crate::adapters::cli::validate as cli_validate;
+use crate::adapters::registry::{definition_named, names_where};
 use std::collections::HashSet;
 
 use crate::config::types::{
     RawExperiment, RawExperimentBlock, RawExploration, RawMutator, RawOutput, RawStep, RawTarget,
 };
 
-use crate::experiment::cli_command::CliCommand;
 use crate::experiment::selectors::{
     parse_binding_value, parse_full_observation_selector, parse_reference, Reference,
 };
@@ -49,8 +50,11 @@ pub(crate) fn output_status_filter(
     let Some(value) = &output.when_status else {
         return Ok(None);
     };
-    if protocol != "http" {
-        return Err(format!("outputs.{name}.when_status requires protocol: http"));
+    if !definition_named(protocol).is_some_and(|definition| definition.filters_outputs_by_status) {
+        return Err(format!(
+            "outputs.{name}.when_status requires protocol: {}",
+            names_where(|definition| definition.filters_outputs_by_status, "")
+        ));
     }
 
     let status = |value: &serde_json::Value| {
@@ -309,22 +313,23 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
     }
 
     for step in steps {
-        match step.protocol.as_str() {
-            "http" | "http_raw" => {
+        match definition_named(&step.protocol) {
+            Some(definition) if definition.runs_processes => cli_validate::validate_cli_step(step)?,
+            Some(_) => {
                 if step.env_file.is_some() || step.workdir.is_some() || step.service.is_some() {
                     return Err(format!(
-                        "step '{}': env_file, workdir and service require protocol: cli",
-                        step.id
+                        "step '{}': env_file, workdir and service require protocol: {}",
+                        step.id,
+                        names_where(|definition| definition.runs_processes, "")
                     ));
                 }
             }
-            "cli" => {
-                validate_cli_step(step)?;
-            }
-            other => {
+            None => {
                 return Err(format!(
-                    "step '{}': unknown protocol '{}' (expected 'http', 'http_raw', or 'cli')",
-                    step.id, other
+                    "step '{}': unknown protocol '{}' (expected {})",
+                    step.id,
+                    step.protocol,
+                    names_where(|_| true, "'")
                 ));
             }
         }
@@ -342,10 +347,10 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
             .map_err(|error| format!("step '{}': {error}", step.id))?;
         for mutator in &cases.mutators {
             if mutator.r#use == "envar" {
-                validate_envar_mutator(step, mutator)?;
+                cli_validate::validate_envar_mutator(step, mutator)?;
             }
             if mutator.r#use == "envfile" {
-                validate_envfile_mutator(step, mutator)?;
+                cli_validate::validate_envfile_mutator(step, mutator)?;
             }
             if mutator.r#use == "body" {
                 validate_body_mutator(step, mutator)?;
@@ -357,11 +362,12 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
             if mutator.r#use != "malform" && mutator.sizes.is_some() {
                 return Err(format!("step '{}': sizes is an option of use: malform", step.id));
             }
-            if mutator.r#use == "json" && step.protocol == "cli" {
-                validate_cli_json_mutator(step, mutator)?;
+            let protocol = definition_named(&step.protocol);
+            let edits_file = protocol.is_some_and(|definition| definition.file_mutators.contains(&mutator.r#use.as_str()));
+            if mutator.r#use == "json" && edits_file {
+                cli_validate::validate_cli_json_mutator(step, mutator)?;
             }
-            let file_option = mutator.r#use == "envfile"
-                || (step.protocol == "cli" && matches!(mutator.r#use.as_str(), "json" | "body"));
+            let file_option = mutator.r#use == "envfile" || edits_file;
             if !file_option && mutator.file.is_some() {
                 return Err(format!(
                     "step '{}': file is an option of use: envfile, and of use: json and body in cli steps",
@@ -369,11 +375,7 @@ fn validate_steps(steps: &[RawStep]) -> Result<(), String> {
                 ));
             }
             let expect_option = mutator.keys.is_none()
-                && match step.protocol.as_str() {
-                    "cli" => matches!(mutator.r#use.as_str(), "json" | "body"),
-                    "http" => matches!(mutator.r#use.as_str(), "json" | "http" | "body"),
-                    _ => false,
-                };
+                && protocol.is_some_and(|definition| definition.expect_mutators.contains(&mutator.r#use.as_str()));
             if mutator.expect.is_some() && !expect_option {
                 return Err(format!(
                     "step '{}': expect is an option of use: json, http and body in http steps, and of use: json and body in cli steps (use expect_status for key renames)",
@@ -443,19 +445,6 @@ fn validate_flips(step: &RawStep, mutator: &crate::config::types::RawMutator) ->
     }
 }
 
-fn validate_cli_step(step: &RawStep) -> Result<(), String> {
-    if step.env_file.as_deref().is_some_and(str::is_empty) {
-        return Err(format!("step '{}': env_file must not be empty", step.id));
-    }
-    if let Some(service) = &step.service {
-        validate_timeout("service.ready.timeout_ms", service.ready.timeout_ms)
-            .map_err(|error| format!("step '{}': {error}", step.id))?;
-    }
-    CliCommand::parse(step.command.as_deref())
-        .map(|_| ())
-        .map_err(|error| format!("step '{}': {error}", step.id))
-}
-
 pub(crate) fn validate_single_body(mutators: &[RawMutator]) -> Result<(), String> {
     let mut positions = mutators
         .iter()
@@ -471,14 +460,16 @@ pub(crate) fn validate_single_body(mutators: &[RawMutator]) -> Result<(), String
 }
 
 fn validate_body_mutator(step: &RawStep, mutator: &RawMutator) -> Result<(), String> {
-    if !matches!(step.protocol.as_str(), "http" | "cli") {
+    let Some(definition) = definition_named(&step.protocol).filter(|definition| definition.takes_body_mutator) else {
         return Err(format!(
-            "step '{}': mutator 'use: body' requires protocol 'http' or 'cli', found '{}'",
-            step.id, step.protocol
+            "step '{}': mutator 'use: body' requires protocol {}, found '{}'",
+            step.id,
+            names_where(|definition| definition.takes_body_mutator, "'"),
+            step.protocol
         ));
-    }
-    if step.protocol == "cli" {
-        validate_mutated_file(step, "body", mutator.file.as_deref())?;
+    };
+    if definition.file_mutators.contains(&"body") {
+        cli_validate::validate_mutated_file(step, "body", mutator.file.as_deref())?;
     }
     if let Some(mode) = mutator.mode.as_deref() {
         if !super::modes::ModeOwner::Body.accepts(mode) {
@@ -504,267 +495,6 @@ fn validate_body_mutator(step: &RawStep, mutator: &RawMutator) -> Result<(), Str
     if let Some((name, _)) = foreign.iter().find(|(_, present)| *present) {
         return Err(format!("step '{}': '{name}' does not apply to 'use: body'", step.id));
     }
-    Ok(())
-}
-
-fn validate_mutated_file(step: &RawStep, mutator: &str, file: Option<&str>) -> Result<(), String> {
-    match file {
-        None | Some("") => Err(format!(
-            "step '{}': use: {mutator} in a cli step requires 'file' (a workdir.copy destination)",
-            step.id
-        )),
-        Some(file) if file.contains(':') => {
-            Err(format!("step '{}': use: {mutator} file '{file}' must not contain ':'", step.id))
-        }
-        Some(_) => Ok(()),
-    }
-}
-
-fn validate_cli_json_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
-    validate_mutated_file(step, "json", mutator.file.as_deref())?;
-    if mutator.fields.as_ref().is_none_or(Vec::is_empty) {
-        return Err(format!("step '{}': use: json in a cli step requires 'fields'", step.id));
-    }
-    let foreign = [
-        ("variables", mutator.variables.is_some()),
-        ("spec", mutator.spec.is_some()),
-        ("keys", mutator.keys.is_some()),
-        ("rename_to", mutator.rename_to.is_some()),
-        ("expect_status", mutator.expect_status.is_some()),
-        ("seed", mutator.seed.is_some()),
-        ("repetitions", mutator.repetitions.is_some()),
-        ("only", mutator.only.is_some()),
-    ];
-    if let Some((name, _)) = foreign.iter().find(|(_, present)| *present) {
-        return Err(format!("step '{}': '{name}' does not apply to 'use: json' in a cli step", step.id));
-    }
-    Ok(())
-}
-
-fn validate_envfile_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
-    if step.protocol != "cli" {
-        return Err(format!(
-            "step '{}': mutator 'use: envfile' requires protocol 'cli', found '{}'",
-            step.id, step.protocol
-        ));
-    }
-    if mutator.file.as_deref().is_none_or(str::is_empty) {
-        return Err(format!("step '{}': use: envfile requires 'file' (for example .env)", step.id));
-    }
-    if mutator.mode.as_deref().is_some_and(|mode| mode != "catalog") {
-        return Err(format!("step '{}': use: envfile takes mode: catalog only", step.id));
-    }
-    let foreign = [
-        ("fields", mutator.fields.is_some()),
-        ("values", mutator.values.is_some()),
-        ("variables", mutator.variables.is_some()),
-        ("length", mutator.length.is_some()),
-        ("path", mutator.path.is_some()),
-        ("spec", mutator.spec.is_some()),
-        ("seed", mutator.seed.is_some()),
-        ("repetitions", mutator.repetitions.is_some()),
-        ("keys", mutator.keys.is_some()),
-        ("rename_to", mutator.rename_to.is_some()),
-        ("expect_status", mutator.expect_status.is_some()),
-    ];
-    if let Some((name, _)) = foreign.iter().find(|(_, present)| *present) {
-        return Err(format!("step '{}': '{name}' does not apply to 'use: envfile'", step.id));
-    }
-    let limits = mutator.limits.unwrap_or_default();
-    if [limits.file_bytes, limits.value_bytes, limits.name_bytes].contains(&Some(0)) {
-        return Err(format!("step '{}': envfile limits must be positive", step.id));
-    }
-    if mutator.prohibited.iter().flatten().any(|name| name.is_empty() || name.contains(['=', '\n'])) {
-        return Err(format!("step '{}': envfile prohibited lists variable names", step.id));
-    }
-    Ok(())
-}
-
-fn validate_envar_mutator(step: &RawStep, mutator: &crate::config::types::RawMutator) -> Result<(), String> {
-    if step.protocol != "cli" {
-        return Err(format!(
-            "step '{}': mutator 'use: envar' requires protocol 'cli', found '{}'",
-            step.id, step.protocol
-        ));
-    }
-
-    let foreign = [
-        ("fields", mutator.fields.is_some()),
-        ("repetitions", mutator.repetitions.is_some()),
-        ("seed", mutator.seed.is_some()),
-        ("keys", mutator.keys.is_some()),
-        ("rename_to", mutator.rename_to.is_some()),
-        ("expect_status", mutator.expect_status.is_some()),
-    ];
-    if let Some((name, _)) = foreign.iter().find(|(_, present)| *present) {
-        return Err(format!(
-            "step '{}': '{name}' does not apply to 'use: envar' (per-variable values go in 'variables')",
-            step.id
-        ));
-    }
-
-    if mutator.mode.as_deref() == Some("spec") {
-        if mutator.spec.as_deref().is_none_or(str::is_empty) {
-            return Err(format!("step '{}': envar mode: spec requires 'spec'", step.id));
-        }
-        if mutator.length.is_some() || mutator.path.is_some() {
-            return Err(format!("step '{}': envar mode: spec takes neither 'length' nor 'path'", step.id));
-        }
-        return Ok(());
-    }
-    let from_spec = matches!(mutator.variables, Some(crate::config::types::EnvarVariables::Spec));
-    match (from_spec, mutator.spec.as_deref()) {
-        (true, None | Some("")) => {
-            return Err(format!("step '{}': envar variables: spec requires 'spec'", step.id));
-        }
-        (false, Some(_)) => {
-            return Err(format!("step '{}': envar 'spec' requires mode: spec or variables: spec", step.id));
-        }
-        _ => {}
-    }
-    if mutator.only.is_some() && !from_spec {
-        return Err(format!("step '{}': envar 'only' requires mode: spec or variables: spec", step.id));
-    }
-
-    let variables = mutator.variables.as_ref().ok_or_else(|| {
-        format!(
-            "step '{}': mutator 'use: envar' requires 'variables'",
-            step.id
-        )
-    })?;
-
-    let step_env = step.env.as_ref().filter(|_| step.env_file.is_none());
-    let mut seen_vars: HashSet<&str> = HashSet::new();
-
-    let no_names = Vec::new();
-    match variables {
-        crate::config::types::EnvarVariables::List(_)
-        | crate::config::types::EnvarVariables::All
-        | crate::config::types::EnvarVariables::Spec => {
-            let names = match variables {
-                crate::config::types::EnvarVariables::List(names) => names,
-                _ => &no_names,
-            };
-            let given = [mutator.mode.is_some(), mutator.path.is_some(), mutator.values.is_some()];
-            match given.iter().filter(|present| **present).count() {
-                0 => {
-                    return Err(format!(
-                        "step '{}': 'use: envar' with list variables requires 'mode', 'path' or 'values'",
-                        step.id
-                    ));
-                }
-                1 => {}
-                _ => {
-                    return Err(format!(
-                        "step '{}': envar list variables take only one of 'mode', 'path' or 'values'",
-                        step.id
-                    ));
-                }
-            }
-            match (mutator.mode.as_deref(), mutator.path.as_deref(), &mutator.values) {
-                (Some(mode), _, _) if !super::modes::ModeOwner::Envar.accepts(mode) => {
-                    return Err(format!(
-                        "step '{}': unknown envar mode '{}' (expected one of: {})",
-                        step.id, mode, super::modes::ModeOwner::Envar.modes().join(", ")
-                    ));
-                }
-                (_, Some(""), _) => {
-                    return Err(format!("step '{}': envar 'path' must not be empty", step.id));
-                }
-                (_, _, Some(values)) if values.is_empty() => {
-                    return Err(format!("step '{}': envar 'values' must contain at least one entry", step.id));
-                }
-                _ => {}
-            }
-            match &mutator.length {
-                Some(_) if mutator.mode.is_none() => {
-                    return Err(format!("step '{}': envar 'length' requires 'mode'", step.id));
-                }
-                Some(_) if !mutator.mode.as_deref().is_some_and(super::modes::is_generator) => {
-                    return Err(format!(
-                        "step '{}': envar mode: {} takes no 'length' (only {})",
-                        step.id,
-                        mutator.mode.as_deref().unwrap_or_default(),
-                        super::modes::GENERATOR_MODES.join(", ")
-                    ));
-                }
-                Some(length) if length.reference.is_none() => {
-                    return Err(format!(
-                        "step '{}': envar 'length' requires 'reference' (environment variables have no schema)",
-                        step.id
-                    ));
-                }
-                _ => {}
-            }
-            for name in names {
-                if !seen_vars.insert(name) {
-                    return Err(format!(
-                        "step '{}': duplicate envar variable '{}'",
-                        step.id, name
-                    ));
-                }
-                if let Some(env) = step_env {
-                    if !env.contains_key(name) {
-                        return Err(format!(
-                            "step '{}': envar variable '{}' not found in step 'env'",
-                            step.id, name
-                        ));
-                    }
-                }
-            }
-        }
-        crate::config::types::EnvarVariables::Map(rules) => {
-            if mutator.mode.is_some() || mutator.length.is_some() || mutator.path.is_some() || mutator.values.is_some() {
-                return Err(format!(
-                    "step '{}': envar map variables take 'value', 'values' or 'path' per variable, \
-                     not 'mode', 'length', 'path' or 'values' on the mutator (use the list form)",
-                    step.id
-                ));
-            }
-            for (name, rule) in rules {
-                if !seen_vars.insert(name) {
-                    return Err(format!(
-                        "step '{}': duplicate envar variable '{}'",
-                        step.id, name
-                    ));
-                }
-                if let Some(env) = step_env {
-                    if !env.contains_key(name) {
-                        return Err(format!(
-                            "step '{}': envar variable '{}' not found in step 'env'",
-                            step.id, name
-                        ));
-                    }
-                }
-                let given = [rule.value.is_some(), rule.values.is_some(), rule.path.is_some()];
-                match given.iter().filter(|present| **present).count() {
-                    0 => {
-                        return Err(format!(
-                            "step '{}': envar variable '{}' must specify 'value', 'values' or 'path'",
-                            step.id, name
-                        ));
-                    }
-                    1 => {}
-                    _ => {
-                        return Err(format!(
-                            "step '{}': envar variable '{}' must specify only one of 'value', 'values' or 'path'",
-                            step.id, name
-                        ));
-                    }
-                }
-                match &rule.values {
-                    Some(vals) if vals.is_empty() => {
-                        return Err(format!(
-                            "step '{}': envar variable '{}' 'values' must contain at least one entry",
-                            step.id, name
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 

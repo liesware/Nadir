@@ -84,7 +84,7 @@ pub(crate) fn request_template(
         &bindings,
         &replacements,
         base_url,
-        step.body_example.as_ref(),
+        step.http().and_then(|http| http.body_example.as_ref()),
         step.format,
         None,
     )

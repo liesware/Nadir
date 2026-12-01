@@ -4,12 +4,15 @@
 src/
 ├── cli/            argumentos (clap) y despacho de validate / run / replay
 ├── config/         tipos YAML crudos, validación estática, carga + huellas SHA-256
-├── experiment/     resolución contra OpenAPI, selectores y referencias ${...}
-├── adapters/http/  contrato OpenAPI, construcción de peticiones, transporte HTTP
+├── experiment/     resolución común (resolve/), selectores y referencias ${...}
+├── adapters/registry.rs  definición de cada protocolo y construcción de sus adaptadores
+├── adapters/http/  contrato OpenAPI, resolución de pasos HTTP, oráculos openapi, construcción de peticiones, transporte HTTP
 ├── adapters/http_raw/ peticiones byte a byte por socket TCP, catálogo `malform`, lector de respuestas tolerante
+├── adapters/cli/   resolución y validación de pasos CLI, lanzamiento de procesos, comprobaciones de proceso
+├── formats/        PayloadFormat: único punto de entrada para codificar y decodificar cuerpos
 ├── execution/      WorkflowRunner: ejecuta los pasos, resuelve referencias, extrae outputs
 ├── mutation/       VariantGenerator: catálogos edge_cases / unconstrained / schema / http (cabeceras y ruta); fuzz.rs: casos aleatorios por semilla
-├── exploration/    enumeración, fase aleatoria (fuzz.rs) y presupuesto (libafl/: base del futuro fuzzing con cobertura)
+├── exploration/    enumeración, fase aleatoria (fuzz.rs), firmas y corpus (signature.rs, corpus.rs) y presupuesto
 ├── evaluation/     oráculos (openapi, openapi_schema, assert, record_absent)
 ├── finding/        agrupación (deduplicación) de hallazgos
 ├── storage/        reserva y publicación de corridas e incidentes
@@ -46,7 +49,30 @@ La intención del código se expresa en los nombres y los tipos. Las pruebas mue
 - La deduplicación de hallazgos es una función pura de su `GroupingKey`, sin estado global.
 - `replay` reutiliza `WorkflowRunner`: no duplica la ejecución de pasos, y los outputs dinámicos y los secretos se vuelven a obtener en vez de tomarse del registro.
 - `ManagedTarget` lanza el proceso con el entorno de Nadir más `target.env` y guarda los últimos 64 KiB de stderr. Sondea la disponibilidad con `ReadyProbe`, compartido con los pasos CLI que declaran `service.ready`. Si vence el plazo, conserva la última causa observada. Para detener el grupo del target envía SIGTERM y puede esperar hasta dos segundos antes de usar SIGKILL. `ProcessMonitor` permite aportar un monitor para un servicio externo.
-- `exploration/libafl/` es la base del futuro fuzzing con cobertura y hoy la fase aleatoria no lo usa; de ahí solo sale `CaseSignature`, con el que `finding` agrupa hallazgos.
+- `exploration/signature.rs` define `CaseSignature`, que guía la fase aleatoria. `finding` agrupa hallazgos solo por su `GroupingKey`.
+- Los oráculos `openapi` y `openapi_schema` y las comprobaciones implícitas de cada protocolo (`wire:handled`, `body:handled`, `file:refuses`, `startup:refuses`…) viven en su adaptador (`conformance.rs`, `checks.rs`). `evaluation` solo los llama.
+
+## Agregar un protocolo o un formato
+
+Ningún módulo fuera de `src/adapters/` compara nombres de protocolo ni hace `match` sobre `ProtocolKind`, `StepObservation` o `StepTarget`. Validación, resolución común, evaluación, firmas, registros y replay leen propiedades con nombre de la definición del protocolo (`runs_processes`, `uses_openapi`, `tolerates_cut_responses`, `concurrent`…) o métodos de la observación (`status`, `response_label`, `incomplete_label`, `error_payload`).
+
+`tests/architecture.rs` hace cumplir esta frontera: falla si el código de producción fuera de `src/adapters/`, `observation/mod.rs` y `experiment/types.rs` nombra un protocolo o hace `match` sobre esas variantes. Los módulos de prueba quedan fuera de la comprobación.
+
+**Protocolo.**
+1. Crear `src/adapters/<nombre>/` con:
+   - el adaptador, que implementa `StepProtocol`;
+   - `resolve.rs` con `resolve_step(raw_step, kind, context) -> Step`, que lee su contrato y arma su `StepTarget`;
+   - su tipo de observación, con `select` y lo que piden los métodos de `StepObservation`;
+   - sus comprobaciones implícitas, si las tiene.
+2. Registrarlo. El compilador marca cada lugar, y no hay otros:
+   - una variante en `ProtocolKind` y en `StepTarget` (`experiment/types.rs`);
+   - su `ProtocolDefinition` en `adapters/registry.rs` y sus brazos en `definition`, `resolve_step` y `open`;
+   - una variante en `StepObservation` (`observation/mod.rs`), donde cada método despacha una sola vez;
+   - si trae selectores propios (por ejemplo `grpc.code`), sus variantes en `ObservationSelector` y su familia en `observes()`.
+
+Se eligió un conjunto cerrado de enums con un solo lugar de despacho, en vez de plugins abiertos con `dyn`. Así el compilador comprueba que cada protocolo cubra todos los casos, y Nadir no carga protocolos de crates externos.
+
+**Formato.** `PayloadFormat` (`formats/mod.rs`) es el único punto de entrada: `parse`, `name`, `media_type`, `encode`, `decode` y `of_media_type`. Un formato nuevo es `formats/<nombre>.rs`, que codifica y decodifica a un árbol `serde_json::Value`, más una variante. Las respuestas se decodifican según su `Content-Type`; sin uno conocido se leen como JSON, como antes. Siguen siendo de JSON, a propósito: `openapi_schema` (valida con JSON Schema), los ejemplos `syntax` y `process.stdout.json`.
 
 ## Contrato de replay
 

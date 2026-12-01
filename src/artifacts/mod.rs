@@ -34,9 +34,23 @@ pub struct FuzzRecord {
     pub executed: u64,
     pub kept: usize,
     pub incomplete: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub responses: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub signatures: usize,
+    #[serde(default)]
+    pub corpus: usize,
+    #[serde(default)]
+    pub derived: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unsaved_signatures: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuzzCaseRef {
     pub seed: u64,
     pub iteration: u64,
@@ -44,6 +58,8 @@ pub struct FuzzCaseRef {
     pub generator: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fields: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<crate::mutation::fuzz::FuzzCase>,
 }
 
 fn first_generator() -> u32 {

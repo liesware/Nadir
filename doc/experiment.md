@@ -98,16 +98,27 @@ En cuanto a los valores, el modo `alphanumeric` genera cadenas ASCII alfanuméri
 
 En las cabeceras solo se envía ASCII visible, para que la petición se pueda construir.
 
-**Reproducible.** Nadir regenera el caso a partir de la semilla, la iteración, la versión del generador y `max_fields` si se declaró. `replay` exige el mismo contenido del YAML. En los registros de versión 10 también verifica las huellas del OpenAPI y de las fuentes de mutación. Los registros antiguos sin `generator` usan la regla anterior de 1 a 3 campos. [Compatibilidad de los registros](capabilities.md#6-registros-y-replay).
+**Retroalimentación por firmas.** La fase aleatoria no sortea a ciegas todo el tiempo. Cada caso deja una **firma**: por paso, si corrió o se saltó, el status (y el de cada copia, si es concurrente), los veredictos de sus reglas y, en un 4xx o 5xx con cuerpo JSON, la *clase de error* (sus claves y textos cortos, con los dígitos pasados a `0`; los textos de más de 80 caracteres se descartan, para que un eco del valor no cree una firma por caso). El corpus guarda, por firma, el último caso que la produjo, hasta 256 firmas.
 
-**Qué se guarda.** La fase aleatoria conserva hasta 200 casos en total. Toma hasta cinco muestras por regla y una muestra por combinación de código de salida y señal del target. Esa muestra de caída se guarda siempre, aunque ya se haya llegado a los 200, para que cada caída distinta tenga un caso que repetir con `replay`. Si se interrumpe un caso al vencer el plazo, puede guardarse dentro del mismo límite. Todas las ocurrencias de un hallazgo cuentan aunque ya exista una muestra. `run.json` incluye un resumen en `"fuzz"` (`seed`, `executed`, `kept`, `incomplete`), y la salida muestra:
+- **Alterna:** un caso se sortea de cero, como siempre, y el siguiente se **deriva** de una entrada del corpus: le cambia la longitud a un campo de texto (de 1 a 4 caracteres, con el alfabeto de su modo), le hace de 1 a 3 ediciones chicas, vuelve a sortear un campo o suma otro campo (si `max_fields` lo permite).
+- **Respeta el modo:** un campo con `flips` solo se vuelve a sortear, el texto no pasa del máximo de su `length` (sí puede caer en la longitud de referencia, que el generador evita), y los casos de `use: body` o de nombres de claves no se derivan. Si varios mutadores apuntan al mismo campo, vale el más restrictivo.
+- **Para qué sirve:** como cada firma guarda su último caso, la derivación recorre el espacio de entradas en vez de quedarse en el primer ejemplo. Encuentra, por ejemplo, la longitud exacta que exige un perfil aunque el generador nunca la elija, y sigue explorando desde las entradas que el servicio sí acepta.
+- **Determinista:** con la misma semilla y las mismas respuestas del servicio, la corrida es la misma.
+
+**Reproducible.** Un caso sorteado se regenera a partir de la semilla, la iteración, la versión del generador y `max_fields` si se declaró. Un caso derivado depende de lo que pasó antes, así que se guarda con generador `3` y sus valores, y `replay` los usa tal cual. `replay` exige el mismo contenido del YAML. En los registros de versión 10 también verifica las huellas del OpenAPI y de las fuentes de mutación. Los registros antiguos sin `generator` usan la regla anterior de 1 a 3 campos. [Compatibilidad de los registros](capabilities.md#6-registros-y-replay).
+
+**Qué se guarda.** La fase aleatoria conserva hasta 200 casos en total. Toma hasta cinco muestras por regla y una muestra por combinación de código de salida y señal del target. Esa muestra de caída se guarda siempre, aunque ya se haya llegado a los 200, para que cada caída distinta tenga un caso que repetir con `replay`. Si se interrumpe un caso al vencer el plazo, puede guardarse dentro del mismo límite. Todas las ocurrencias de un hallazgo cuentan aunque ya exista una muestra. `run.json` incluye un resumen en `"fuzz"`: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado), `signatures`, `corpus`, `derived` y, si se llenó el corpus, `unsaved_signatures`. La salida muestra:
 
 ```text
 Enumeration cases: 7
 Random cases: 386 (kept 5, seed 7)
+Random responses · encrypt: 400 ×290, 200 ×96 · decrypt: skipped_after_refusal ×290, 200 ×96
+Signatures: 6 · corpus 6 · 193 cases derived from the corpus
 Findings: 1
 Stop reason: DeadlineExpired
 ```
+
+**Aviso de campaña desperdiciada.** Con 50 casos o más, si un paso HTTP que recibe mutaciones aceptó (2xx) menos del 5 % y esos rechazos no estaban declarados (un 4xx que una comprobación de status del paso aceptó, como `expect: refuses` o `one_of: [200, 400]`, cuenta como rechazo esperado), la salida lo dice: `warning: step 'encrypt' accepted 3% of random cases; most of the campaign tested refusals`. Casi todos los casos probaron rechazos, y conviene revisar los modos o los valores.
 
 Si hubo casos aleatorios inconclusos y ningún hallazgo confirmado, la ejecución queda inconclusa y sale con código `2`.
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use crate::evaluation::case::{EvaluatedCase, ExecutedPlan};
@@ -8,7 +8,7 @@ use crate::exploration::budget::{RunBudget, RunStopReason};
 use crate::exploration::enumerate::{collect_findings, record_process_exit, report_case};
 use crate::finding::DedupMap;
 use crate::experiment::types::ExplorationStrategy;
-use crate::mutation::fuzz::{generate_case_with, GeneratorVersion};
+use crate::mutation::fuzz::{derive_from_corpus, generate_case_with, GeneratorVersion};
 
 const MAX_KEPT_CASES: usize = 200;
 const KEPT_PER_RULE: u32 = 5;
@@ -46,12 +46,63 @@ impl Retention {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FuzzSummary {
     pub seed: u64,
     pub executed: u64,
     pub kept: usize,
     pub incomplete: u64,
+    pub responses: BTreeMap<String, BTreeMap<String, u64>>,
+    pub mutated_steps: BTreeSet<String>,
+    pub expected_refusals: BTreeMap<String, u64>,
+    pub signatures: usize,
+    pub corpus: usize,
+    pub derived: u64,
+    pub unsaved_signatures: u64,
+}
+
+impl FuzzSummary {
+    fn count_responses(&mut self, case: &EvaluatedCase) {
+        for (index, step) in case.execution.step_results.iter().enumerate() {
+            let refused = step.observation.as_ref().and_then(crate::observation::StepObservation::status)
+                .is_some_and(|status| (400..500).contains(&status));
+            if refused && case.checks.get(index).is_some_and(|checks| checks.iter().any(|check| check.confirms_http_refusal())) {
+                *self.expected_refusals.entry(step.step_id.clone()).or_default() += 1;
+            }
+            let counts = self.responses.entry(step.step_id.clone()).or_default();
+            if step.copies.is_empty() {
+                *counts.entry(response_label(&step.outcome, step.observation.as_ref())).or_default() += 1;
+            }
+            for copy in &step.copies {
+                *counts.entry(response_label(&copy.outcome, copy.observation.as_ref())).or_default() += 1;
+            }
+        }
+    }
+
+    pub(crate) fn rarely_accepted(&self) -> Vec<(&str, u64)> {
+        self.mutated_steps
+            .iter()
+            .filter_map(|step| {
+                let counts = self.responses.get(step)?;
+                let answered: u64 = counts.iter().filter(|(label, _)| label.parse::<u16>().is_ok()).map(|(_, count)| count).sum();
+                let accepted: u64 = counts.iter().filter(|(label, _)| label.starts_with('2')).map(|(_, count)| count).sum();
+                let expected = self.expected_refusals.get(step).copied().unwrap_or(0);
+                let total: u64 = counts.values().sum();
+                let useful = (accepted + expected) * 100 / total.max(1);
+                (answered > 0 && total >= RARELY_ACCEPTED_MIN_CASES && useful < RARELY_ACCEPTED_PERCENT)
+                    .then_some((step.as_str(), accepted * 100 / total.max(1)))
+            })
+            .collect()
+    }
+}
+
+const RARELY_ACCEPTED_MIN_CASES: u64 = 50;
+const RARELY_ACCEPTED_PERCENT: u64 = 5;
+
+fn response_label(outcome: &crate::execution::runner::StepOutcome, observation: Option<&crate::observation::StepObservation>) -> String {
+    observation
+        .and_then(crate::observation::StepObservation::response_label)
+        .unwrap_or_else(|| crate::exploration::signature::outcome_kind(outcome).to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,12 +116,8 @@ pub(crate) fn run_random_phase(
     on_progress: &mut impl FnMut(&FuzzSummary, usize),
     on_case_evidence: &mut impl FnMut(&EvaluatedCase, u32, bool),
 ) -> Result<(Option<RunStopReason>, FuzzSummary), RunError> {
-    let mut summary = FuzzSummary {
-        seed,
-        executed: 0,
-        kept: 0,
-        incomplete: 0,
-    };
+    let mut summary = FuzzSummary { seed, ..FuzzSummary::default() };
+    let mut corpus = crate::exploration::corpus::Corpus::default();
     on_progress(&summary, findings.len());
     let max_fields = match experiment.exploration.strategy {
         ExplorationStrategy::Fuzz { max_fields, .. } => max_fields,
@@ -85,13 +132,21 @@ pub(crate) fn run_random_phase(
         if budget.execs_exhausted() {
             return Ok((Some(RunStopReason::MaxExecsReached), summary));
         }
-        let Some(case) = generate_case_with(
-            experiment, |step, selector| runner.baseline_value(step, selector), seed, summary.executed,
-            GeneratorVersion::CURRENT, max_fields,
-        )
-        else {
-            return Ok((None, summary));
+        let derived = (summary.executed % 2 == 1).then(|| derive_from_corpus(
+            experiment, |step, selector| runner.baseline_value(step, selector), corpus.entries(), seed, summary.executed,
+            max_fields,
+        )).flatten();
+        let (case, generator) = match derived {
+            Some(case) => (case, GeneratorVersion::Derived),
+            None => match generate_case_with(
+                experiment, |step, selector| runner.baseline_value(step, selector), seed, summary.executed,
+                GeneratorVersion::CURRENT, max_fields,
+            ) {
+                Some(case) => (case, GeneratorVersion::CURRENT),
+                None => return Ok((None, summary)),
+            },
         };
+        let explored = case.clone();
         if budget.deadline().expired() {
             return Ok((Some(RunStopReason::DeadlineExpired), summary));
         }
@@ -112,7 +167,7 @@ pub(crate) fn run_random_phase(
                 replacements: case.replacements,
                 seed,
                 iteration: summary.executed,
-                generator: GeneratorVersion::CURRENT.number(),
+                generator: generator.number(),
                 max_fields,
                 key_expectation,
                 json_example,
@@ -121,6 +176,13 @@ pub(crate) fn run_random_phase(
         );
         evaluated.changes = runner.describe_changes(&evaluated.plan);
         summary.executed += 1;
+        summary.derived += u64::from(generator == GeneratorVersion::Derived);
+        summary.mutated_steps.insert(explored.step_id.clone());
+        summary.count_responses(&evaluated);
+        corpus.observe(crate::exploration::signature::case_signature(&evaluated), &explored);
+        summary.signatures = corpus.signatures();
+        summary.corpus = corpus.entries().len();
+        summary.unsaved_signatures = corpus.unsaved();
         collect_findings(findings, &evaluated, runner);
 
         evaluated.process_exit = record_process_exit(findings, &evaluated, runner, budget.deadline());

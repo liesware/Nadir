@@ -373,7 +373,6 @@ fn insert_process_exit(
             verdict: None,
         },
         None,
-        None,
     );
 }
 
@@ -396,7 +395,6 @@ pub(crate) fn collect_findings(findings: &mut DedupMap, case: &EvaluatedCase, ru
                 oracle_id: Some(check.oracle.id.clone()),
                 verdict: Some(check.evaluation.verdict.clone()),
             },
-            None,
             None,
         );
     }

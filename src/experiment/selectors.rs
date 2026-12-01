@@ -27,6 +27,23 @@ pub enum ObservationSelector {
     ProcessStoppedCode,
 }
 
+impl ObservationSelector {
+    pub(crate) fn observes(&self) -> Option<crate::adapters::registry::Observes> {
+        use crate::adapters::registry::Observes;
+        match self {
+            Self::Status | Self::Header(_) | Self::Body(_) | Self::Text => Some(Observes::Response),
+            Self::ProcessExitCode
+            | Self::ProcessStdout
+            | Self::ProcessStdoutJson(_)
+            | Self::ProcessStderr
+            | Self::ProcessTimedOut
+            | Self::ProcessReady
+            | Self::ProcessStoppedCode => Some(Observes::Process),
+            Self::Step { .. } | Self::Copies(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestSelector {
     Body(Vec<JsonPathSegment>),

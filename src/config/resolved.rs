@@ -23,13 +23,13 @@ pub struct ResolvedExperiment {
     pub(crate) openapi_fingerprints: BTreeMap<String, String>,
     pub(crate) mutation_sources: MutationSources,
     pub(crate) target_state: Option<BTreeMap<String, String>>,
-    pub(crate) schema_cache: Arc<crate::evaluation::schema_validator::SchemaValidatorCache>,
+    pub(crate) schema_cache: Arc<crate::adapters::http::schema_validator::SchemaValidatorCache>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error(transparent)]
-    Schema(#[from] crate::evaluation::schema_validator::SchemaPreparationError),
+    Schema(#[from] crate::adapters::http::schema_validator::SchemaPreparationError),
     #[error("loading experiment {path}: {source}")]
     Experiment { path: PathBuf, source: ConfigError },
     #[error("loading OpenAPI contract {path}: {source}")]
@@ -73,7 +73,7 @@ pub fn load_resolved(path: &Path) -> Result<ResolvedExperiment, LoadError> {
     }
     let experiment = resolve_experiment(raw, &contracts, directory)?;
     let schema_cache =
-        crate::evaluation::schema_validator::build_schema_cache(&experiment, &contracts)?;
+        crate::adapters::http::schema_validator::build_schema_cache(&experiment, &contracts)?;
     let openapi_fingerprints = contract_fingerprints(directory, &contracts);
     let mutation_sources = MutationSources::from_experiment(&experiment)?;
     let target_state = match &experiment.target {
@@ -165,8 +165,9 @@ fn insert_source(
 }
 
 fn copy_source<'a>(step: &'a Step, destination: &str) -> &'a str {
-    step.cli.iter()
-        .filter_map(|cli| cli.workdir_copy.as_ref())
+    step.cli()
+        .into_iter()
+        .filter_map(|cli| cli.setup.workdir_copy.as_ref())
         .flatten()
         .find(|(_, to)| to == destination)
         .map(|(from, _)| from.as_str())

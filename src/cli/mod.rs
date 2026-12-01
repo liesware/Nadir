@@ -116,7 +116,7 @@ fn unverified_tls(experiment: &crate::experiment::types::Experiment) -> Vec<Stri
     let services = experiment
         .steps
         .iter()
-        .filter_map(|step| step.cli.as_ref()?.service.as_ref())
+        .filter_map(|step| step.cli()?.setup.service.as_ref())
         .filter(|service| service.tls_skip_verify)
         .map(|service| origin_label(&service.ready_url));
     http.chain(services).collect()

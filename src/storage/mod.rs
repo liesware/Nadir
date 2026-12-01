@@ -173,6 +173,11 @@ impl RunDirectory {
             executed: summary.executed,
             kept: summary.kept,
             incomplete: summary.incomplete,
+            responses: summary.responses.clone(),
+            signatures: summary.signatures,
+            corpus: summary.corpus,
+            derived: summary.derived,
+            unsaved_signatures: summary.unsaved_signatures,
         });
         record.findings = finding_records(&result.findings);
         record.counters.cases_executed = result.totals.cases_executed;
@@ -311,13 +316,20 @@ pub(crate) fn case_record(
             plan.example_step_id = Some(step_id.clone());
             plan.json_example = json_example.clone();
         }
-        ExecutedPlan::Fuzz { seed, iteration, generator, max_fields, .. } => {
+        ExecutedPlan::Fuzz { step_id, replacements, seed, iteration, generator, max_fields, key_expectation, json_example } => {
             plan.source_fingerprints = Some(configuration.mutation_sources.fuzz.clone());
+            let derived = *generator == crate::mutation::fuzz::GeneratorVersion::Derived.number();
             plan.fuzz = Some(FuzzCaseRef {
                 seed: *seed,
                 iteration: *iteration,
                 generator: *generator,
                 max_fields: *max_fields,
+                case: derived.then(|| crate::mutation::fuzz::FuzzCase::from_parts(
+                    step_id.clone(),
+                    replacements.clone(),
+                    json_example.clone(),
+                    key_expectation.as_ref().map(|(_, status)| *status),
+                )),
             });
         }
         ExecutedPlan::Corpus(reference) => plan.corpus = Some(reference.clone()),
@@ -697,7 +709,8 @@ experiment:
         }
         assert!(name.ends_with(".json"));
 
-        let dir = temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let root = temp_dir();
+        let dir = root.join(uuid::Uuid::new_v4().to_string());
         let record: CaseRecord = serde_json::from_value(serde_json::json!({
             "artifact_version": 1, "case_id": "c", "case_number": 3,
             "step_results": [], "coverage_snapshot_sha256": null,
@@ -708,7 +721,7 @@ experiment:
         assert_ne!(first, second);
         assert!(first.starts_with(dir.join(CRASHES_DIR)));
         assert_eq!(load_case_record(&first).unwrap().case_number, 3);
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

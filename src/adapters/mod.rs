@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod http;
 pub mod http_raw;
+pub(crate) mod registry;
 
 use serde_json::Value;
 
