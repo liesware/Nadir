@@ -97,10 +97,10 @@ mod tests {
     #[test]
     fn a_relative_program_with_a_slash_is_found_next_to_the_experiment() {
         let dir = Path::new("/srv/lab");
-        assert_eq!(program_path("./vectis", dir), "/srv/lab/vectis");
+        assert_eq!(program_path("./app", dir), "/srv/lab/app");
         assert_eq!(program_path("bin/tool", dir), "/srv/lab/bin/tool");
         assert_eq!(program_path("python3", dir), "python3");
         assert_eq!(program_path("/usr/bin/env", dir), "/usr/bin/env");
-        assert_eq!(program_path("./vectis", Path::new("")), "./vectis");
+        assert_eq!(program_path("./app", Path::new("")), "./app");
     }
 }

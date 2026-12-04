@@ -5,13 +5,14 @@ use crate::formats::json;
 pub enum StepObservation {
     Http(HttpObservation),
     Cli(crate::adapters::cli::CliObservation),
+    File(crate::adapters::file::FileObservation),
 }
 
 impl StepObservation {
     pub fn as_http(&self) -> Option<&HttpObservation> {
         match self {
             Self::Http(response) => Some(response),
-            Self::Cli(_) => None,
+            Self::Cli(_) | Self::File(_) => None,
         }
     }
 
@@ -34,6 +35,7 @@ impl StepObservation {
         match self {
             Self::Http(response) => select_response(selector, response),
             Self::Cli(run) => run.select(selector),
+            Self::File(_) => SelectedValue::Missing,
         }
     }
 
@@ -41,6 +43,7 @@ impl StepObservation {
         match self {
             Self::Http(response) => !response.truncated,
             Self::Cli(run) => !run.is_incomplete(),
+            Self::File(_) => true,
         }
     }
 
@@ -48,6 +51,7 @@ impl StepObservation {
         match self {
             Self::Http(response) => response.truncated.then_some("response_limit"),
             Self::Cli(run) => run.incomplete_label(),
+            Self::File(_) => None,
         }
     }
 
@@ -55,6 +59,7 @@ impl StepObservation {
         match self {
             Self::Http(response) => Some(response.status.to_string()),
             Self::Cli(run) => Some(format!("exit {}", run.exit_code)),
+            Self::File(written) => Some(written.label()),
         }
     }
 

@@ -9,13 +9,14 @@ struct Rule {
     pattern: &'static str,
 }
 
-const RULES: [Rule; 6] = [
+const RULES: [Rule; 7] = [
     Rule { name: "matches on a protocol variant", pattern: r"ProtocolKind::(Http|HttpRaw|Cli)\b" },
     Rule { name: "matches on an observation variant", pattern: r"StepObservation::(Http|Cli)\b" },
     Rule { name: "reads a protocol's observation type", pattern: r"\bas_(http|cli)\b" },
     Rule { name: "matches on a step target variant", pattern: r"StepTarget::(Http|Cli)\b" },
     Rule { name: "names a protocol as text", pattern: r#""(http_raw|cli)""# },
     Rule { name: "compares a protocol name", pattern: r#"protocol(\.as_str\(\))?\s*(==|!=)\s*"|match [\w.]*protocol\.as_str\(\)"# },
+    Rule { name: "reads a protocol's step target", pattern: r"\.(http|cli|file)\(\)|Step::(http|cli|file)\b" },
 ];
 
 fn production_code(text: &str) -> &str {
@@ -79,10 +80,11 @@ fn the_check_flags_each_kind_of_leak_and_ignores_owners_and_tests() {
     let name = "http_raw";
     if raw.protocol != "http" {}
     match step.protocol.as_str() {}
+    let service = step.cli()?.setup.service;
 }
 "#;
     let found = violations("src/evaluation/example.rs", leaks);
-    assert_eq!(found.len(), 7, "{found:#?}");
+    assert_eq!(found.len(), 8, "{found:#?}");
     assert!(violations("src/adapters/http/example.rs", leaks).is_empty());
     let parse_and_mutators = "let kind = ProtocolKind::parse(name);\nif raw.r#use == \"http\" {}\n";
     assert!(violations("src/experiment/example.rs", parse_and_mutators).is_empty());

@@ -165,13 +165,8 @@ fn insert_source(
 }
 
 fn copy_source<'a>(step: &'a Step, destination: &str) -> &'a str {
-    step.cli()
-        .into_iter()
-        .filter_map(|cli| cli.setup.workdir_copy.as_ref())
-        .flatten()
-        .find(|(_, to)| to == destination)
-        .map(|(from, _)| from.as_str())
-        .expect("resolved file mutators reference a workdir.copy destination")
+    step.file_source(destination)
+        .expect("resolved file mutators reference a destination their step writes")
 }
 
 fn contract_fingerprints(

@@ -265,6 +265,9 @@ fn judge(expect: &ExpectCondition, observed: &SelectedValue, expected: &[Value])
         (ExpectCondition::Contains(_), SelectedValue::Present(actual)) => {
             expected.first().is_some_and(|needle| contains(actual, needle))
         }
+        (ExpectCondition::NotContains(_), SelectedValue::Present(actual)) => {
+            expected.first().is_some_and(|needle| can_contain(actual, needle) && !contains(actual, needle))
+        }
         (ExpectCondition::Exists, SelectedValue::Present(_))
         | (ExpectCondition::Absent, SelectedValue::Missing) => true,
         (ExpectCondition::Rejected, SelectedValue::Present(actual)) => {
@@ -304,6 +307,10 @@ pub(crate) fn length_of(value: &Value) -> Option<usize> {
         Value::Array(items) => Some(items.len()),
         _ => None,
     }
+}
+
+fn can_contain(haystack: &Value, needle: &Value) -> bool {
+    matches!((haystack, needle), (Value::String(_), Value::String(_)) | (Value::Array(_), _))
 }
 
 fn contains(haystack: &Value, needle: &Value) -> bool {
@@ -621,6 +628,13 @@ mod tests {
             ("items", ExpectCondition::Contains(literal(Value::from("x"))), Verdict::Pass),
             ("items", ExpectCondition::Contains(literal(Value::from(2))), failed.clone()),
             ("number", ExpectCondition::Contains(literal(Value::from(7))), failed.clone()),
+            ("token", ExpectCondition::NotContains(literal(Value::from("zzz"))), Verdict::Pass),
+            ("token", ExpectCondition::NotContains(literal(Value::from("abc"))), failed.clone()),
+            ("items", ExpectCondition::NotContains(literal(Value::from(2))), Verdict::Pass),
+            ("items", ExpectCondition::NotContains(literal(Value::from("x"))), failed.clone()),
+            ("number", ExpectCondition::NotContains(literal(Value::from(7))), failed.clone()),
+            ("absent", ExpectCondition::NotContains(literal(Value::from("x"))), failed.clone()),
+            ("token", ExpectCondition::NotContains(sent.clone()), Verdict::Pass),
         ] {
             assert_eq!(verdict(field, expect.clone(), &previous), expected, "{field} {expect:?}");
         }

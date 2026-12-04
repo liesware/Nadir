@@ -55,7 +55,7 @@ experiment:
 
 **`base_url` y `remote`.** Sin `remote`, `base_url` tiene que ser una IP literal de loopback (`127.0.0.0/8` o `[::1]`); un nombre, incluido `localhost`, o cualquier otra IP se rechaza al validar, con un mensaje que lo dice. Con `protocols.http.remote: true` se acepta cualquier host, por nombre o por IP: `http://api.ejemplo.com:8080`, `http://10.0.0.5:3000`, o `https://…` con un certificado público. La línea existe porque Nadir envía casos agresivos (`malform`, `unconstrained`, firmas alteradas): salir de tu máquina tiene que ser una decisión escrita, no un error de tipeo. Dos cosas siguen siendo locales aunque haya `remote`: el bloque `target`, porque Nadir arranca ese proceso en tu máquina (con un `base_url` fuera de loopback, la validación lo rechaza), y `service.ready` de los pasos `cli`. `http_raw` habla solo `http` plano; resuelve el nombre una vez al empezar y prueba cada dirección que obtiene. Nadir no sigue redirecciones: un 3xx se registra como la respuesta de ese paso.
 
-**HTTPS y `tls_skip_verify`.** Con un `base_url` `https://`, Nadir verifica el certificado del servidor contra las raíces públicas. Un certificado autofirmado, como el de un Vectis de laboratorio en `VECTIS_MODE=prod`, se rechaza, el caso base queda incompleto y el paso dice `transport_error (tls_failed, before_headers)`. Con `protocols.http.tls_skip_verify: true`, Nadir habla TLS sin verificar el certificado, igual que `VECTIS_TLS_SKIP_VERIFY` en Vectis, y lo avisa al empezar: `warning: TLS verification is off for https://…; the server's certificate is not checked`. Úsalo con servidores de prueba: junto a `remote: true`, la API key y los demás valores irían a un servidor cuya identidad nadie comprobó. Con un `base_url` `http://`, `tls_skip_verify` da error al validar. Las sondas de disponibilidad del bloque `target` usan la misma configuración. `http_raw` todavía no habla TLS: un paso `http_raw` con un `base_url` `https://` da error al validar. El cuerpo de una respuesta se lee hasta 256 KiB y lo que pasa de ahí se corta.
+**HTTPS y `tls_skip_verify`.** Con un `base_url` `https://`, Nadir verifica el certificado del servidor contra las raíces públicas. Un certificado autofirmado, como el de un servicio de laboratorio, se rechaza, el caso base queda incompleto y el paso dice `transport_error (tls_failed, before_headers)`. Con `protocols.http.tls_skip_verify: true`, Nadir habla TLS sin verificar el certificado y lo avisa al empezar: `warning: TLS verification is off for https://…; the server's certificate is not checked`. Úsalo con servidores de prueba: junto a `remote: true`, la API key y los demás valores irían a un servidor cuya identidad nadie comprobó. Con un `base_url` `http://`, `tls_skip_verify` da error al validar. Las sondas de disponibilidad del bloque `target` usan la misma configuración. `http_raw` todavía no habla TLS: un paso `http_raw` con un `base_url` `https://` da error al validar. El cuerpo de una respuesta se lee hasta 256 KiB y lo que pasa de ahí se corta.
 
 `protocol` selecciona cómo se comunica Nadir con el objetivo y `format` cómo procesa el contenido. Los nombres anteriores `adapters` y `adapter` siguen siendo válidos como alias de `protocols` y `protocol`. En cada nivel se escribe un solo nombre.
 
@@ -101,11 +101,12 @@ En las cabeceras solo se envía ASCII visible, para que la petición se pueda co
 **Retroalimentación por firmas.** La fase aleatoria no sortea a ciegas todo el tiempo. Cada caso deja una **firma**: por paso, si corrió o se saltó, el status (y el de cada copia, si es concurrente), los veredictos de sus reglas y, en un 4xx o 5xx con cuerpo JSON, la *clase de error* (sus claves y textos cortos, con los dígitos pasados a `0`; los textos de más de 80 caracteres se descartan, para que un eco del valor no cree una firma por caso). El corpus guarda, por firma, el último caso que la produjo, hasta 256 firmas.
 
 - **Alterna:** un caso se sortea de cero, como siempre, y el siguiente se **deriva** de una entrada del corpus: le cambia la longitud a un campo de texto (de 1 a 4 caracteres, con el alfabeto de su modo), le hace de 1 a 3 ediciones chicas, vuelve a sortear un campo o suma otro campo (si `max_fields` lo permite).
+- **Las listas quedan fuera:** un mutador que solo trae una lista (`mode: values` o `path`) no se sortea ni se deriva; da exactamente sus casos enumerados ([listas exactas](cases.md#mutators-catálogos-de-valores)).
 - **Respeta el modo:** un campo con `flips` solo se vuelve a sortear, el texto no pasa del máximo de su `length` (sí puede caer en la longitud de referencia, que el generador evita), y los casos de `use: body` o de nombres de claves no se derivan. Si varios mutadores apuntan al mismo campo, vale el más restrictivo.
 - **Para qué sirve:** como cada firma guarda su último caso, la derivación recorre el espacio de entradas en vez de quedarse en el primer ejemplo. Encuentra, por ejemplo, la longitud exacta que exige un perfil aunque el generador nunca la elija, y sigue explorando desde las entradas que el servicio sí acepta.
 - **Determinista:** con la misma semilla y las mismas respuestas del servicio, la corrida es la misma.
 
-**Reproducible.** Un caso sorteado se regenera a partir de la semilla, la iteración, la versión del generador y `max_fields` si se declaró. Un caso derivado depende de lo que pasó antes, así que se guarda con generador `3` y sus valores, y `replay` los usa tal cual. `replay` exige el mismo contenido del YAML. En los registros de versión 10 también verifica las huellas del OpenAPI y de las fuentes de mutación. Los registros antiguos sin `generator` usan la regla anterior de 1 a 3 campos. [Compatibilidad de los registros](capabilities.md#6-registros-y-replay).
+**Reproducible.** Un caso sorteado se regenera a partir de la semilla, la iteración, la versión del generador y `max_fields` si se declaró. El generador actual es el `4`: igual al `2`, pero sin las listas exactas y guardando de qué mutador salió cada cambio. Los casos guardados con el `2` se siguen regenerando con el `2`. Un caso derivado depende de lo que pasó antes, así que se guarda con generador `3` y sus valores, y `replay` los usa tal cual. `replay` exige el mismo contenido del YAML. En los registros de versión 10 también verifica las huellas del OpenAPI y de las fuentes de mutación. Los registros antiguos sin `generator` usan la regla anterior de 1 a 3 campos. [Compatibilidad de los registros](capabilities.md#6-registros-y-replay).
 
 **Qué se guarda.** La fase aleatoria conserva hasta 200 casos en total. Toma hasta cinco muestras por regla y una muestra por combinación de código de salida y señal del target. Esa muestra de caída se guarda siempre, aunque ya se haya llegado a los 200, para que cada caída distinta tenga un caso que repetir con `replay`. Si se interrumpe un caso al vencer el plazo, puede guardarse dentro del mismo límite. Todas las ocurrencias de un hallazgo cuentan aunque ya exista una muestra. `run.json` incluye un resumen en `"fuzz"`: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado), `signatures`, `corpus`, `derived` y, si se llenó el corpus, `unsaved_signatures`. La salida muestra:
 
@@ -193,15 +194,15 @@ Sin `workdir`, el servicio corre en la carpeta del YAML: lo que escribe un caso 
 
 ```yaml
 target:
-  command: ["./vectis", "serve"]      # ./vectis se busca junto al YAML; no hace falta copiarlo
+  command: ["./app", "serve"]      # ./app se busca junto al YAML; no hace falta copiarlo
   ready: { path: /healthz/ready }
   workdir:
     copy:
       - .env
-      - init.json
-      - .unseal_key
-      - vectis.sqlite3
-      - { from: vectis-config-profiles.json, to: config.json }
+      - keys.json
+      - .master_key
+      - app.sqlite3
+      - { from: app-config.json, to: config.json }
   restart: each_case
 ```
 
@@ -338,7 +339,7 @@ Nadir solo oculta lo que declaras. `hidden` lista **variables de entorno**, y el
 
 ```yaml
 experiment:
-  hidden: [NADIR_VECTIS_API_KEY]
+  hidden: [NADIR_APP_API_KEY]
 ```
 
 - **Por valor:** se busca el valor real en la pantalla de `debug`, las respuestas, los archivos de caso y crashes, `run.json`, la salida de `replay` y el extracto de stderr del servicio. Una key que altera el fuzzer no es ese valor, así que se ve en claro: en `debug`, el caso base muestra `X-API-Key: [hidden]` y los casos mutados muestran la key enviada.

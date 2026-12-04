@@ -316,7 +316,7 @@ pub(crate) fn case_record(
             plan.example_step_id = Some(step_id.clone());
             plan.json_example = json_example.clone();
         }
-        ExecutedPlan::Fuzz { step_id, replacements, seed, iteration, generator, max_fields, key_expectation, json_example } => {
+        ExecutedPlan::Fuzz { step_id, replacements, origins, seed, iteration, generator, max_fields, key_expectation, json_example } => {
             plan.source_fingerprints = Some(configuration.mutation_sources.fuzz.clone());
             let derived = *generator == crate::mutation::fuzz::GeneratorVersion::Derived.number();
             plan.fuzz = Some(FuzzCaseRef {
@@ -327,6 +327,7 @@ pub(crate) fn case_record(
                 case: derived.then(|| crate::mutation::fuzz::FuzzCase::from_parts(
                     step_id.clone(),
                     replacements.clone(),
+                    origins.clone(),
                     json_example.clone(),
                     key_expectation.as_ref().map(|(_, status)| *status),
                 )),

@@ -13,6 +13,7 @@ pub(crate) type Protocols = HashMap<ProtocolKind, Box<dyn StepProtocol>>;
 pub(crate) enum Observes {
     Response,
     Process,
+    Nothing,
 }
 
 pub(crate) struct ProtocolDefinition {
@@ -83,7 +84,24 @@ const CLI: ProtocolDefinition = ProtocolDefinition {
     expect_rule: FILE_EXPECT_RULE,
 };
 
-const PROTOCOLS: [&ProtocolDefinition; 3] = [&HTTP, &HTTP_RAW, &CLI];
+const FILE: ProtocolDefinition = ProtocolDefinition {
+    kind: ProtocolKind::File,
+    name: "file",
+    observes: Observes::Nothing,
+    uses_openapi: false,
+    runs_processes: false,
+    malform_only: false,
+    tolerates_cut_responses: false,
+    concurrent: false,
+    exposes_request: false,
+    filters_outputs_by_status: false,
+    takes_body_mutator: true,
+    file_mutators: &["json", "body"],
+    expect_mutators: &[],
+    expect_rule: FILE_EXPECT_RULE,
+};
+
+const PROTOCOLS: [&ProtocolDefinition; 4] = [&HTTP, &HTTP_RAW, &CLI, &FILE];
 
 impl ProtocolKind {
     pub(crate) fn definition(self) -> &'static ProtocolDefinition {
@@ -91,6 +109,7 @@ impl ProtocolKind {
             Self::Http => &HTTP,
             Self::HttpRaw => &HTTP_RAW,
             Self::Cli => &CLI,
+            Self::File => &FILE,
         }
     }
 
@@ -102,6 +121,7 @@ impl ProtocolKind {
         match self {
             Self::Http | Self::HttpRaw => crate::adapters::http::resolve::resolve_step(raw_step, self, context),
             Self::Cli => crate::adapters::cli::resolve::resolve_step(raw_step, self, context),
+            Self::File => crate::adapters::file::resolve::resolve_step(raw_step, self, context),
         }
     }
 
@@ -150,6 +170,9 @@ pub(crate) fn open(
         );
         protocols.insert(ProtocolKind::Cli, Box::new(cli));
     }
+    if uses(ProtocolKind::File) {
+        protocols.insert(ProtocolKind::File, Box::new(crate::adapters::file::FileStepProtocol));
+    }
     Ok((protocols, target_port))
 }
 
@@ -164,8 +187,8 @@ mod tests {
             assert_eq!(definition.kind.definition().name, definition.name);
         }
         assert_eq!(ProtocolKind::parse("grpc"), None);
-        assert_eq!(names_where(|_| true, "'"), "'http', 'http_raw', or 'cli'");
-        assert_eq!(names_where(|definition| definition.takes_body_mutator, "'"), "'http' or 'cli'");
+        assert_eq!(names_where(|_| true, "'"), "'http', 'http_raw', 'cli', or 'file'");
+        assert_eq!(names_where(|definition| definition.takes_body_mutator, "'"), "'http', 'cli', or 'file'");
         assert_eq!(names_where(|definition| definition.concurrent, ""), "http");
     }
 }

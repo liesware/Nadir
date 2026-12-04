@@ -28,6 +28,9 @@ pub(crate) fn value_mode(raw: &crate::config::RawMutator, site: ModeSite, defaul
         }
         None => default,
     };
+    if raw.mode.as_deref() == Some("values") && raw.values.as_ref().is_none_or(Vec::is_empty) {
+        return Err(format!("{} mode: values needs a non-empty values list", owner.name()));
+    }
     Ok(match name {
         "file" => ValueMode::Lines,
         "edge_cases" | "schema_valid" => ValueMode::EdgeCases,
@@ -136,34 +139,23 @@ pub(crate) fn text_generator(
     Ok(TextGenerator::bounded(alphabet, below, above, max))
 }
 
-pub(crate) fn check_one_expect_per_field<'a>(mutators: impl IntoIterator<Item = &'a MutatorDecl>) -> Result<(), String> {
-    let mut expected: HashMap<String, &crate::experiment::types::MutatorExpect> = HashMap::new();
+pub(crate) fn resolve_expect_references(
+    step_id: &str,
+    mutators: &mut [MutatorDecl],
+    references: &StepReferences<'_>,
+    position: usize,
+) -> Result<(), ResolutionError> {
     for mutator in mutators {
-        let Some(expect) = mutator.expect() else { continue };
-        let selectors: Vec<(String, String)> = match mutator {
-            MutatorDecl::Json { fields, file, .. } => fields
-                .iter()
-                .flatten()
-                .map(|field| match file {
-                    Some(file) => (crate::experiment::types::file_selector(&file.file, field), format!("field '{field}' of {}", file.file)),
-                    None => (format!("body.{field}"), format!("field '{field}'")),
-                })
-                .collect(),
-            MutatorDecl::Http { fields, .. } => fields
-                .iter()
-                .map(|field| (field.selector().to_ascii_lowercase(), format!("http field '{}'", field.selector())))
-                .collect(),
-            MutatorDecl::Body { file, .. } => vec![(
-                "body".into(),
-                file.as_ref().map_or_else(|| "the body".to_owned(), |file| format!("the body of {}", file.file)),
-            )],
-            _ => Vec::new(),
+        let (MutatorDecl::Json { expect, .. } | MutatorDecl::Http { expect, .. } | MutatorDecl::Body { expect, .. }) = mutator else {
+            continue;
         };
-        for (selector, label) in selectors {
-            if expected.insert(selector, expect).is_some_and(|earlier| earlier != expect) {
-                return Err(format!("{label} has a different 'expect' in more than one mutator"));
-            }
+        let Some(crate::experiment::types::MutatorExpect::Assert(oracle)) = expect else { continue };
+        let Some(condition) = oracle.expect.as_mut() else { continue };
+        let outputs: Vec<(String, String)> = condition.outputs().map(|(step, output)| (step.to_owned(), output.to_owned())).collect();
+        for (referenced, output) in &outputs {
+            validate_output(step_id, referenced, output, references, position, true)?;
         }
+        pair_each(condition, references);
     }
     Ok(())
 }
@@ -180,7 +172,7 @@ pub(crate) fn resolve_mutator_expect(
     let assert = match expect {
         RawMutatorExpect::Keyword(word) if word == "refuses" => return Ok(Some(MutatorExpect::Refuses)),
         RawMutatorExpect::Keyword(other) => {
-            return Err(format!("expect: '{other}' is unknown (use refuses, or select with equals, one_of, not_equals, matches, length_equals, contains, exists or absent)"));
+            return Err(format!("expect: '{other}' is unknown (use refuses, or select with equals, one_of, not_equals, matches, length_equals, contains, not_contains, exists or absent)"));
         }
         RawMutatorExpect::Assert(assert) => assert,
     };
@@ -206,15 +198,13 @@ pub(crate) fn resolve_mutator_expect(
         matches: assert.matches.clone(),
         length_equals: assert.length_equals.clone(),
         contains: assert.contains.clone(),
+        not_contains: assert.not_contains.clone(),
         each: assert.each.clone(),
         count: assert.count.clone(),
         exists: assert.exists,
         absent: assert.absent,
     })
     .map_err(|error| format!("expect {error}"))?;
-    if let Some(output) = condition.expected().iter().find(|expected| matches!(expected, Expected::Output { .. })) {
-        return Err(format!("expect: {output} takes a value from another step, which only an oracle's expect supports"));
-    }
     let when_condition = assert
         .r#when
         .as_ref()

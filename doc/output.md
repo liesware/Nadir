@@ -16,9 +16,9 @@ steps:
 
 ```
 ── print: sign ──────────────────────────────────
-POST /sign/fcb7280b…44da HTTP/1.1
+POST /sign/k1 HTTP/1.1
 Host: 127.0.0.1:3000
-X-API-Key: {{env.NADIR_VECTIS_API_KEY}}
+X-API-Key: {{env.NADIR_APP_API_KEY}}
 Content-Type: application/json
 Content-Length: {{len}}
 
@@ -33,7 +33,7 @@ La plantilla junta todas las mutaciones, pero cada caso cambia solo una parte. P
 
 ```
 ── debug: sign · case 4512/10001 ────────────────
-POST /sign/fcb7280b…44da HTTP/1.1
+POST /sign/k1 HTTP/1.1
 Host: 127.0.0.1:3000
 X-API-Key: [hidden]
 Content-Type: application/json
@@ -89,10 +89,13 @@ Cada `cases/NNNN.json` contiene, por paso, el status, el resultado (`completed` 
   "variant": {
     "step_id": "get_template",
     "selector": "header.Accept-Language",
-    "variant_id": { "kind": "header", "option": 1 }
+    "variant_id": { "kind": "header", "option": 1 },
+    "mutator": 0
   }
 }
 ```
+
+`mutator` es la posición del mutador en `cases.mutators` del paso (desde 0). Con él, `replay` reconstruye el caso con ese mutador, y solo su `expect` lo juzga. Los registros anteriores no lo tienen y siguen funcionando.
 
 En `run.json`, `counters.cases_executed` incluye el caso base, los casos inconclusos y los casos aleatorios cuyo registro se descartó. Si detienes la corrida desde `debug`, el caso interrumpido cuenta si ya se intentó alguna operación. `counters.requests_sent` cuenta un intento por petición HTTP o `http_raw` y por lanzamiento CLI, incluidos los fallos de conexión o lanzamiento. Los rechazos previos al envío, los pasos omitidos y las sondas de disponibilidad quedan fuera.
 
@@ -100,7 +103,7 @@ En `run.json`, `counters.cases_executed` incluye el caso base, los casos inconcl
 
 **`Duration:`** mide la ejecución activa desde el inicio del arranque del target, o desde el inicio de la corrida si no se declara un target. Mientras corre aparece debajo de `Findings:` en segundos enteros y se actualiza con cada caso. Al final queda con un decimal, por ejemplo `Duration: 55.3s`.
 
-**Fase aleatoria en `run.json`.** Con `strategy: fuzz`, `"fuzz"` resume la fase aleatoria: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado, contando cada copia de un paso concurrente), `signatures`, `corpus`, `derived` y `unsaved_signatures` (firmas que no entraron porque el corpus estaba lleno). Un caso derivado guarda en su `regression_plan.fuzz` el generador `3` y sus valores (`case`). [Retroalimentación por firmas](experiment.md#exploration-enumeración-o-fuzzing).
+**Fase aleatoria en `run.json`.** Con `strategy: fuzz`, `"fuzz"` resume la fase aleatoria: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado, contando cada copia de un paso concurrente), `signatures`, `corpus`, `derived` y `unsaved_signatures` (firmas que no entraron porque el corpus estaba lleno). Un caso derivado guarda en su `regression_plan.fuzz` el generador `3` y sus valores (`case`, con `origins`: el mutador de cada cambio). Un caso sorteado de ahora guarda el generador `4`. [Retroalimentación por firmas](experiment.md#exploration-enumeración-o-fuzzing).
 
 **Motivos de parada** (`Stop reason`): `EnumerationComplete` (todo ejecutado), `MaxCasesReached` (se acabó `max_cases`), `DeadlineExpired` y `MaxExecsReached` (con `fuzz`: se acabó `duration_s` o `max_execs`; ninguno de los dos cuenta como error), `SetupCheckFailed` (falló una regla `setup` en el caso base), `BaselineIncomplete` (el caso base no obtuvo respuesta en algún paso) `ProcessExit` (el servicio arrancado con `target` se cayó; queda un hallazgo con `"kind": "process_exit"`, `exit_code` y `signal` en `run.json`) y `StoppedByUser` (se presionó `q` en `debug`; no cuenta como error y lo ya ejecutado se guarda) y `TargetRestartFailed` (con `restart: each_case`, el servicio no volvió a quedar listo antes de un caso; sale con código `2` y guarda los casos anteriores).
 

@@ -12,7 +12,7 @@ use crate::experiment::selectors::{
     self, Reference,
 };
 use crate::experiment::types::{
-    EnvarVariable, EnvarVariableRule, ProtocolKind, Binding, BindingValue, FieldSchema, ValueMode, MutatorDecl, Step,
+    EnvarVariable, EnvarVariableRule, ProtocolKind, Binding, BindingValue, ValueMode, MutatorDecl, Step,
 };
 
 use crate::experiment::resolve::*;
@@ -94,7 +94,8 @@ pub(crate) fn resolve_step(raw_step: &RawStep, protocol_kind: ProtocolKind, cont
     let outputs = resolve_outputs(raw_step)?;
     let oracles = resolve_oracles(raw_step, references, position)?;
 
-    let (mutators, corpora) = resolve_mutators_cli(raw_step, experiment_dir, &merged)?;
+    let (mut mutators, corpora) = resolve_mutators_cli(raw_step, experiment_dir, &merged)?;
+    crate::experiment::resolve::resolve_expect_references(&raw_step.id, &mut mutators, references, position)?;
 
     Ok(Step {
         id: raw_step.id.clone(),
@@ -148,10 +149,10 @@ pub(crate) fn resolve_mutators_cli(
                 mutators.push(Some(resolve_envfile(raw_step, raw, experiment_dir).map_err(&invalid)?));
             }
             "json" => {
-                mutators.push(Some(resolve_cli_json(raw_step, raw, experiment_dir).map_err(&invalid)?));
+                mutators.push(Some(crate::adapters::files::resolve::resolve_file_json(raw_step, raw, experiment_dir).map_err(&invalid)?));
             }
             "body" => {
-                mutators.push(Some(resolve_cli_body(raw_step, raw, experiment_dir).map_err(&invalid)?));
+                mutators.push(Some(crate::adapters::files::resolve::resolve_file_body(raw_step, raw, experiment_dir).map_err(&invalid)?));
             }
             "envar" if matches!(
                 raw.variables,
@@ -180,7 +181,6 @@ pub(crate) fn resolve_mutators_cli(
             }
         }
     }
-    check_one_expect_per_field(mutators.iter().flatten()).map_err(&invalid)?;
     let mut claimed = HashSet::new();
     for mutator in mutators.iter().flatten() {
         if let MutatorDecl::Envar { variables, .. } = mutator {
@@ -232,99 +232,11 @@ pub(crate) fn resolve_mutators_cli(
     Ok((mutators.into_iter().flatten().collect(), Vec::new()))
 }
 
-pub(crate) fn workdir_source(raw_step: &RawStep, mutator: &str, file: &str) -> Result<String, String> {
-    raw_step
-        .workdir
-        .iter()
-        .flat_map(|workdir| &workdir.copy)
-        .find_map(|entry| match entry {
-            crate::config::RawCopy::Same(path) if path == file => Some(path.clone()),
-            crate::config::RawCopy::Renamed { from, to } if to == file => Some(from.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| format!("{mutator} '{file}' must be a destination of workdir.copy"))
-}
-
-pub(crate) fn resolve_cli_json(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
-    use sha2::Digest;
-    let file = raw.file.clone().ok_or("use: json in a cli step requires 'file'")?;
-    let source = workdir_source(raw_step, "json file", &file)?;
-    let bytes = std::fs::read(experiment_dir.join(&source)).map_err(|error| format!("json file source '{source}': {error}"))?;
-    let base: Value = serde_json::from_slice(&bytes).map_err(|error| format!("json file source '{source}' is not JSON: {error}"))?;
-    let fields = raw.fields.clone().unwrap_or_default();
-    if let Some(missing) = fields.iter().find(|field| crate::formats::json::get_path(&base, field).is_none()) {
-        return Err(format!("field '{missing}' is not in {source} (fields use dotted paths; numbers index arrays)"));
-    }
-    if raw.path.is_some() && (raw.mode.is_some() || raw.length.is_some()) {
-        return Err("path takes no mode or length: each line of the file is a value".into());
-    }
-    let lines = match raw.path.as_deref() {
-        None => None,
-        Some("") => return Err("path must not be empty".into()),
-        Some(path) => {
-            let (lines, sha256) = crate::mutation::text::load_value_lines(&experiment_dir.join(path), true)
-                .map_err(|error| format!("path '{path}': {error}"))?;
-            Some(crate::experiment::types::ValueLines { path: path.to_owned(), sha256, lines })
-        }
-    };
-    if raw.length.is_some() && !raw.mode.as_deref().is_some_and(crate::config::modes::is_generator) {
-        return Err(format!("length requires mode: {}", crate::config::modes::generator_list()));
-    }
-    let default = if lines.is_some() { "file" } else { "edge_cases" };
-    let mode = value_mode(raw, ModeSite::File, default)?;
-    if let Some(field) = raw.flips.and_then(|_| fields.iter().find(|field| !crate::formats::json::get_path(&base, field).is_some_and(Value::is_string))) {
-        return Err(format!("flips changes characters of a text value; field '{field}' of {source} is not a string"));
-    }
-    let field_schemas = fields
-        .iter()
-        .filter_map(|field| {
-            let kind = match crate::formats::json::get_path(&base, field)? {
-                Value::Null => "null",
-                Value::Bool(_) => "boolean",
-                Value::Number(number) if number.is_f64() => "number",
-                Value::Number(_) => "integer",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            };
-            Some((field.clone(), FieldSchema { schema: serde_json::json!({ "type": kind }), required: true }))
-        })
-        .collect();
-    Ok(MutatorDecl::Json {
-        fields: Some(fields),
-        mode,
-        values: raw.values.clone().unwrap_or_default(),
-        field_schemas,
-        lines,
-        file: Some(crate::experiment::types::JsonFile {
-            file,
-            base,
-            sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
-        }),
-        expect: resolve_mutator_expect(raw_step, raw)?,
-    })
-}
-
-pub(crate) fn resolve_cli_body(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
-    let file = raw.file.clone().ok_or("use: body in a cli step requires 'file'")?;
-    let source = workdir_source(raw_step, "body file", &file)?;
-    let bytes = std::fs::read(experiment_dir.join(&source)).map_err(|error| format!("body file source '{source}': {error}"))?;
-    let base = String::from_utf8(bytes).map_err(|_| format!("body file source '{source}' is not UTF-8 text"))?;
-    let alphabet = body_alphabet(raw)?;
-    Ok(MutatorDecl::Body {
-        alphabet,
-        plan: body_plan(raw),
-        byte_sizes: byte_sizes(raw),
-        file: Some(crate::experiment::types::BodyFile { file, base }),
-        expect: resolve_mutator_expect(raw_step, raw)?,
-    })
-}
-
 pub(crate) fn resolve_envfile(raw_step: &RawStep, raw: &crate::config::RawMutator, experiment_dir: &Path) -> Result<MutatorDecl, String> {
     use crate::adapters::cli::envbreak;
     use sha2::{Digest, Sha256};
     let file = raw.file.clone().ok_or("use: envfile requires 'file'")?;
-    let source = workdir_source(raw_step, "envfile", &file)?;
+    let source = crate::adapters::files::resolve::source_of(raw_step, "envfile", &file)?;
     let base = std::fs::read(experiment_dir.join(&source)).map_err(|error| format!("envfile source '{source}': {error}"))?;
     if !envbreak::has_assignment(&base) {
         return Err(format!("envfile source '{source}' has no NAME=value line to break"));

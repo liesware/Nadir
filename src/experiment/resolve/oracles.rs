@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) const EXPECT_OPTIONS: &str =
-    "requires exactly one of equals, non-empty one_of, not_equals, matches, length_equals, contains, each, count, exists: true, or absent: true";
+    "requires exactly one of equals, non-empty one_of, not_equals, matches, length_equals, contains, not_contains, each, count, exists: true, or absent: true";
 
 pub(crate) fn resolve_expect(expect: &RawExpectBlock) -> Result<ExpectCondition, String> {
     let flag = |value: Option<bool>, condition: ExpectCondition| {
@@ -17,6 +17,7 @@ pub(crate) fn resolve_expect(expect: &RawExpectBlock) -> Result<ExpectCondition,
         expect.matches.as_deref().map(|source| Pattern::new(source).map(ExpectCondition::Matches)),
         expect.length_equals.as_ref().map(|value| expected_length(value).map(ExpectCondition::LengthEquals)),
         expect.contains.as_ref().map(|value| expected_value(value).map(ExpectCondition::Contains)),
+        expect.not_contains.as_ref().map(|value| expected_value(value).map(ExpectCondition::NotContains)),
         expect.each.as_deref().map(|inner| match resolve_expect(inner)? {
             ExpectCondition::Each { .. } => Err("each cannot contain another each".to_owned()),
             condition => Ok(ExpectCondition::Each { condition: Box::new(condition), paired: Vec::new() }),
@@ -170,12 +171,8 @@ pub(crate) fn resolve_oracles(
         for (step_id, output_name) in expect.iter().flat_map(ExpectCondition::outputs) {
             validate_output(&raw_step.id, step_id, output_name, references, position, true)?;
         }
-        if let Some(ExpectCondition::Each { condition, paired }) = expect.as_mut() {
-            *paired = condition
-                .outputs()
-                .filter(|(step_id, output_name)| references.projects_list(step_id, output_name))
-                .map(|(step_id, output_name)| (step_id.to_owned(), output_name.to_owned()))
-                .collect();
+        if let Some(condition) = expect.as_mut() {
+            pair_each(condition, references);
         }
         let record_reference = raw_oracle.record_reference.as_deref()
             .map(|source| local_observation_selector(raw_step, source)
@@ -195,4 +192,14 @@ pub(crate) fn resolve_oracles(
     }
 
     Ok(oracles)
+}
+
+pub(crate) fn pair_each(expect: &mut ExpectCondition, references: &StepReferences<'_>) {
+    if let ExpectCondition::Each { condition, paired } = expect {
+        *paired = condition
+            .outputs()
+            .filter(|(step_id, output_name)| references.projects_list(step_id, output_name))
+            .map(|(step_id, output_name)| (step_id.to_owned(), output_name.to_owned()))
+            .collect();
+    }
 }

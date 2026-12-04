@@ -180,7 +180,6 @@ pub(crate) fn resolve_mutators(
         };
         result.push(decl);
     }
-    check_one_expect_per_field(&result).map_err(invalid)?;
     Ok((result, corpora))
 }
 
@@ -573,7 +572,7 @@ pub(crate) fn resolve_examples(
 }
 
 pub(crate) fn resolve_step(raw_step: &RawStep, protocol_kind: ProtocolKind, context: &StepContext<'_>) -> Result<Step, ResolutionError> {
-    let StepContext { protocols, contracts, references, position, experiment_dir } = *context;
+    let StepContext { protocols, contracts, references, position, experiment_dir, .. } = *context;
     let definition = protocol_kind.definition();
     let invalid = |detail| ResolutionError::UnsupportedConstruct {
         step_id: raw_step.id.clone(),
@@ -641,7 +640,8 @@ pub(crate) fn resolve_step(raw_step: &RawStep, protocol_kind: ProtocolKind, cont
         let oracles = resolve_oracles(raw_step, references, position)?;
 
         let path_methods = contract.map(|contract| contract.path_methods(&operation.path_template)).unwrap_or_default();
-        let (mutators, corpora) = resolve_mutators(raw_step, operation, format, &path_methods, experiment_dir)?;
+        let (mut mutators, corpora) = resolve_mutators(raw_step, operation, format, &path_methods, experiment_dir)?;
+        crate::experiment::resolve::resolve_expect_references(&raw_step.id, &mut mutators, references, position)?;
 
         let mut declared_statuses: Vec<u16> = operation.responses.keys().copied().collect();
         declared_statuses.sort_unstable();

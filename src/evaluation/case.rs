@@ -60,6 +60,7 @@ pub enum ExecutedPlan {
     Fuzz {
         step_id: String,
         replacements: Vec<(String, ReplacementValue)>,
+        origins: Vec<Option<usize>>,
         seed: u64,
         iteration: u64,
         generator: u32,
@@ -183,9 +184,8 @@ impl EvaluatedCase {
                 {
                     return Vec::new();
                 }
-                let http = step.and_then(crate::experiment::types::Step::http);
-                let operation_id = http.map_or("", |http| http.operation_key.as_str());
-                let declared_statuses = http.map_or(&[][..], |http| http.declared_statuses.as_slice());
+                let operation_id = step.and_then(crate::experiment::types::Step::operation_key).unwrap_or_default();
+                let declared_statuses = step.map_or(&[][..], crate::experiment::types::Step::declared_statuses);
                 let context = OracleContext {
                     current_step: result,
                     previous_steps: &execution.step_results[..index],
@@ -197,13 +197,14 @@ impl EvaluatedCase {
                 };
                 let malformed = matches!(&plan, ExecutedPlan::Malform { step_id, .. } if step_id == &result.step_id);
                 let cli = step.is_some_and(|step| step.protocol.definition().runs_processes);
+                let responds = step.is_some_and(|step| step.protocol.definition().observes == crate::adapters::registry::Observes::Response);
                 let edited = matches!(
                     &plan,
                     ExecutedPlan::Fuzz { step_id, json_example: Some(crate::experiment::types::JsonExample::Edits { .. }), .. }
                         | ExecutedPlan::BodyCase { step_id, .. }
                         if step_id == &result.step_id
                 );
-                let body_broken = edited && !cli;
+                let body_broken = edited && responds;
                 let super::expectations::CaseExpectations { file_changed, expectations } = match step {
                     Some(step) => super::expectations::case_expectations(step, &plan),
                     None => super::expectations::CaseExpectations { file_changed: false, expectations: Vec::new() },
@@ -361,7 +362,7 @@ impl EvaluatedCase {
                     ..
                 } = &plan
                 {
-                    if step_id == &result.step_id && variant.expects_rejection() && !cli {
+                    if step_id == &result.step_id && variant.expects_rejection() && responds {
                         let oracle = OracleDecl {
                             id: SCHEMA_REJECTION_RULE.into(),
                             oracle_type: OracleType::Assert,

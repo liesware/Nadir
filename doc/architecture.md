@@ -9,6 +9,8 @@ src/
 ├── adapters/http/  contrato OpenAPI, resolución de pasos HTTP, oráculos openapi, construcción de peticiones, transporte HTTP
 ├── adapters/http_raw/ peticiones byte a byte por socket TCP, catálogo `malform`, lector de respuestas tolerante
 ├── adapters/cli/   resolución y validación de pasos CLI, lanzamiento de procesos, comprobaciones de proceso
+├── adapters/file/  pasos `file`: escriben archivos en el workdir del target durante el caso
+├── adapters/files/ mutación de archivos compartida por `cli` y `file` (`json` y `body` con `file`)
 ├── formats/        PayloadFormat: único punto de entrada para codificar y decodificar cuerpos
 ├── execution/      WorkflowRunner: ejecuta los pasos, resuelve referencias, extrae outputs
 ├── mutation/       VariantGenerator: catálogos edge_cases / unconstrained / schema / http (cabeceras y ruta); fuzz.rs: casos aleatorios por semilla
@@ -56,7 +58,7 @@ La intención del código se expresa en los nombres y los tipos. Las pruebas mue
 
 Ningún módulo fuera de `src/adapters/` compara nombres de protocolo ni hace `match` sobre `ProtocolKind`, `StepObservation` o `StepTarget`. Validación, resolución común, evaluación, firmas, registros y replay leen propiedades con nombre de la definición del protocolo (`runs_processes`, `uses_openapi`, `tolerates_cut_responses`, `concurrent`…) o métodos de la observación (`status`, `response_label`, `incomplete_label`, `error_payload`).
 
-`tests/architecture.rs` hace cumplir esta frontera: falla si el código de producción fuera de `src/adapters/`, `observation/mod.rs` y `experiment/types.rs` nombra un protocolo o hace `match` sobre esas variantes. Los módulos de prueba quedan fuera de la comprobación.
+`tests/architecture.rs` hace cumplir esta frontera: falla si el código de producción fuera de `src/adapters/`, `observation/mod.rs` y `experiment/types.rs` nombra un protocolo, hace `match` sobre esas variantes o lee el destino propio de un protocolo (`step.http()`, `step.cli()`, `step.file()`). Para eso `Step` ofrece métodos neutrales: `operation_key`, `declared_statuses`, `service`, `file_source`. Los módulos de prueba quedan fuera de la comprobación.
 
 **Protocolo.**
 1. Crear `src/adapters/<nombre>/` con:
@@ -79,7 +81,7 @@ Se eligió un conjunto cerrado de enums con un solo lugar de despacho, en vez de
 Un caso guardado no copia los valores que envió: guarda cómo reconstruirlos. Por eso estas cosas no pueden cambiar sin romper los casos ya guardados:
 
 - **Casos aleatorios.** Se reconstruyen a partir de la configuración, el contrato, los insumos de mutación, la semilla, la iteración y las opciones del generador guardado. El generador de números es SplitMix64. La prueba `generated_values_stay_stable_for_replay` fija la secuencia de los valores generados.
-- **Reglas de generación:** cada caso aleatorio guarda la regla que lo creó (`generator`). Una regla nueva se agrega como versión nueva y las anteriores se conservan sin tocar (la `V1` se usa para los casos guardados antes de `V2`). Agregar una unidad nueva a la regla actual solo es válido si, sin ella, los sorteos no cambian (así se agregó `use: body`).
+- **Reglas de generación:** cada caso aleatorio guarda la regla que lo creó (`generator`). Una regla nueva se agrega como versión nueva y las anteriores se conservan sin tocar (la `V1` se usa para los casos guardados antes de `V2`, y la `V2` para los guardados antes de `V3`, número `4`, que deja fuera las listas exactas y guarda el mutador de cada cambio). Agregar una unidad nueva a la regla actual solo es válido si, sin ella, los sorteos no cambian (así se agregó `use: body`).
 - **Variantes enumeradas:** se identifican por nombre estable (`wrong_type_number`, `script_tag`, `line 7`, `PUT`), no por posición. Los casos enumerados de `body` (`flips 3 #2`, `size 2097152`) se guardan como `body_case`; los registros que dicen `body_flips`, de antes de existir `byte_sizes`, se siguen leyendo. Los nombres antiguos (`use: headers` por posición) se siguen resolviendo.
 - **Archivos de valores.** Una variante de `path` guarda la línea y una huella derivada del SHA-256 del archivo. Una variante de un campo en un archivo CLI también guarda el SHA-256 de ese archivo. Los casos aleatorios y los casos enumerados de `body` de versión 10 verifican `source_fingerprints`. [Contrato de replay](capabilities.md#6-registros-y-replay).
 - **Recorridos de `flips`:** un caso `flips N #R` toma sus posiciones de `Rng::for_case(semilla, (N << 16) | R)`, donde la semilla es el FNV-1a de 64 bits de `paso/selector` (`paso/VARIABLE` en `envar`, `paso/body` en `body`). Ni la clave ni la fórmula pueden cambiar. Un rango sin `each` solo sortea la cantidad cuando `min < max`, así que `flips: N` genera lo mismo que antes de existir los rangos.

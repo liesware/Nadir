@@ -58,6 +58,8 @@ pub struct RegressionVariant {
     identity: VariantIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutator: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -559,6 +561,7 @@ impl RegressionVariant {
             selector: descriptor.canonical_selector.clone(),
             identity: VariantIdentity::Stable { variant_id },
             file_sha256,
+            mutator: descriptor.mutator_index,
         }
     }
 
@@ -603,7 +606,9 @@ impl RegressionVariant {
         build_descriptors(experiment)
             .into_iter()
             .filter(|descriptor| {
-                descriptor.step_id == self.step_id && descriptor.canonical_selector == self.selector
+                descriptor.step_id == self.step_id
+                    && descriptor.canonical_selector == self.selector
+                    && self.mutator.is_none_or(|mutator| descriptor.mutator_index == Some(mutator))
             })
             .find_map(|descriptor| {
                 let id = match (&self.identity, artifact_version, descriptor.input_kind) {

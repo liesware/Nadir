@@ -154,6 +154,8 @@ pub struct RawStep {
     pub service: Option<RawService>,
     #[serde(default)]
     pub concurrent: Option<RawConcurrent>,
+    #[serde(default)]
+    pub write: Option<Vec<RawCopy>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +353,8 @@ pub struct RawMutatorAssert {
     pub length_equals: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_value")]
     pub contains: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub not_contains: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_value")]
     pub each: Option<Box<RawExpectBlock>>,
     #[serde(default, deserialize_with = "present_value")]
@@ -556,6 +560,8 @@ pub struct RawExpectBlock {
     pub length_equals: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_value")]
     pub contains: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub not_contains: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_value")]
     pub each: Option<Box<RawExpectBlock>>,
     #[serde(default, deserialize_with = "present_value")]

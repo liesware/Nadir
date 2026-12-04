@@ -246,6 +246,11 @@ pub(crate) struct TargetSession {
 }
 
 impl TargetSession {
+    pub(crate) fn workdir_path(&self) -> Option<std::path::PathBuf> {
+        let workdir = self.running.as_ref()?.workdir.as_ref()?;
+        Some(workdir.path().to_path_buf())
+    }
+
     pub(crate) fn start(prepared: PreparedTarget, secrets: Vec<String>, deadline: Deadline) -> Result<Self, LaunchError> {
         let running = prepared.start(secrets.clone(), deadline)?;
         Ok(Self { prepared, running: Some(running), secrets, has_run_a_case: false })

@@ -1520,7 +1520,7 @@ fn random_path_values_respect_max_path_chars() {
     let experiment = workspace.prepare(&service, 10, json!([{
         "id":"item", "protocol":"http", "operation_id":"getItem",
         "bind":{"path.id":"abc"},
-        "cases":{"mutators":[{"use":"http", "fields":["path.id"], "mode":"values", "values":["abcdef"]}]}
+        "cases":{"mutators":[{"use":"http", "fields":["path.id"], "mode":"alphanum", "length":{"reference":6,"max":20}, "values":["abcdef"]}]}
     }]), items_operation());
     let mut document = read_json(&experiment);
     document["experiment"]["adapters"]["http"]["max_path_chars"] = json!(8);
@@ -2349,8 +2349,9 @@ fn http_mutator_expectations_are_checked() {
     let header = |expect: Value| json!({"use": "http", "fields": ["header.X"], "values": ["a"], "expect": expect});
     let cases = [
         (json!([header(json!({"select": "process.exit_code", "equals": 1}))]), "incompatible with protocol 'http'"),
-        (json!([header(json!("refuses")), header(json!({"select": "response.status", "equals": 400}))]),
-            "http field 'header.X' has a different 'expect' in more than one mutator"),
+        (json!([header(json!({"select": "response.status", "equals": "${steps.later.outputs.status}"}))]),
+            "unknown step 'later'"),
+        (json!([{"use": "json", "fields": ["title"], "mode": "values"}]), "json mode: values needs a non-empty values list"),
         (json!([{"use": "headers", "fields": ["X"], "values": ["a"], "expect": "refuses"}]), "expect is an option of use: json, http and body"),
         (json!([{"use": "json", "keys": ["title"], "rename_to": ["t"], "expect": "refuses"}]), "use expect_status for key renames"),
     ];
@@ -2359,6 +2360,64 @@ fn http_mutator_expectations_are_checked() {
         assert!(output.contains(expected), "{expected}: {output}");
     }
     stderr(call("validate", &prepare(json!([header(json!("refuses")), header(json!("refuses"))])), None), 0);
+}
+
+#[test]
+fn each_mutator_expect_judges_only_the_cases_of_its_mutator() {
+    let workspace = Workspace::new();
+    let titles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = titles.clone();
+    let service = Service::start(move |request| {
+        let title = request.body.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
+        seen.lock().unwrap().push(title.clone());
+        let status = if title.starts_with("bad") { 400 } else { 200 };
+        Some(Reply::json(status, json!({"title": title})))
+    });
+    let prepare = |refused: &str| workspace.prepare(&service, 10, json!([{
+        "id": "create", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "base"},
+        "cases": {"mutators": [
+            {"use": "json", "fields": ["title"], "mode": "values", "values": ["ok-1", "ok-2"], "expect": {"select": "response.status", "equals": 200}},
+            {"use": "json", "fields": ["title"], "mode": "values", "values": [refused], "expect": "refuses"},
+            {"use": "json", "fields": ["title"], "mode": "edge_cases"}
+        ]}
+    }]), records_operations());
+    stderr(call("run", &prepare("bad-1"), None), 0);
+    let sent = titles.lock().unwrap().clone();
+    for title in ["base", "ok-1", "ok-2", "bad-1"] {
+        assert_eq!(sent.iter().filter(|seen| *seen == title).count(), 1, "{title}: {sent:?}");
+    }
+    assert!(sent.len() > 4, "the edge cases ran too, judged by no expect: {sent:?}");
+    let text = stderr(call("run", &prepare("ok-3"), None), 1);
+    assert!(text.contains("http:refuses"), "{text}");
+    assert!(!text.contains("http:expect"), "the 200 list and the edge cases still pass: {text}");
+}
+
+#[test]
+fn a_mutator_expect_compares_with_an_earlier_output() {
+    let workspace = Workspace::new();
+    let service = Service::start(move |request| {
+        let title = request.body.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
+        Some(Reply::json(200, json!({"title": title})))
+    });
+    let prepare = |expect: Value| workspace.prepare(&service, 5, json!([
+        {"id": "first", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "seed"},
+         "outputs": {"title": {"from": "response.body.title", "when_status": 200}}},
+        {"id": "second", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "base"},
+         "cases": {"mutators": [{"use": "json", "fields": ["title"], "mode": "values", "values": ["changed"], "expect": expect}]}}
+    ]), records_operations());
+    let reference = "${steps.first.outputs.title}";
+    stderr(call("run", &prepare(json!({"select": "response.body.title", "not_contains": reference})), None), 0);
+    stderr(call("run", &prepare(json!({"select": "response.body.title", "not_equals": reference})), None), 0);
+    let text = stderr(call("run", &prepare(json!({"select": "response.body.title", "equals": reference})), None), 1);
+    assert!(text.contains("http:expect"), "{text}");
+    let later = workspace.prepare(&service, 5, json!([
+        {"id": "first", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "seed"},
+         "cases": {"mutators": [{"use": "json", "fields": ["title"], "mode": "values", "values": ["changed"],
+                                 "expect": {"select": "response.body.title", "equals": "${steps.second.outputs.title}"}}]}},
+        {"id": "second", "protocol": "http", "operation_id": "createRecord", "body_example": {"title": "base"},
+         "outputs": {"title": {"from": "response.body.title", "when_status": 200}}}
+    ]), records_operations());
+    assert!(stderr(call("validate", &later, None), 2).contains("forward reference to later step 'second'"));
 }
 
 fn signing_operations() -> Value {
@@ -4110,14 +4169,17 @@ fn a_random_case_says_what_it_changed_in_the_crash_line_the_record_and_replay() 
 fn replay_verifies_body_and_fuzz_sources_before_launch() {
     for (mutator, exploration, max_cases, case_kind, legacy_version) in [
         (
-            json!({"use":"body","file":"config.json","byte_sizes":[3],"expect":"refuses"}),
+            json!([{"use":"body","file":"config.json","byte_sizes":[3],"expect":"refuses"}]),
             json!({"strategy":"enumerate"}),
             2,
             "body_case",
             9,
         ),
         (
-            json!({"use":"json","file":"config.json","fields":["token"],"path":"values.txt","expect":"refuses"}),
+            json!([
+                {"use":"json","file":"config.json","fields":["token"],"path":"values.txt","expect":"refuses"},
+                {"use":"json","file":"config.json","fields":["token"],"mode":"alpha","length":{"reference":7,"max":20},"expect":"refuses"}
+            ]),
             json!({"strategy":"fuzz","duration_s":10,"max_execs":2,"seed":3}),
             1,
             "fuzz",
@@ -4160,7 +4222,7 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), Ready).serve_forever()
                 "id":"app","protocol":"cli",
                 "command":["/bin/sh","-c","touch \"$1\"","sh",step_marker],
                 "workdir":{"copy":[{"from":"base.json","to":"config.json"}]},
-                "cases":{"mutators":[mutator]}
+                "cases":{"mutators":mutator}
             }]
         }}));
         stderr(call("run", &experiment, None), 1);
@@ -4603,7 +4665,7 @@ fn file_expectations_are_checked() {
         (json!([json_with(json!({"select": "process.stdout_json.ok"}))]), "requires exactly one of equals"),
         (json!([json_with(json!({"select": "response.status", "equals": 1}))]), "incompatible with protocol 'cli'"),
         (json!([json_with(json!({"select": "process.exit_code", "equals": 1, "kind": "loud"}))]), "expect kind 'loud' is unknown"),
-        (json!([json_with(json!("refuses")), json_with(json!({"select": "process.exit_code", "equals": 1}))]), "field 'a' of c.json has a different 'expect' in more than one mutator"),
+        (json!([{"use": "json", "file": "c.json", "fields": ["a"], "mode": "values"}]), "json mode: values needs a non-empty values list"),
         (json!([{"use": "envar", "variables": ["V"], "mode": "absent", "expect": "refuses"}]), "expect is an option of use: json, http and body in http steps, and of use: json and body in cli steps"),
     ];
     for (mutators, expected) in cases {
@@ -4763,8 +4825,8 @@ fn request_outputs_and_expected_references_are_validated_before_execution() {
     assert_static_rejection(&workspace, &invalid, &["step 'preview'", "worker"]);
     let mut invalid = document.clone();
     invalid["experiment"]["steps"][0]["cases"] = json!({"mutators":[{"use":"json", "fields":["token"], "values":["y"],
-        "expect":{"select":"response.status", "equals":"${steps.preview.outputs.token}"}}]});
-    assert_static_rejection(&workspace, &invalid, &["only an oracle's expect supports"]);
+        "expect":{"select":"response.status", "equals":"${steps.worker.outputs.token}"}}]});
+    assert_static_rejection(&workspace, &invalid, &["step 'preview'", "forward reference to later step 'worker'"]);
 
     let mut valid = document.clone();
     valid["experiment"]["steps"][0]["outputs"]["sent"] = json!({"from":"request.body.token"});
@@ -5714,4 +5776,101 @@ fn a_campaign_that_is_almost_always_refused_says_so_unless_the_refusals_were_dec
         let text = stderr(call("run", &experiment, None), exit);
         assert_eq!(text.contains("warning: step 'fpe' accepted 0% of random cases"), warned, "{status}/{oracle_status}: {text}");
     }
+}
+
+fn file_step_experiment(workspace: &Workspace, swap: Value, restart: &str) -> PathBuf {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    fs::write(workspace.0.join("server.py"), r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Config(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        body = b"" if self.path == "/health" else open("config.json", "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Config).serve_forever()
+"#).unwrap();
+    fs::write(workspace.0.join("old.json"), r#"{"mode": "old"}"#).unwrap();
+    fs::write(workspace.0.join("new.json"), r#"{"mode": "new"}"#).unwrap();
+    workspace.write("openapi.json", &json!({"openapi": "3.1.0", "paths": {"/config": {"get": {
+        "operationId": "getConfig", "responses": {"200": {"description": "OK"}}
+    }}}}));
+    let read = |id: &str, mode: &str| json!({"id": id, "protocol": "http", "operation_id": "getConfig",
+        "oracles": [{"id": mode, "use": "assert", "select": "response.body.mode", "expect": {"equals": mode}}]});
+    workspace.write("experiment.json", &json!({"version": 1, "experiment": {
+        "name": "file-step", "max_cases": 10,
+        "target": {
+            "command": ["python3", "-I", "server.py", "${target.port}"],
+            "ready": {"path": "/health"},
+            "workdir": {"copy": ["server.py", {"from": "old.json", "to": "config.json"}]},
+            "restart": restart
+        },
+        "protocols": {"http": {"base_url": format!("http://{address}"), "openapi": "openapi.json"}},
+        "steps": [read("before", "old"), swap, read("after", "new")]
+    }}))
+}
+
+#[test]
+fn a_file_step_rewrites_a_target_file_during_the_case_and_its_mutators_reach_later_steps() {
+    let workspace = Workspace::new();
+    let swap = json!({"id": "swap", "protocol": "file", "write": [{"from": "new.json", "to": "config.json"}],
+        "cases": {"mutators": [{"use": "json", "file": "config.json", "fields": ["mode"], "mode": "values", "values": ["tampered"]}]}});
+    let experiment = file_step_experiment(&workspace, swap, "each_case");
+    let text = stderr(call("run", &experiment, None), 1);
+    assert!(text.contains("step after, rule new: fail; expected \"new\", observed \"tampered\""), "{text}");
+    assert!(text.contains("config.json:mode = \"tampered\"   (was: \"new\")"), "{text}");
+    assert!(!text.contains("rule old: fail"), "every case starts from the copied file: {text}");
+    let crash = fs::read_dir(workspace.0.join("artifacts/crashes")).unwrap().next().unwrap().unwrap().path();
+    let replayed = stderr(call("replay", &experiment, Some(&crash)), 1);
+    assert!(replayed.contains("observed \"tampered\""), "{replayed}");
+}
+
+#[test]
+fn a_file_step_is_validated_before_anything_runs() {
+    let workspace = Workspace::new();
+    let write = json!([{"from": "new.json", "to": "config.json"}]);
+    let swap = |extra: Value| {
+        let mut step = json!({"id": "swap", "protocol": "file", "write": write});
+        for (key, value) in extra.as_object().unwrap() {
+            step[key] = value.clone();
+        }
+        step
+    };
+    for (step, restart, expected) in [
+        (swap(json!({})), "each_run", "it needs target.workdir and restart: each_case"),
+        (swap(json!({"bind": {"body.x": 1}})), "each_case", "'bind' does not apply to a file step"),
+        (swap(json!({"oracles": [{"id": "x", "use": "assert", "select": "response.status", "expect": {"equals": 200}}]})), "each_case", "'oracles' does not apply to a file step"),
+        (swap(json!({"write": []})), "each_case", "a file step requires write"),
+        (swap(json!({"write": [{"from": "new.json", "to": "../escape.json"}]})), "each_case", "write: '../escape.json' must be a relative path"),
+        (swap(json!({"cases": {"mutators": [{"use": "json", "file": "other.json", "fields": ["mode"], "mode": "values", "values": ["x"]}]}})), "each_case", "'other.json' must be a destination of write"),
+        (swap(json!({"cases": {"mutators": [{"use": "http", "fields": ["header.X"], "values": ["x"]}]}})), "each_case", "use: http"),
+    ] {
+        let experiment = file_step_experiment(&workspace, step, restart);
+        let output = stderr(call("validate", &experiment, None), 2);
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+}
+
+#[test]
+fn random_edits_of_a_file_step_are_not_judged_as_an_http_body() {
+    let workspace = Workspace::new();
+    let swap = json!({"id": "swap", "protocol": "file", "write": [{"from": "new.json", "to": "config.json"}],
+        "cases": {"mutators": [{"use": "body", "file": "config.json", "mode": "alphanum", "edits": {"max": 2}}]}});
+    let experiment = file_step_experiment(&workspace, swap, "each_case");
+    let mut document = read_json(&experiment);
+    document["experiment"]["steps"][2]["oracles"] = json!([]);
+    document["experiment"]["exploration"] = json!({"strategy": "fuzz", "duration_s": 10, "max_execs": 6, "seed": 5});
+    fs::write(&experiment, document.to_string()).unwrap();
+    let text = stderr(call("run", &experiment, None), 0);
+    assert!(!text.contains("did not complete"), "{text}");
+    assert!(text.contains("swap: wrote 1 file ×6"), "{text}");
 }

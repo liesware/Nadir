@@ -11,7 +11,7 @@ cases:
   mutators:
     - use: json
       fields: [title, metadata.source]   # campos del body; los anidados con puntos
-      mode: schema                       # edge_cases (por defecto) | unconstrained | schema | alpha | alphanum | num | raw | hex | base64url
+      mode: schema                       # edge_cases (por defecto) | unconstrained | schema | values | alpha | alphanum | num | raw | hex | base64url
       values: ["../../etc/passwd", 0, {"a": [1]}]   # opcional: tus propios valores, de cualquier tipo
 ```
 
@@ -67,7 +67,9 @@ Ningún modo comprueba antes de enviar si el valor cumple el esquema: los valore
 
 Una política de longitud se aplica a un solo campo. `length: {reference: 64, max: 256}` genera longitudes entre 0 y 63 o entre 65 y 256. Sin `reference`, Nadir usa `minLength` y `maxLength` si el esquema declara ambos. El máximo de generación es 256 por defecto y se puede configurar hasta 4096. `alpha` y `raw` requieren una referencia o un rango del esquema. Las longitudes cuentan caracteres, no bytes: con `raw`, 64 caracteres pueden ocupar hasta 256 bytes en UTF-8. Los valores siempre son texto Unicode válido, porque viajan dentro de una cadena JSON. Para probar bytes UTF-8 inválidos o JSON mal formado, usa las pruebas de sintaxis. `alphanum` sin bloque `length` conserva la distribución de `alphanumeric`.
 
-**`values`** añade tus propios valores después del catálogo del modo, en el orden en que los escribes. Pueden ser texto, números, `null`, listas u objetos. En el caso guardado se identifican por su posición (`{"kind": "custom", "option": 0}`).
+**`values`** añade tus propios valores después del catálogo del modo, en el orden en que los escribes. Pueden ser texto, números, `null`, listas u objetos. En el caso guardado se identifican por su posición (`{"kind": "custom", "option": 0}`). Con **`mode: values`** se envía solo tu lista, sin catálogo, y la lista no puede estar vacía.
+
+**Las listas son exactas.** Un mutador que solo trae una lista (`mode: values` o `path`) da exactamente esos casos: la fase aleatoria de `strategy: fuzz` no lo sortea ni edita sus valores. Así, una lista de valores válidos con `expect: {select: response.status, equals: 200}` nunca recibe un valor inventado. Los demás mutadores del mismo campo sí entran en la fase aleatoria.
 
 **Casos de `mode: schema`.** Se generan según lo que declare el esquema del campo:
 
@@ -243,16 +245,17 @@ oracles:
   - `ServerError` si responde 5xx;
   - `Assertion` con cualquier otro status (un 200 aceptó lo alterado);
   - `Unresponsive` si no responde antes del timeout o cierra la conexión.
-- **`expect` con `select`** agrega la regla `http:expect`: una aserción como las de `oracles`, sobre la respuesta de este paso (`response.status`, `response.header.*`, `response.body.*`, `response.text`), con las mismas condiciones (`equals`, `one_of`, `not_equals`, `matches`, `length_equals`, `contains`, `exists`, `absent`; sin referencias a otros pasos) y `when` opcional. Con `kind: security`, un fallo es `Security`; si no, `Assertion`.
+- **`expect` con `select`** agrega la regla `http:expect`: una aserción como las de `oracles`, sobre la respuesta de este paso (`response.status`, `response.header.*`, `response.body.*`, `response.text`), con las mismas condiciones (`equals`, `one_of`, `not_equals`, `matches`, `length_equals`, `contains`, `not_contains`, `exists`, `absent`) y `when` opcional. Como en los oráculos, el valor esperado puede ser la salida de un paso anterior o del mismo paso (`equals: "${steps.split.outputs.sent}"`, ver [comparar con otro paso](oracles.md#comparar-con-otro-paso)). Con `kind: security`, un fallo es `Security`; si no, `Assertion`.
 - **Qué casos juzga cada uno:**
 
 | Mutador | Juzga |
 |---|---|
-| `json` | Los casos que cambian uno de sus `fields` |
-| `http` | Los casos que cambian uno de sus `fields` (`header.*`, `path.*`, `method`) |
+| `json` | Los casos que generó este mutador sobre sus `fields`: su catálogo, sus `values`, sus líneas o su generador |
+| `http` | Lo mismo, sobre sus `fields` (`header.*`, `path.*`, `method`) |
 | `body` | Todos sus casos: los tamaños de `byte_sizes`, el recorrido de `flips` con `each` y las ediciones aleatorias. `body:handled` se sigue sumando |
 
-- **Un campo admite un solo `expect`.** El mismo puede repetirse en varios mutadores del campo (con un ancla YAML, `expect: &refused {…}` y luego `expect: *refused`), y juzga cada caso una vez. Dos distintos dan error al validar. Si un caso aleatorio cambia campos de varios mutadores, lo juzgan todos sus `expect`.
+- **Cada mutador tiene su `expect`.** Varios mutadores pueden apuntar al mismo campo con `expect` distintos, o uno con `expect` y otro sin él. Por ejemplo, una lista válida con `equals: 200`, una inválida con `refuses` y el catálogo `edge_cases` sin `expect`, que se juzga con tus oráculos. Cada caso guarda de qué mutador salió (`variant.mutator` en el registro), y solo ese `expect` lo juzga. Si un caso aleatorio cambia campos de varios mutadores, lo juzgan los `expect` de esos mutadores.
+- **Registros anteriores:** un caso guardado sin `variant.mutator`, o uno aleatorio de un generador anterior al `4`, se juzga como antes, con el `expect` de cualquier mutador del campo. Esa era la regla cuando se admitía un solo `expect` por campo.
 - **Un `body` por paso.** Puedes combinar `byte_sizes` con `flips` o `edits` en una sola declaración. Su `expect` juzga todos los casos del mutador. Para pedir 400 en `byte_sizes: [0, 2097152]` y 413 en `[2097153]`, usa dos pasos sobre la misma operación. Dos declaraciones `use: body` en un mismo paso dan error al validar.
 - **En el crash:** `http:expect · verify · method = "PUT"   (was: "POST") · HTTP 500`, y `replay` lo repite con la misma regla.
 - **No aplica** a los renombres de claves, que ya tienen `expect_status`, ni a [`examples`](#examples-casos-concretos-con-status-esperado). En los pasos `cli`, `expect` funciona igual sobre el proceso, con las reglas `file:refuses` y `file:expect` (ver [cli.md](cli.md#expect-lo-que-debe-pasar-con-un-archivo-alterado)).

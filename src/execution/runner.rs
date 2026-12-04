@@ -19,6 +19,7 @@ use crate::observation::StepObservation;
 struct CaseContext<'a> {
     case_id: String,
     runtime: &'a RuntimeInputs,
+    target_dir: Option<std::path::PathBuf>,
 }
 
 struct RuntimeInputs {
@@ -358,7 +359,7 @@ impl WorkflowRunner {
             .steps
             .iter()
             .filter(|step| step.protocol.definition().uses_openapi)
-            .filter_map(|step| step.http().map(|http| http.operation_key.as_str()))
+            .filter_map(crate::experiment::types::Step::operation_key)
             .collect::<std::collections::HashSet<_>>()
             .len()
     }
@@ -480,10 +481,6 @@ impl WorkflowRunner {
         json_example: Option<&JsonExample>,
         breakage: Option<crate::adapters::Breakage<'_>>,
     ) -> Result<CaseResult, RunError> {
-        let ctx = CaseContext {
-            case_id: Uuid::new_v4().to_string(),
-            runtime: &self.runtime,
-        };
         if let Some(target) = self.target.as_mut() {
             let (exit, restarted) = target.before_case(self.deadline);
             if let (Some(exit), Some(location)) = (exit, &self.last_case) {
@@ -494,6 +491,11 @@ impl WorkflowRunner {
                 return Err(RunError::TargetRestart);
             }
         }
+        let ctx = CaseContext {
+            case_id: Uuid::new_v4().to_string(),
+            runtime: &self.runtime,
+            target_dir: self.target.as_ref().and_then(crate::target::launch::TargetSession::workdir_path),
+        };
         let experiment = Arc::clone(&self.experiment);
         let changes = CaseChanges { variant_step: step_id, replacements, json_example, breakage };
         let mut requests_sent = 0u32;
@@ -758,6 +760,7 @@ fn execute_together<'s>(
                 replacements: changes.replacements,
                 json_example: changes.json_example,
                 inspection: None,
+                target_dir: None,
                 breakage: changes.breakage,
             })
         })
@@ -851,6 +854,7 @@ fn execute_step(
         json_example: changes.json_example,
         inspection,
         breakage: changes.breakage,
+        target_dir: ctx.target_dir.as_deref(),
     })?;
     Ok((execution, inputs.sensitive_response))
 }
@@ -1329,6 +1333,7 @@ mod tests {
         let context = CaseContext {
             case_id: "test".into(),
             runtime: &runtime,
+            target_dir: None,
         };
         assert_eq!(requests.get(), 1);
         assert_eq!(

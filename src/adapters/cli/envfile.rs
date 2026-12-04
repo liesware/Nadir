@@ -55,14 +55,14 @@ mod tests {
 
     #[test]
     fn reads_assignments_quotes_comments_and_export() {
-        let text = "# comment\r\nVECTIS_MODE=dev\r\n\n  export VECTIS_A = spaced value \nVECTIS_B=\"keep  # this ${X}\"  \nVECTIS_C='single'\nVECTIS_D=\nVECTIS_E=a=b#c";
+        let text = "# comment\r\nAPP_MODE=dev\r\n\n  export APP_A = spaced value \nAPP_B=\"keep  # this ${X}\"  \nAPP_C='single'\nAPP_D=\nAPP_E=a=b#c";
         assert_eq!(parse(text).unwrap(), vec![
-            ("VECTIS_MODE".into(), "dev".into()),
-            ("VECTIS_A".into(), "spaced value".into()),
-            ("VECTIS_B".into(), "keep  # this ${X}".into()),
-            ("VECTIS_C".into(), "single".into()),
-            ("VECTIS_D".into(), "".into()),
-            ("VECTIS_E".into(), "a=b#c".into()),
+            ("APP_MODE".into(), "dev".into()),
+            ("APP_A".into(), "spaced value".into()),
+            ("APP_B".into(), "keep  # this ${X}".into()),
+            ("APP_C".into(), "single".into()),
+            ("APP_D".into(), "".into()),
+            ("APP_E".into(), "a=b#c".into()),
         ]);
     }
 

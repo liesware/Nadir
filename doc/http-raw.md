@@ -1,6 +1,6 @@
 # `http_raw` y `malform`: peticiones mal formadas
 
-`protocol: http` prueba la **lógica de tu API** con peticiones HTTP bien formadas. `protocol: http_raw` prueba **la capa HTTP** (el parser del servidor, por ejemplo hyper/axum) con peticiones **mal formadas**: un `Content-Length` falso, líneas que terminan solo en `\n`, cabeceras rotas, peticiones cortadas… Se declara como un paso más, aunque use el mismo endpoint, y en cada caso los pasos se ejecutan una vez y en orden:
+`protocol: http` prueba la **lógica de tu API** con peticiones HTTP bien formadas. `protocol: http_raw` prueba **la capa HTTP** (el parser del servidor, por ejemplo el de tu framework) con peticiones **mal formadas**: un `Content-Length` falso, líneas que terminan solo en `\n`, cabeceras rotas, peticiones cortadas… Se declara como un paso más, aunque use el mismo endpoint, y en cada caso los pasos se ejecutan una vez y en orden:
 
 ```yaml
 steps:
@@ -8,13 +8,13 @@ steps:
     protocol: http                     # capa de aplicación
     operation_path: "/sign/{kid}.post"
     # …
-  - id: axum
+  - id: raw-layer
     protocol: http_raw                 # capa HTTP, mismo endpoint
     operation_path: "/sign/{kid}.post"
     body_example: { message_hash: { alg: SHA-256, hex: "0c51…6167" } }
     bind:
-      path.kid: fcb7…44da
-      header.X-API-Key: "${env.NADIR_VECTIS_API_KEY}"
+      path.kid: k1
+      header.X-API-Key: "${env.NADIR_APP_API_KEY}"
     cases:
       mutators:
         - use: malform
@@ -55,7 +55,7 @@ El lector salta las respuestas provisionales `1xx`, acepta `\n\n` como fin de la
 | no responde ni cierra antes de `timeout_ms` | **hallazgo** `Unresponsive` |
 | se cae | **hallazgo** `process_exit` |
 
-En la pantalla, `print` muestra la petición base y `malform: catalog, 28 cases`. `debug` muestra los bytes exactos que se enviaron: una fila por cada `\r\n`, con un `\r` o `\n` suelto y los caracteres invisibles escapados. Un crash aparece como `wire:handled · axum · length_and_chunked · HTTP 500`.
+En la pantalla, `print` muestra la petición base y `malform: catalog, 28 cases`. `debug` muestra los bytes exactos que se enviaron: una fila por cada `\r\n`, con un `\r` o `\n` suelto y los caracteres invisibles escapados. Un crash aparece como `wire:handled · raw-layer · length_and_chunked · HTTP 500`.
 
 **`sizes`: apuntar al límite del servidor.** `huge_uri`, `huge_header` y `many_headers` usan por defecto tamaños muy por encima de cualquier límite: un destino de 64 KiB, una cabecera de 64 KiB y 10 000 cabeceras. Con `sizes` se ajustan, por ejemplo a un byte por encima del límite documentado del servidor, que es donde suelen estar los errores:
 

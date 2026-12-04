@@ -118,8 +118,7 @@ pub(crate) fn regression_record<'a>(
                                             .steps
                                             .iter()
                                             .find(|source| source.id == step.step_id)
-                                            .and_then(crate::experiment::types::Step::http)
-                                            .map_or(&[][..], |http| http.declared_statuses.as_slice());
+                                            .map_or(&[][..], crate::experiment::types::Step::declared_statuses);
                                         openapi_expectation(declared)
                                     }
                                     crate::experiment::types::OracleType::OpenApiSchema => {
@@ -268,6 +267,7 @@ fn expectation_text(expect: &ExpectCondition, resolution: Option<&Resolution<'_>
             None => format!("length of {expected}"),
         },
         ExpectCondition::Contains(expected) => format!("contains {}", value(expected)),
+        ExpectCondition::NotContains(expected) => format!("not contains {}", value(expected)),
         ExpectCondition::Each { condition, .. } => format!("each: {}", expectation_text(condition, None)),
         ExpectCondition::Count { condition, comparison } => format!("count of {}: {comparison}", expectation_text(condition, None)),
         ExpectCondition::Exists => "present".into(),

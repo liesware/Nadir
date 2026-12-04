@@ -1,4 +1,6 @@
 pub mod cli;
+pub(crate) mod file;
+pub(crate) mod files;
 pub mod http;
 pub mod http_raw;
 pub(crate) mod registry;
@@ -18,6 +20,7 @@ pub(crate) struct StepInput<'a> {
     pub json_example: Option<&'a JsonExample>,
     pub inspection: Option<Inspection<'a>>,
     pub breakage: Option<Breakage<'a>>,
+    pub target_dir: Option<&'a std::path::Path>,
 }
 
 #[derive(Clone, Copy)]

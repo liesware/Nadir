@@ -63,6 +63,7 @@ mod tests {
             step_id: "step".into(),
             replacements: vec![("body.text".into(), crate::experiment::types::ReplacementValue::JsonString(text.into()))],
             key_rename: None,
+            origins: Vec::new(),
         }
     }
 

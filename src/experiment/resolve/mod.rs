@@ -105,7 +105,7 @@ pub fn resolve_experiment(
         return Err(ResolutionError::TargetWithoutHttp);
     }
 
-    let steps = resolve_steps(&block.steps, &protocols, contracts, experiment_dir)?;
+    let steps = resolve_steps(&block.steps, &protocols, contracts, experiment_dir, target.as_ref())?;
     if matches!(exploration.strategy, ExplorationStrategy::Enumerate) {
         if let Some(step) = steps.iter().find(|step| !step.key_mutators.is_empty()) {
             return Err(ResolutionError::UnsupportedConstruct {
@@ -253,6 +253,7 @@ pub(crate) struct StepContext<'a> {
     pub(crate) references: &'a StepReferences<'a>,
     pub(crate) position: usize,
     pub(crate) experiment_dir: &'a Path,
+    pub(crate) target: Option<&'a crate::experiment::types::TargetConfig>,
 }
 
 fn resolve_steps(
@@ -260,6 +261,7 @@ fn resolve_steps(
     protocols: &ProtocolConfigs,
     contracts: &HashMap<String, ResolvedContract>,
     experiment_dir: &Path,
+    target: Option<&crate::experiment::types::TargetConfig>,
 ) -> Result<Vec<Step>, ResolutionError> {
     let mut resolved_steps = Vec::new();
     let references = StepReferences::new(raw_steps);
@@ -277,7 +279,7 @@ fn resolve_steps(
         }
         check_concurrent_protocol(raw_step).map_err(&invalid)?;
 
-        let context = StepContext { protocols, contracts, references: &references, position, experiment_dir };
+        let context = StepContext { protocols, contracts, references: &references, position, experiment_dir, target };
         resolved_steps.push(protocol_kind.resolve_step(raw_step, &context)?);
     }
 
@@ -329,6 +331,7 @@ mod tests {
             ExpectCondition::LengthEquals(Expected::Output { step_id: "encrypt".into(), output_name: "sent".into() })
         );
         assert_eq!(resolve(serde_json::json!({"contains": "tok_"})).unwrap(), ExpectCondition::Contains(Expected::Literal(serde_json::json!("tok_"))));
+        assert_eq!(resolve(serde_json::json!({"not_contains": "4111"})).unwrap(), ExpectCondition::NotContains(Expected::Literal(serde_json::json!("4111"))));
         let rejected = [
             (serde_json::json!({"matches": "(unclosed"}), "invalid regex"),
             (serde_json::json!({"matches": "${steps.encrypt.outputs.sent}"}), "not a value from another step"),
@@ -574,6 +577,7 @@ mod tests {
             workdir: None,
             service: None,
             concurrent: None,
+            write: None,
         });
 
         let raw = RawExperiment {
@@ -672,6 +676,7 @@ mod tests {
             workdir: None,
             service: None,
             concurrent: None,
+            write: None,
         });
 
         let raw = RawExperiment {

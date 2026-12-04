@@ -174,6 +174,13 @@ pub struct Step {
 pub enum StepTarget {
     Http(HttpTarget),
     Cli(CliTarget),
+    File(FileTarget),
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTarget {
+    pub writes: Vec<(String, String)>,
+    pub dir: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -194,15 +201,43 @@ impl Step {
     pub fn http(&self) -> Option<&HttpTarget> {
         match &self.target {
             StepTarget::Http(http) => Some(http),
-            StepTarget::Cli(_) => None,
+            StepTarget::Cli(_) | StepTarget::File(_) => None,
         }
     }
 
     pub fn cli(&self) -> Option<&CliTarget> {
         match &self.target {
             StepTarget::Cli(cli) => Some(cli),
-            StepTarget::Http(_) => None,
+            StepTarget::Http(_) | StepTarget::File(_) => None,
         }
+    }
+
+    pub fn file(&self) -> Option<&FileTarget> {
+        match &self.target {
+            StepTarget::File(file) => Some(file),
+            StepTarget::Http(_) | StepTarget::Cli(_) => None,
+        }
+    }
+
+    pub fn operation_key(&self) -> Option<&str> {
+        self.http().map(|http| http.operation_key.as_str())
+    }
+
+    pub fn declared_statuses(&self) -> &[u16] {
+        self.http().map_or(&[], |http| http.declared_statuses.as_slice())
+    }
+
+    pub fn service(&self) -> Option<&ServiceConfig> {
+        self.cli().and_then(|cli| cli.setup.service.as_ref())
+    }
+
+    pub fn file_source(&self, destination: &str) -> Option<&str> {
+        let entries = match &self.target {
+            StepTarget::Cli(cli) => cli.setup.workdir_copy.as_deref()?,
+            StepTarget::File(file) => file.writes.as_slice(),
+            StepTarget::Http(_) => return None,
+        };
+        entries.iter().find(|(_, to)| to == destination).map(|(from, _)| from.as_str())
     }
 
     pub fn env_config(&self) -> Option<&HashMap<String, String>> {
@@ -299,6 +334,7 @@ pub enum ProtocolKind {
     Http,
     HttpRaw,
     Cli,
+    File,
 }
 
 #[derive(Debug, Clone)]
@@ -639,7 +675,11 @@ pub enum OracleKind {
 impl ExpectCondition {
     pub fn expected(&self) -> &[Expected] {
         match self {
-            Self::Equals(expected) | Self::NotEquals(expected) | Self::LengthEquals(expected) | Self::Contains(expected) => {
+            Self::Equals(expected)
+            | Self::NotEquals(expected)
+            | Self::LengthEquals(expected)
+            | Self::Contains(expected)
+            | Self::NotContains(expected) => {
                 std::slice::from_ref(expected)
             }
             Self::OneOf(options) => options,
@@ -747,6 +787,7 @@ pub enum ExpectCondition {
     Matches(Pattern),
     LengthEquals(Expected),
     Contains(Expected),
+    NotContains(Expected),
     Each { condition: Box<ExpectCondition>, paired: Vec<(String, String)> },
     Count { condition: Box<ExpectCondition>, comparison: CountComparison },
     Exists,

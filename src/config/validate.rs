@@ -597,6 +597,7 @@ mod tests {
             workdir: None,
             service: None,
             concurrent: None,
+            write: None,
         }
     }
 
@@ -1118,6 +1119,7 @@ mod tests {
             workdir: None,
             service: None,
             concurrent: None,
+            write: None,
         }
     }
 }

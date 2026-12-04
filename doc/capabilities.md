@@ -9,8 +9,9 @@ Qué puede probar Nadir, de un vistazo: por protocolo, por mutador y por modo. C
 | [`http`](cases.md) | Una API HTTP descrita en OpenAPI, como un flujo de varios pasos | `json`, `http` (alias `headers`), `body`, `file`, `file_fuzz`, renombrar claves, `examples` | `schema:rejects-invalid`, `example:<id>`, `fuzz:key:<clave>`, `body:handled`, `http:refuses`, `http:expect` | `response.status`, `response.header.*`, `response.body.*` |
 | [`http_raw`](http-raw.md) | El mensaje HTTP en sí: bytes mal formados que el cliente normal no envía | `malform` | `wire:handled` | El status, o que cerró la conexión |
 | [`cli`](cli.md) | Un comando local, o un servicio que arranca y se sondea (`service`) | `envar`, `envfile`, `json` y `body` (con `file`) | `startup:refuses`, `startup:defaults`, `envfile:refuses`, `file:handled`, `file:refuses`, `file:expect` | `process.exit_code`, `stdout`, `stderr`, `timed_out`, `ready`, `stopped_code` |
+| [`file`](file.md) | Archivos que el target vuelve a leer mientras corre (recargas): los reemplaza en su `workdir` en medio del caso | `json` y `body` (con `file`), sin `expect` | — | Nada; el efecto lo juzgan los pasos siguientes |
 
-Común a los tres: [`print` y `debug`](output.md), [`hidden`](experiment.md#hidden-qué-se-oculta), [oráculos](oracles.md), crashes al momento en `artifacts/crashes/` y [`replay`](output.md#resultados-y-reproducción).
+Común a todos: [`print` y `debug`](output.md), [`hidden`](experiment.md#hidden-qué-se-oculta), [oráculos](oracles.md), crashes al momento en `artifacts/crashes/` y [`replay`](output.md#resultados-y-reproducción).
 
 ## 2. Mutadores por protocolo
 
@@ -24,7 +25,7 @@ Común a los tres: [`print` y `debug`](output.md), [`hidden`](experiment.md#hidd
 
 | Mutador | Qué cambia | Opciones | Tipo de caso | Lo juzga |
 |---|---|---|---|---|
-| [`json`](cases.md#mutators-catálogos-de-valores) | Valores de campos del cuerpo JSON, también dentro de listas (`items.1.x`, `items.*.x`) | `fields`, `mode`, `values`, `length` (un campo) o `flips`, `path`, `expect`; también sobre un campo con `bind` a la salida de otro paso | Enumerado (catálogos, `values`, `path`, recorrido de `flips` con `each`) y aleatorio (generadores; con `fuzz`, todos sus campos) | Tus oráculos; con `mode: schema`, también `schema:rejects-invalid`; con `expect`, `http:refuses` o `http:expect` en lugar de tus oráculos |
+| [`json`](cases.md#mutators-catálogos-de-valores) | Valores de campos del cuerpo JSON, también dentro de listas (`items.1.x`, `items.*.x`) | `fields`, `mode`, `values`, `length` (un campo) o `flips`, `path`, `expect`; también sobre un campo con `bind` a la salida de otro paso | Enumerado (catálogos, `values`, `path`, recorrido de `flips` con `each`) y aleatorio (generadores; con `fuzz`, todos sus campos salvo las listas exactas) | Tus oráculos; con `mode: schema`, también `schema:rejects-invalid`; con `expect`, `http:refuses` o `http:expect` en lugar de tus oráculos, solo en los casos de ese mutador |
 | [`http`](cases.md#http-cabeceras-y-parámetros-de-ruta) | Cabeceras (`header.X`, también `Content-Type`), parámetros de ruta (`path.x`) y el método (`method`, con `mode: methods`); reemplaza el `bind` | `fields`, `mode`, `values`, `length` (un campo) o `flips`, `path`, `expect` | Igual que `json` | Igual que `json` |
 | `headers` | Alias anterior de `http` para cabeceras | `fields`, `values` | Enumerado | Tus oráculos |
 | [`body`](cases.md#use-body-caracteres-aleatorios-en-el-cuerpo-json) | El texto del cuerpo JSON ya serializado: inserta, borra, reemplaza o duplica caracteres | `mode` (los alfabetos de los generadores), `edits: {max}` o `flips`, `byte_sizes`, `expect` | Aleatorio; enumerado con `flips` y `each`, y con `byte_sizes` | `body:handled`; con `expect`, también `http:refuses` o `http:expect` |
@@ -65,7 +66,7 @@ La regla es que todo modo funcione en todo mutador. Si un transporte no puede ll
 | `unconstrained` | ✓ | ✓ (cabeceras sin `nul_byte`) | ✓ (sin `nul_byte`; más `non_unicode`) | Incluye `</script>`, `' OR '1'='1`, `${}`, 65 536 caracteres |
 | `alpha` / `alphanum` / `num` / `raw` / `hex` / `base64url` | ✓ | ✓ (`raw` sin controles en cabeceras) | ✓ (`raw` sin NUL) | Aleatorios; con `length: {reference, max}` o con `flips` |
 | `flips` (con uno de los anteriores) | ✓ (campos de texto) | ✓ (con un valor literal) | ✓ (con un valor literal) | Reemplaza N caracteres del valor original (`flips: N`), entre `min` y `max` (`{min, max}`), o en un recorrido enumerado de `min` a `max` con `each` casos por cantidad; también en `body`, sobre el texto completo |
-| `values` | ✓ (después del catálogo) | ✓ (`mode: values`: solo la lista) | ✓ | Enumerados |
+| `values` | ✓ (después del catálogo; `mode: values`: solo la lista) | ✓ (`mode: values`: solo la lista) | ✓ | Enumerados; una lista sola (`mode: values` o `path`) no entra en la fase aleatoria |
 | `path` | ✓ | ✓ (cabeceras sin líneas con controles) | ✓ | Un caso por línea; replay se niega si el archivo cambió |
 | `absent` | — | ✓ (sin la cabecera o con el segmento vacío) | ✓ (sin la variable) | En `json`, quitar una clave lo cubre renombrar claves |
 | Catálogo desde un documento | `schema` (OpenAPI; en un archivo de `cli`, el tipo de cada valor) | `schema` (OpenAPI) | `spec` (archivo de especificación) | Valores fuera del esquema documentado |

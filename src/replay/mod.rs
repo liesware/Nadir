@@ -420,6 +420,7 @@ pub(crate) fn execute_replay(
             let plan = ExecutedPlan::Fuzz {
                 step_id: case.step_id,
                 replacements: case.replacements,
+                origins: case.origins,
                 seed: reference.seed,
                 iteration: reference.iteration,
                 generator: reference.generator,

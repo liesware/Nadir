@@ -24,11 +24,11 @@ impl ModeOwner {
         let mut modes = Vec::new();
         match self {
             Self::Json | Self::Http => {
-                modes.extend(["edge_cases", "schema_valid", "unconstrained", "schema"]);
+                modes.extend(["edge_cases", "schema_valid", "unconstrained", "schema", "values"]);
                 modes.extend(GENERATOR_MODES);
                 modes.extend(GENERATOR_ALIASES);
                 if self == Self::Http {
-                    modes.extend(["values", "absent", "methods"]);
+                    modes.extend(["absent", "methods"]);
                 }
             }
             Self::Envar => {
@@ -72,5 +72,6 @@ mod tests {
         }
         assert_eq!(generator_list(), "alpha, alphanum, num, raw, hex or base64url");
         assert!(ModeOwner::Http.accepts("absent") && !ModeOwner::Json.accepts("absent"));
+        assert!(ModeOwner::Json.accepts("values") && !ModeOwner::Envar.accepts("values"));
     }
 }

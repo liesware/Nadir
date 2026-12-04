@@ -165,6 +165,7 @@ pub(crate) fn run_random_phase(
             ExecutedPlan::Fuzz {
                 step_id: case.step_id,
                 replacements: case.replacements,
+                origins: case.origins,
                 seed,
                 iteration: summary.executed,
                 generator: generator.number(),

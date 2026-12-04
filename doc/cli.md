@@ -2,7 +2,7 @@
 
 `protocol: cli` ejecuta un programa y verifica su código de salida, `stdout` y `stderr` con los mismos oráculos del resto de pasos. El comando recibe un entorno aislado: solo las variables de `env_file` y `env` (ni siquiera `PATH` si no lo declaras). `stdin` está cerrado y los flujos de salida se capturan hasta 64 KiB cada uno.
 
-Los valores de `env` admiten referencias: `${env.NOMBRE}` (con `:-valor` por defecto), `${case.id}` y `${target.port}`. Así un secreto no se escribe en el YAML: `VECTIS_APIKEY: "${env.NADIR_VECTIS_API_KEY}"` lee la variable de Nadir y, si está en [`hidden`](experiment.md#hidden-qué-se-oculta), su valor sale como `[hidden]` en la evidencia. `${steps.<id>.outputs.<nombre>}` no está disponible en pasos CLI.
+Los valores de `env` admiten referencias: `${env.NOMBRE}` (con `:-valor` por defecto), `${case.id}` y `${target.port}`. Así un secreto no se escribe en el YAML: `APP_API_KEY: "${env.NADIR_APP_API_KEY}"` lee la variable de Nadir y, si está en [`hidden`](experiment.md#hidden-qué-se-oculta), su valor sale como `[hidden]` en la evidencia. `${steps.<id>.outputs.<nombre>}` no está disponible en pasos CLI.
 
 ```yaml
 steps:
@@ -68,18 +68,18 @@ El bloque `protocols.cli` es opcional: sin él, los pasos CLI usan el timeout po
 ```yaml
 - id: serve
   protocol: cli
-  command: ["./vectis", "serve"]
+  command: ["./app", "serve"]
   env_file: ./.env                    # entorno base
   env:
-    VECTIS_HTTP_BIND_ADDR: "127.0.0.1:3100"
+    APP_HTTP_BIND_ADDR: "127.0.0.1:3100"
   workdir:
-    copy: [init.json, init_pub.json, .unseal_key, vectis.sqlite3]
+    copy: [keys.json, .master_key, app.sqlite3]
   service:
     ready: { url: "http://127.0.0.1:3100/healthz/ready", timeout_ms: 5000 }
 ```
 
 - **`env_file`:** un archivo `.env` (relativo al YAML) con el entorno base. Una asignación `NOMBRE=valor` por línea, LF o CRLF, líneas vacías y comentarios `#` de línea completa. Se quitan espacios y tabuladores alrededor de nombres y valores. Un valor que empieza con comilla termina en la misma comilla y conserva su contenido. Se acepta un `export ` inicial. No hay escapes ni interpolación: `${NOMBRE}` queda literal. Un nombre repetido o una línea inválida dan error con su número. **Prioridad:** `env_file` < `env` < el valor que pone `envar` en el caso. Los nombres del `env_file` se pueden listar en [`hidden`](experiment.md#hidden-qué-se-oculta).
-- **`workdir.copy`:** en cada caso se crea una carpeta temporal nueva, se copian ahí esos archivos (relativos al YAML) y el proceso arranca en ella. El destino (`to`) tiene que ser una ruta relativa sin `..`, para que la copia quede dentro de esa carpeta. Al terminar el caso se borra. **No** se copia el `.env`: así un programa que también lee su `.env` solo ve lo que Nadir le pasa. Las rutas relativas del entorno apuntan a las copias, y los archivos que escriba el programa (bases de datos, logs) no ensucian la carpeta del experimento. Una entrada `{ from: origen, to: destino }` copia un archivo con otro nombre o en otra carpeta del directorio temporal, por ejemplo `{ from: vectis-dotenv.env, to: .env }` o `{ from: vectis.sqlite3, to: db/data.db }`; `to` tiene que ser una ruta relativa sin `..`.
+- **`workdir.copy`:** en cada caso se crea una carpeta temporal nueva, se copian ahí esos archivos (relativos al YAML) y el proceso arranca en ella. El destino (`to`) tiene que ser una ruta relativa sin `..`, para que la copia quede dentro de esa carpeta. Al terminar el caso se borra. **No** se copia el `.env`: así un programa que también lee su `.env` solo ve lo que Nadir le pasa. Las rutas relativas del entorno apuntan a las copias, y los archivos que escriba el programa (bases de datos, logs) no ensucian la carpeta del experimento. Una entrada `{ from: origen, to: destino }` copia un archivo con otro nombre o en otra carpeta del directorio temporal, por ejemplo `{ from: app-dotenv.env, to: .env }` o `{ from: app.sqlite3, to: db/data.db }`; `to` tiene que ser una ruta relativa sin `..`.
 - **`service.ready`:** en lugar de esperar a que el programa termine, Nadir sondea la URL (solo loopback; con `https://`, agrega `tls_skip_verify: true` si el servicio usa un certificado autofirmado, y Nadir lo avisa al empezar) hasta que responde 2xx, el proceso termina o pasa `timeout_ms` (3000 por defecto). Si quedó listo, lo detiene con SIGTERM (SIGKILL a los 2 s) y guarda `process.stopped_code`. Si no quedó listo ni terminó a tiempo, lo mata y marca `process.timed_out`.
 
 Si se agota el plazo de la sonda, Nadir muestra la última causa observada y la guarda como `readiness_failure` en el registro del caso. [Resultados y reproducción](output.md#resultados-y-reproducción).
@@ -88,15 +88,15 @@ Cada entrada de `workdir.copy` debe tener su propio destino. Si dos rutas se ref
 - **`print`** muestra el comando y cada regla de `envar` en una línea: `VAR={{values}}   (8 cases)` si muta una variable, o un `for` si muta varias, sin listarlas:
 
   ```
-  ./vectis serve
+  ./app serve
   for VAR in 35 variables, one per case (123 cases):
     VAR={{spec}}
-  VECTIS_HTTP_BIND_ADDR="127.0.0.1:3100"
+  APP_HTTP_BIND_ADDR="127.0.0.1:3100"
   (+9 variables from ./.env)
-    skipped: VECTIS_TLS_CERT_PATH, VECTIS_TLS_KEY_PATH (used when VECTIS_MODE=prod)
+    skipped: APP_TLS_CERT_PATH, APP_TLS_KEY_PATH (used when APP_MODE=prod)
   ```
 
-  Debajo van los valores de `env` (también los de variables mutadas: son la base que cambia cada caso; las referencias quedan sin expandir, `${env.NOMBRE}`) y cuántas variables vienen del `env_file`. Los valores de `hidden` salen como `[hidden]`. **`debug`** muestra solo la variable que cambió en ese caso, con el valor que tenía (`VECTIS_MODE = "nadir-invalid"   (was: "dev")`), y el resultado (`result: exited 1 before ready · …` o `result: ready, stopped with 0`).
+  Debajo van los valores de `env` (también los de variables mutadas: son la base que cambia cada caso; las referencias quedan sin expandir, `${env.NOMBRE}`) y cuántas variables vienen del `env_file`. Los valores de `hidden` salen como `[hidden]`. **`debug`** muestra solo la variable que cambió en ese caso, con el valor que tenía (`APP_MODE = "nadir-invalid"   (was: "dev")`), y el resultado (`result: exited 1 before ready · …` o `result: ready, stopped with 0`).
 
 **Límite actual:** Los pasos CLI no generan `outputs` que otros pasos puedan consumir. Las referencias `${steps.<id>.outputs.<name>}` no funcionan entre pasos CLI. Esta limitación se levantará en una versión futura.
 
@@ -139,7 +139,7 @@ cases:
 
 ```yaml
 - use: envar
-  variables: [VECTIS_MODE]          # regla propia
+  variables: [APP_MODE]          # regla propia
   values: ["dev", "prod"]
 - use: envar
   variables: all                     # todas las demás del entorno base
@@ -147,8 +147,8 @@ cases:
   length: {reference: 16, max: 128}
 - use: envar
   variables: spec                    # las de la especificación (con su used_when)
-  spec: ./vectis-env.spec.yaml
-  # only: [VECTIS_LOG_FILE, VECTIS_AUDIT_LOG_FILE]
+  spec: ./app-env.spec.yaml
+  # only: [APP_LOG_FILE, APP_AUDIT_LOG_FILE]
   mode: unconstrained
 ```
 
@@ -174,17 +174,17 @@ Si el programa documenta sus variables, `mode: spec` las prueba una por una con 
 ```yaml
 - use: envar
   mode: spec
-  spec: ./vectis-env.spec.yaml
-  # only: [VECTIS_MODE, VECTIS_SQLITE_PATH]
+  spec: ./app-env.spec.yaml
+  # only: [APP_MODE, APP_SQLITE_PATH]
 ```
 
 El archivo de especificación (relativo al YAML) se escribe una vez a partir de la documentación, `VARIABLE: { <tipo>: <opciones> }`:
 
 ```yaml
-VECTIS_MODE:          { enum: [dev, prod] }
-VECTIS_TLS_CERT_PATH: { file: { readable: true }, used_when: { VECTIS_MODE: prod } }
-VECTIS_LOG_LEVEL:     { enum: [info, warn, error], skip: [uppercase, padded] }
-VECTIS_CRYPTO_QUEUE_TIMEOUT_MS: { int: { min: 1, max: 30000 } }
+APP_MODE:          { enum: [dev, prod] }
+APP_TLS_CERT_PATH: { file: { readable: true }, used_when: { APP_MODE: prod } }
+APP_LOG_LEVEL:     { enum: [info, warn, error], skip: [uppercase, padded] }
+APP_QUEUE_TIMEOUT_MS: { int: { min: 1, max: 30000 } }
 APP_DATABASE_URL:     { dsn: { schemes: [postgres] }, required: true }   # sin valor por defecto
 ```
 
@@ -226,7 +226,7 @@ APP_DATABASE_URL:     { dsn: { schemes: [postgres] }, required: true }   # sin v
 
 **`startup:defaults`** juzga el caso `unset` de una variable opcional: falla con `Assertion` si el programa sale con error (con su última línea de stderr), con `Crash` si es un *panic* o una señal, y con `Unresponsive` si se queda colgado.
 
-Un crash aparece como `startup:refuses · serve · VECTIS_MODE=other_word · started (ready)` o `startup:defaults · serve · VECTIS_SQLITE_PATH unset · exited 1 without VECTIS_SQLITE_PATH, which has a default: …`. Los casos de `value`, `values`, `path`, `absent`, `edge_cases`, `unconstrained` y `spec` (incluido `unset`) se guardan con su variable y su caso, y se repiten con `replay`.
+Un crash aparece como `startup:refuses · serve · APP_MODE=other_word · started (ready)` o `startup:defaults · serve · APP_SQLITE_PATH unset · exited 1 without APP_SQLITE_PATH, which has a default: …`. Los casos de `value`, `values`, `path`, `absent`, `edge_cases`, `unconstrained` y `spec` (incluido `unset`) se guardan con su variable y su caso, y se repiten con `replay`.
 
 **Presupuesto:** Los casos de `value`, `values`, `path`, `absent`, `edge_cases`, `unconstrained` y `spec` cuentan contra `max_cases`. Los modos generativos (`mode`) cuentan contra `max_execs` y usan la semilla de `fuzz`, igual que los demás mutadores.
 
@@ -237,20 +237,20 @@ Si el programa lee un archivo de configuración `NOMBRE=valor` de su directorio 
 ```yaml
 workdir:
   copy:
-    - { from: vectis-dotenv.env, to: .env }
+    - { from: app-dotenv.env, to: .env }
 cases:
   mutators:
     - use: envfile
       file: .env                          # el destino de workdir.copy
       limits: { file_bytes: 65536, value_bytes: 4096, name_bytes: 128 }   # opcional
-      prohibited: [VECTIS_UNSEAL_KEY]     # opcional
+      prohibited: [APP_MASTER_KEY]     # opcional
       # only: [duplicate_same, nul_byte]
 ```
 
 | Caso | Qué cambia | Dónde debe apuntar el error |
 |---|---|---|
 | `duplicate_same` / `duplicate_other` | Agrega otra vez la primera asignación, igual o con otro valor | La línea nueva |
-| `unknown_name` | Agrega `<PREFIJO>NADIR_UNKNOWN=…`, con el prefijo de la primera variable (`VECTIS_`) | La línea nueva |
+| `unknown_name` | Agrega `<PREFIJO>NADIR_UNKNOWN=…`, con el prefijo de la primera variable (`APP_`) | La línea nueva |
 | `foreign_name` / `lowercase_name` | Agrega `NADIR_FOREIGN=…` / la primera variable en minúsculas | La línea nueva |
 | `no_equals` | Agrega una línea sin `=` | La línea nueva |
 | `export_prefix` | Antepone `export ` a la primera asignación | Esa línea |
@@ -276,7 +276,7 @@ Si el programa lee un archivo JSON (una petición con `--file`, una configuraci�
 ```yaml
 - id: sign-file
   protocol: cli
-  command: ["./vectis", "sign", "<kid>", "--file", "request.json"]
+  command: ["./app", "sign", "<kid>", "--file", "request.json"]
   workdir:
     copy: [{ from: sign-request.json, to: request.json }]
   cases:
@@ -288,7 +288,7 @@ Si el programa lee un archivo JSON (una petición con `--file`, una configuraci�
       - use: json
         file: request.json
         fields: [message_hash.hex]
-        path: ./vectis-payloads.txt        # un caso por línea
+        path: ./app-payloads.txt        # un caso por línea
       - use: body                          # strategy: fuzz
         file: request.json
         mode: raw
@@ -341,9 +341,9 @@ Es la misma opción que en los pasos `http` (ver [cases.md](cases.md#expect-lo-q
 
   Reemplaza a `file:handled`.
 - **`expect` con `select`** agrega la regla `file:expect`: una aserción como las de `oracles`, sobre el proceso de este paso, con `when` opcional. Con `kind: security`, un fallo es `Security`; si no, `Assertion`. `file:handled` se sigue sumando.
-- **Un campo admite un solo `expect`.** El mismo `expect` puede repetirse en varios mutadores del campo (por ejemplo con un ancla YAML, `expect: &never_valid {…}` y luego `expect: *never_valid`), y juzga cada caso una vez. Dos distintos dan error al validar.
+- **Cada mutador tiene su `expect`** y juzga solo los casos que generó, también cuando otro mutador apunta al mismo campo con otro `expect` o sin él (ver [cases.md](cases.md#expect-lo-que-deben-dar-los-casos-de-un-mutador)).
 - **Casos que no alteran nada:** en la fase aleatoria, Nadir vuelve a sortear el valor de un campo que salió igual al del archivo, o unas ediciones que dejaron el texto igual. Así un caso con `expect` siempre cambia el archivo.
-- **Equivalencias del programa:** el archivo cambia, pero el programa puede leerlo igual. Por ejemplo, Vectis firma el contenido de `config.json`, no sus bytes: reformatearlo o quitar una sección vacía (`"routes": []`) no lo altera. Excluye esos casos: con `values` en lugar de `mode: schema`, o sin `expect` en `body` cuando el texto tiene espacios que una edición puede mover.
+- **Equivalencias del programa:** el archivo cambia, pero el programa puede leerlo igual. Por ejemplo, un programa que firma el contenido de `config.json`, y no sus bytes, no nota que se reformatee o que se quite una sección vacía (`"routes": []`). Excluye esos casos: con `values` en lugar de `mode: schema`, o sin `expect` en `body` cuando el texto tiene espacios que una edición puede mover.
 
 **`print`** muestra una línea por mutador: `request.json: {message_hash.alg, message_hash.hex}={{schema}}   (one field per case)`. **`debug`** muestra lo que cambió en cada caso: `request.json: message_hash.alg = 12345   (was: "SHA-256")`, o `request.json: 3 random edits`.
 

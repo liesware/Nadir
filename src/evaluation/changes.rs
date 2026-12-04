@@ -92,6 +92,7 @@ mod tests {
         ExecutedPlan::Fuzz {
             step_id: "post_record".into(),
             replacements,
+            origins: Vec::new(),
             seed: 1,
             iteration: 2,
             generator: 2,

@@ -52,6 +52,7 @@ Una regla `use: assert` requiere `select` y `expect`. Declara exactamente una de
 | `matches: "<regex>"` | el valor es texto y la regex aparece en él. **Busca, no ancla:** para exigir todo el texto, usa `^…$`. Sintaxis del crate `regex` de Rust (tiempo lineal, sin retroceso); `(?m)` hace que `^` y `$` valgan por línea. |
 | `length_equals: N` | la longitud del valor es N: caracteres Unicode en un texto, elementos en una lista. Un número u objeto no tiene longitud y falla. |
 | `contains: <valor>` | un texto contiene ese texto, o una lista contiene ese elemento. |
+| `not_contains: <valor>` | un texto no contiene ese texto, o una lista no contiene ese elemento. Si el campo no existe, o no es un texto (con un valor de texto) ni una lista, falla. Sirve para pedir que una respuesta no repita un secreto: `select: response.body.token`, `not_contains: "${steps.encode.outputs.sent}"`. |
 | `exists: true` | el campo existe (aunque sea `null`). |
 | `absent: true` | el campo no existe. |
 
@@ -66,14 +67,14 @@ Si `select` apunta a una respuesta que no existe (timeout o conexión cortada), 
 - id: metrics-exposed
   use: assert
   select: response.text            # el cuerpo como texto, aunque no sea JSON
-  expect: { matches: "(?m)^vectis_http_requests_total" }
+  expect: { matches: "(?m)^app_http_requests_total" }
 ```
 
 En el registro, `expected` dice `matches /^tok_/`, `length 16` o `contains "…"`. Una regex inválida da error al validar, con el motivo.
 
 ### Comparar con otro paso
 
-En `equals`, `one_of`, `not_equals`, `length_equals` y `contains`, un valor puede ser la salida de un paso **anterior o del mismo paso**: `"${steps.<id>.outputs.<nombre>}"`, entero, sin texto alrededor. Las salidas de un paso se extraen antes de evaluar sus oráculos, así que un paso puede compararse con lo que él mismo envió: `length_equals: "${steps.encrypt.outputs.sent}"` comprueba que FPE conserve la longitud del texto de ese caso. `matches` no acepta referencias: es un patrón. Se compara con el valor de **ese caso**, así que sirve con mutadores: si un `json` cambia el `plaintext` de `encrypt`, cada caso compara con lo que envió. Con una salida [`from: request.body.*`](experiment.md#outputs-pasar-datos-entre-pasos), el valor es el que salió en la petición.
+En `equals`, `one_of`, `not_equals`, `length_equals`, `contains` y `not_contains`, un valor puede ser la salida de un paso **anterior o del mismo paso**: `"${steps.<id>.outputs.<nombre>}"`, entero, sin texto alrededor. Las salidas de un paso se extraen antes de evaluar sus oráculos, así que un paso puede compararse con lo que él mismo envió: `length_equals: "${steps.encrypt.outputs.sent}"` comprueba que FPE conserve la longitud del texto de ese caso. `matches` no acepta referencias: es un patrón. Se compara con el valor de **ese caso**, así que sirve con mutadores: si un `json` cambia el `plaintext` de `encrypt`, cada caso compara con lo que envió. Con una salida [`from: request.body.*`](experiment.md#outputs-pasar-datos-entre-pasos), el valor es el que salió en la petición.
 
 ```yaml
 - id: encrypt
@@ -119,7 +120,7 @@ En `equals`, `one_of`, `not_equals`, `length_equals` y `contains`, un valor pued
 - **Sin el valor:** si la salida no llegó en ese caso (el paso falló, o `when_status` no coincidió), el veredicto es `inconclusive` con `expected value from a previous step's output is unavailable`. En el registro, `expected` dice `${steps.encrypt.outputs.sent} (unavailable)`.
 - **En el registro,** `expected` muestra el valor de ese caso (`not "…"` con `not_equals`, `length of ${steps.encrypt.outputs.sent} (16)` con `length_equals`). Si la salida es `secret: true`, `expected` y `observed` salen `[hidden]`.
 - **Validación:** el paso tiene que ser anterior (o el mismo) y declarar esa salida. Se rechazan un valor con texto alrededor (`"x-${steps.…}"`), una referencia mal escrita que empieza con `${steps.` y `${env.…}` o `${target.port}`, para que un secreto no termine en `expected`. Un texto como `"${7*7}"` sigue siendo un literal.
-- **En el `expect` de un mutador** no se admiten referencias a otros pasos; usa un oráculo.
+- **En el `expect` de un mutador** valen las mismas referencias y las mismas reglas de validación.
 - **`replay`** vuelve a correr los pasos anteriores y compara con los valores nuevos.
 
 ### Concurrencia: `responses[*]` y `count`
@@ -149,9 +150,8 @@ En el registro, `expected` dice `count of 200: at most 1` y `observed`, cuántos
 
 ```yaml
 - id: encrypt
-  operation_path: "/fpe/encrypt/batch/{kid}.post"
+  operation_path: "/encrypt/batch.post"
   body_example:
-    profile: nadir-id-formatted
     items: [{ref: a, plaintext: "123456"}, {ref: b, plaintext: "12-34-56"}]
   outputs:
     sent:  { from: "request.body.items[*].plaintext", when_status: 200 }
@@ -166,7 +166,7 @@ En el registro, `expected` dice `count of 200: at most 1` y `observed`, cuántos
       select: "response.body.items[*].ciphertext"
       expect: { each: { matches: "^[0-9-]+$" } }
 - id: decrypt
-  operation_path: "/fpe/decrypt/batch.post"
+  operation_path: "/decrypt/batch.post"
   bind: { body.items: "${steps.encrypt.outputs.items}" }
   oracles:
     - id: round-trip

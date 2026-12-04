@@ -2,7 +2,6 @@ pub(crate) mod checks;
 pub(crate) mod resolve;
 pub(crate) mod validate;
 pub mod envfile;
-pub(crate) mod jsonfile;
 pub mod spec;
 pub mod envbreak;
 pub mod osvalue;
@@ -17,6 +16,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::adapters::{AdapterExecution, StepInput, StepProtocol};
+use crate::adapters::files::jsonfile;
 use crate::adapters::http::transport::{ReadinessFailure, ReadyProbe};
 use crate::execution::runner::{RunError, StepOutcome};
 use crate::experiment::cli_command::CliCommand;
