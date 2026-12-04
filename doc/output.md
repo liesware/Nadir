@@ -70,15 +70,9 @@ Cada `nadir run` crea una carpeta junto al YAML del experimento:
     └── ...
 ```
 
-Cada registro lleva `artifact_version`. `replay` acepta las versiones que conoce (los registros viejos se siguen leyendo) y rechaza una desconocida con `unsupported case record version N`.
+**Corridas completas.** Mientras corre, la evidencia se escribe en `.nadir/runs/.pending-<id>`, y al terminar la carpeta se renombra a su nombre definitivo. Si ves una carpeta `.pending-…`, esa corrida se interrumpió: puede tener evidencia parcial. Para procesar resultados (en CI, por ejemplo), lee solo las carpetas con nombre definitivo y su `run.json`. Si Nadir no puede escribir, sale con código `2` y dice la ruta pendiente.
 
-Nadir reserva `.nadir/runs/.pending-<id>` antes de arrancar el target. Guarda los casos y luego `run.json` en ese directorio. La ruta definitiva aparece de una vez, mediante un renombrado. Si se interrumpe la publicación, cualquier evidencia guardada queda en `.pending-<id>`. Ante un error de escritura Nadir devuelve código `2` e informa de la ruta pendiente cuando conserva evidencia. Para consumir corridas completas, usa los directorios con el nombre definitivo y su `run.json`.
-
-Si vence el plazo de `service.ready` después de un intento fallido, el paso guarda la última causa en `readiness_failure`. Una respuesta fuera de `2xx` guarda `kind: http_status` y `status`. Un fallo de transporte guarda `kind: transport` y `reason`, como `tls_failed`, `connection_failed` o `timeout`. El campo es opcional y `run` y `replay` muestran la causa cuando está disponible. Si vence el plazo de `target.ready`, el error de arranque también incluye la última causa observada.
-
-Los registros de versión 10 incluyen `regression_plan.source_fingerprints`, un mapa de ID de paso a rutas de origen y sus huellas SHA-256. Un caso enumerado de `body` en CLI guarda el origen de `workdir.copy`. Un caso aleatorio guarda las fuentes candidatas de la generación, como los archivos base de JSON y `body` y las listas declaradas con `path`. El mapa queda vacío cuando no hay archivos locales de mutación. Las huellas cubren esas fuentes estáticas. Las respuestas de pasos anteriores y las variables de entorno se obtienen durante el replay.
-
-Los registros con `target.workdir` usan la versión 11. `regression_plan.target_state` conserva la versión del tipo de caso en `case_version` y un mapa de rutas de destino a huellas SHA-256 en `fingerprints`. Para casos de tipo 10, se siguen comprobando también las huellas de las fuentes de mutación. Un registro histórico sin huellas de estado emite un aviso si el target declara archivos de estado. [Estado aislado y archivos del programa](experiment.md#estado-aislado-workdir-y-restart).
+**Servicio que no quedó listo.** Si vence el plazo de `service.ready` (o de `target.ready`), Nadir muestra la última causa observada y el paso la guarda en `readiness_failure`: `kind: http_status` con el `status` recibido, o `kind: transport` con el `reason` (`tls_failed`, `connection_failed`, `timeout`).
 
 Cada `cases/NNNN.json` contiene, por paso, el status, el resultado (`completed` o un error de transporte) y el veredicto de cada oráculo. Si una regla falla, también incluye `expected` y `observed`. Al final está el `regression_plan`, que identifica la variante (paso, selector y qué valor del catálogo) sin copiar el valor enviado:
 
@@ -95,21 +89,32 @@ Cada `cases/NNNN.json` contiene, por paso, el status, el resultado (`completed` 
 }
 ```
 
-`mutator` es la posición del mutador en `cases.mutators` del paso (desde 0). Con él, `replay` reconstruye el caso con ese mutador, y solo su `expect` lo juzga. Los registros anteriores no lo tienen y siguen funcionando.
+`mutator` es la posición del mutador en `cases.mutators` del paso (desde 0). Con él, `replay` reconstruye el caso con ese mutador, y solo su `expect` lo juzga. Los demás campos del registro (versión, huellas de los archivos) se describen en [Arquitectura: versiones de los registros](architecture.md#versiones-de-los-registros).
 
 En `run.json`, `counters.cases_executed` incluye el caso base, los casos inconclusos y los casos aleatorios cuyo registro se descartó. Si detienes la corrida desde `debug`, el caso interrumpido cuenta si ya se intentó alguna operación. `counters.requests_sent` cuenta un intento por petición HTTP o `http_raw` y por lanzamiento CLI, incluidos los fallos de conexión o lanzamiento. Los rechazos previos al envío, los pasos omitidos y las sondas de disponibilidad quedan fuera.
 
-`counters.cases_saved` cuenta los archivos escritos en `cases/`, incluido el caso base si se guardó. El resumen muestra `Cases saved:` cuando ese número difiere de `Cases:`. Si detienes el caso base después del primer intento, queda una corrida inconclusa con contadores y sin registros de caso. La ausencia de `cases_saved` identifica registros históricos cuyos totales se calcularon a partir de los casos guardados.
+`counters.cases_saved` cuenta los archivos escritos en `cases/`, incluido el caso base si se guardó. El resumen muestra `Cases saved:` cuando ese número difiere de `Cases:`. Si detienes el caso base después del primer intento, queda una corrida inconclusa con contadores y sin registros de caso.
 
 **`Duration:`** mide la ejecución activa desde el inicio del arranque del target, o desde el inicio de la corrida si no se declara un target. Mientras corre aparece debajo de `Findings:` en segundos enteros y se actualiza con cada caso. Al final queda con un decimal, por ejemplo `Duration: 55.3s`.
 
-**Fase aleatoria en `run.json`.** Con `strategy: fuzz`, `"fuzz"` resume la fase aleatoria: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado, contando cada copia de un paso concurrente), `signatures`, `corpus`, `derived` y `unsaved_signatures` (firmas que no entraron porque el corpus estaba lleno). Un caso derivado guarda en su `regression_plan.fuzz` el generador `3` y sus valores (`case`, con `origins`: el mutador de cada cambio). Un caso sorteado de ahora guarda el generador `4`. [Retroalimentación por firmas](experiment.md#exploration-enumeración-o-fuzzing).
+**Fase aleatoria en `run.json`.** Con `strategy: fuzz`, `"fuzz"` resume la fase aleatoria: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado, contando cada copia de un paso concurrente), `signatures`, `corpus`, `derived` y `unsaved_signatures` (firmas que no entraron porque el corpus estaba lleno). [Retroalimentación por firmas](experiment.md#exploration-enumeración-o-fuzzing).
 
-**Motivos de parada** (`Stop reason`): `EnumerationComplete` (todo ejecutado), `MaxCasesReached` (se acabó `max_cases`), `DeadlineExpired` y `MaxExecsReached` (con `fuzz`: se acabó `duration_s` o `max_execs`; ninguno de los dos cuenta como error), `SetupCheckFailed` (falló una regla `setup` en el caso base), `BaselineIncomplete` (el caso base no obtuvo respuesta en algún paso) `ProcessExit` (el servicio arrancado con `target` se cayó; queda un hallazgo con `"kind": "process_exit"`, `exit_code` y `signal` en `run.json`) y `StoppedByUser` (se presionó `q` en `debug`; no cuenta como error y lo ya ejecutado se guarda) y `TargetRestartFailed` (con `restart: each_case`, el servicio no volvió a quedar listo antes de un caso; sale con código `2` y guarda los casos anteriores).
+**Motivos de parada** (`Stop reason`):
+
+| Motivo | Qué pasó |
+|---|---|
+| `EnumerationComplete` | Se ejecutó todo. |
+| `MaxCasesReached` | Se acabó `max_cases`. |
+| `DeadlineExpired` / `MaxExecsReached` | Con `fuzz`: se acabó `duration_s` o `max_execs`. No es un error, pero si el plazo cortó un caso, la corrida queda inconclusa y sale con `2` cuando no hay hallazgos. |
+| `SetupCheckFailed` | Falló una regla `setup` en el caso base (código `2`). |
+| `BaselineIncomplete` | El caso base no obtuvo respuesta en algún paso (código `2`). |
+| `ProcessExit` | El servicio arrancado con `target` se cayó. Queda un hallazgo con `"kind": "process_exit"`, `exit_code` y `signal` en `run.json`. |
+| `StoppedByUser` | Se presionó `q` en `debug`. No es un error y lo ya ejecutado se guarda. |
+| `TargetRestartFailed` | Con `restart: each_case`, el servicio no volvió a quedar listo antes de un caso. Sale con código `2` y guarda los casos anteriores. |
 
 ### `artifacts/crashes/`: cada crash en cuanto ocurre
 
-Un **crash** es un caso que hace fallar un oráculo (un 500, un status no documentado, una regla tuya, `example:<id>`, `schema:rejects-invalid`…) o que tumba el servicio (`process_exit`). En el momento en que ocurre:
+Un **crash** es un caso que hace fallar un oráculo (un 500, un status no documentado, una regla tuya, `example:<id>`, `schema:rejects-invalid`…) o que tumba el servicio (`process_exit`). El nombre es el de la carpeta: un caso con un título equivocado y status 200 también es un *crash*, aunque el servicio siga en pie. Varios crashes de la misma regla y el mismo paso cuentan como un solo hallazgo en `Findings:`. En el momento en que ocurre:
 
 1. `Findings:` sube en la pantalla.
 2. Nadir escribe el caso en `artifacts/crashes/DD-MM-YYYY-HHMMSS-xxxxxx.json` (hora local y 6 hex aleatorios), dentro de la **carpeta del YAML del experimento**, sin importar desde dónde se ejecute `nadir`.
@@ -123,7 +128,7 @@ process_exit · sign → ./artifacts/crashes/27-11-2026-184530-0b7e44.json
 
 - **Formato:** el archivo es un registro de caso completo, igual que `cases/NNNN.json`, con los valores declarados en `hidden` y los outputs `secret: true` como `[hidden]`. Se repite con `nadir replay experimento.yaml --case artifacts/crashes/….json`.
 - **Qué cambió:** cada registro lleva `changes`, una línea por cosa que el caso cambió, con el valor nuevo y el original cuando se conoce: `config.json:limit = -1   (was: 5)`, `header.X-Key = "k"`, `APP_MODE unset   (was: "dev")`, `key title renamed to TITLE`, `body: 3 random edits`, `malform bare_lf`. Los valores de `hidden` salen como `[hidden]` y un valor largo se corta a 120 caracteres. El resumen muestra esas líneas como `change: …` antes de `case record:`, y `replay` las vuelve a mostrar con lo que envió al repetir el caso.
-- **Línea del crash:** cuando la línea no nombraba el caso, ahora dice qué cambió (hasta 100 caracteres; el detalle completo está en `changes`). Un caso aleatorio queda `file:handled · app · random case (seed 4, iteration 12): config.json:limit = -1   (was: 5) · exited 101`, y una regla sin nombre de caso `openapi · preview · body.title = "RESERVED"   (was: "x") · HTTP 500`. Las líneas que ya nombran el caso (`config.json:limit=negative_one`, `VAR=flips 3 #2`, `bare_lf`) no cambian.
+- **Línea del crash:** regla · paso · caso · resultado. El caso es su nombre cuando lo tiene (`config.json:limit=negative_one`, `VAR=flips 3 #2`, `bare_lf`) o, si no, lo que cambió, hasta 100 caracteres (el detalle completo está en `changes`): `openapi · preview · body.title = "RESERVED"   (was: "x") · HTTP 500`, o `file:handled · app · random case (seed 4, iteration 12): config.json:limit = -1   (was: 5) · exited 101` en un caso aleatorio.
 - **Límites.** Los casos de la fase aleatoria comparten un presupuesto de 200 registros por corrida. Nadir muestrea hasta cinco casos por regla y uno por combinación de código de salida y señal del target. Todas las repeticiones suman al contador de ocurrencias del hallazgo en `run.json`.
 - **Pantalla:** en vivo se ven los últimos 5 crashes; al final, hasta 20. Sin terminal, cada crash se escribe en una línea `crash: …` en cuanto ocurre.
 - **Errores:** si el archivo no se puede escribir (permisos, disco lleno), la línea dice `crash file not written: …` y la ejecución sigue.
@@ -131,13 +136,12 @@ process_exit · sign → ./artifacts/crashes/27-11-2026-184530-0b7e44.json
 
 ### Diagnósticos fuera de los oráculos
 
-Cada salida confirmada del objetivo que se conserva como muestra genera un YAML de solo lectura en `artifacts/crashes/`. Los errores de transporte se guardan en `artifacts/transport-errors/`. El YAML comparte nombre base y `case_id` con su registro JSON de diagnóstico. Incluye el paso, el método, la plantilla de ruta y los metadatos disponibles del cuerpo. Omite valores de encabezados, rutas resueltas y contenido del cuerpo.
+No todo problema es una regla que falla. Nadir registra aparte dos situaciones:
 
-Para reproducir una caída con muestra, usa el JSON de `.nadir/runs/<id>/cases/` que tenga el mismo `case_id` que el diagnóstico.
+- **El servicio se cayó (`process_exit`).** Cuando Nadir confirma que el proceso de `target` terminó, cuenta un hallazgo y escribe en `artifacts/crashes/` un JSON de diagnóstico y, con el mismo nombre, un YAML de solo lectura con el paso, el método, la plantilla de ruta y los metadatos del cuerpo. El YAML omite los valores de las cabeceras, la ruta resuelta y el contenido del cuerpo. Para repetir la caída, usa el JSON de `.nadir/runs/<id>/cases/` que tenga el mismo `case_id`.
+- **La conexión falló (`transport_error`).** Un timeout, un reset o una conexión cerrada, cuando no se puede confirmar que el servicio murió. No es un hallazgo: la pantalla lo cuenta en `Transport errors:`, aparte de `Findings:`, y `artifacts/transport-errors/` guarda la primera captura de cada combinación de paso, motivo y fase. Si el propio caso acepta ese cierre (por ejemplo, con `wire:handled`), queda solo en el registro del caso.
 
-Antes de arrancar el target, `run` comprueba la escritura en los directorios de resultados e incidentes. Los directorios de incidentes pueden quedar vacíos. El YAML confirma que su par JSON/YAML se publicó completo. Si se interrumpe una publicación, la siguiente corrida elimina el par parcial y conserva los pares completos y los hallazgos que solo tienen JSON.
-
-Nadir guarda las salidas confirmadas como `process_exit`. Si el proceso sigue activo o no se puede confirmar su salida, el evento se registra como `transport_error`. Nadir guarda la primera captura por paso, motivo y fase de transporte por ejecución. La consola muestra estos eventos en `transport errors`. `Transport errors` cuenta todas las ocurrencias por separado de `Findings`. Un cierre antes de los encabezados que el propio caso acepta permanece en el registro del caso, fuera del contador y de las alertas de transporte. Una salida confirmada conserva su diagnóstico.
+Antes de arrancar el target, `run` comprueba que puede escribir en esas carpetas, que pueden quedar vacías. Si una corrida se interrumpe mientras escribe un par JSON/YAML, la siguiente borra el par incompleto y conserva los demás.
 
 **Peticiones no enviables (`unsendable`).** Si el cliente HTTP no puede ni armar la petición, por ejemplo con una URL de más de 65 534 bytes (el límite del crate `http`) o una cabecera inválida, el paso termina como `transport_error (unsendable)`: no llegó nada al servicio, así que no es un fallo de conexión y no se guarda en `artifacts/transport-errors/`. Los oráculos de ese paso quedan `inconclusive`. Para que los casos aleatorios no caigan ahí, los valores aleatorios de parámetros de ruta se recortan a `protocols.http.max_path_chars` caracteres (ver [`experiment.md`](experiment.md#estructura-completa)). Un caso enumerado como `huge_uppercase` (65 536 caracteres) en una ruta sí puede ser no enviable.
 
@@ -145,8 +149,7 @@ Nadir guarda las salidas confirmadas como `process_exit`. Si el proceso sigue ac
 
 - Antes de enviar nada (y antes de arrancar el `target`), comprueba que el caso guardado se puede repetir. Si no se puede, sale con `2` sin arrancar el servicio.
 - Exige el **mismo contenido** del YAML del experimento, comprobado por su SHA-256.
-- Los casos aleatorios y los casos `body` HTTP de versión 10 requieren las huellas originales del OpenAPI. Una variante individual puede reproducirse con un contrato actualizado si su selector y su valor siguen siendo compatibles. Cuando una reproducción usa un contrato diferente, muestra `Replay used a changed OpenAPI contract`.
-- Los registros de la versión 1 se pueden leer, aunque avisan de que el contrato original no se puede verificar.
+- Los casos aleatorios y los de `body` requieren el mismo OpenAPI. Una variante enumerada puede reproducirse con un OpenAPI actualizado si su campo y su valor siguen siendo compatibles; en ese caso muestra `Replay used a changed OpenAPI contract`. La lista completa está en [qué puede cambiar](capabilities.md#6-registros-y-replay).
 - Es la forma de confirmar un arreglo: el código de salida pasa de `1` a `0`.
 
 > Añade `.nadir/` a tu `.gitignore` si no quieres versionar la evidencia.

@@ -119,9 +119,9 @@ cases:
       mode: absent                        # el caso se envía sin la cabecera
 ```
 
-**Modos:** los mismos que en `json` (`edge_cases` por defecto, `unconstrained`, `schema`, `alpha`, `alphanum`, `num` y `raw` con `length`), más dos propios:
-- **`values`:** sin catálogo; solo tus `values`.
+**Modos:** los mismos que en `json` (`edge_cases` por defecto, `unconstrained`, `schema`, `values` y los generadores `alpha`, `alphanum`, `num`, `raw`, `hex` y `base64url`, con `length` o `flips`), más dos propios:
 - **`absent`:** un caso sin la cabecera (o con el segmento de ruta vacío). Sirve, por ejemplo, para comprobar que sin `X-API-Key` la API responde 401.
+- **`methods`:** solo para el campo `method` (ver [abajo](#el-método-y-content-type)).
 
 **Con `bind`:** si el campo tiene `bind`, el caso base envía ese valor y cada caso mutado lo **reemplaza**; la cabecera nunca sale duplicada. Así se prueba "key válida en el caso base, keys alteradas en los casos mutados".
 
@@ -255,7 +255,6 @@ oracles:
 | `body` | Todos sus casos: los tamaños de `byte_sizes`, el recorrido de `flips` con `each` y las ediciones aleatorias. `body:handled` se sigue sumando |
 
 - **Cada mutador tiene su `expect`.** Varios mutadores pueden apuntar al mismo campo con `expect` distintos, o uno con `expect` y otro sin él. Por ejemplo, una lista válida con `equals: 200`, una inválida con `refuses` y el catálogo `edge_cases` sin `expect`, que se juzga con tus oráculos. Cada caso guarda de qué mutador salió (`variant.mutator` en el registro), y solo ese `expect` lo juzga. Si un caso aleatorio cambia campos de varios mutadores, lo juzgan los `expect` de esos mutadores.
-- **Registros anteriores:** un caso guardado sin `variant.mutator`, o uno aleatorio de un generador anterior al `4`, se juzga como antes, con el `expect` de cualquier mutador del campo. Esa era la regla cuando se admitía un solo `expect` por campo.
 - **Un `body` por paso.** Puedes combinar `byte_sizes` con `flips` o `edits` en una sola declaración. Su `expect` juzga todos los casos del mutador. Para pedir 400 en `byte_sizes: [0, 2097152]` y 413 en `[2097153]`, usa dos pasos sobre la misma operación. Dos declaraciones `use: body` en un mismo paso dan error al validar.
 - **En el crash:** `http:expect · verify · method = "PUT"   (was: "POST") · HTTP 500`, y `replay` lo repite con la misma regla.
 - **No aplica** a los renombres de claves, que ya tienen `expect_status`, ni a [`examples`](#examples-casos-concretos-con-status-esperado). En los pasos `cli`, `expect` funciona igual sobre el proceso, con las reglas `file:refuses` y `file:expect` (ver [cli.md](cli.md#expect-lo-que-debe-pasar-con-un-archivo-alterado)).

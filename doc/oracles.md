@@ -1,6 +1,8 @@
 # `oracles`: qué se considera un error
 
-Los oráculos de cada paso se evalúan en el caso base y en las variantes ordinarias. Para el paso que cambia, se omiten cuando se aplica el [`expect` del mutador](cases.md#expect-lo-que-deben-dar-los-casos-de-un-mutador) o cuando el caso es de `malform`, `body`, `envfile` o de arranque de `envar` con `mode: spec`. En esos casos se aplica la regla correspondiente. [Reglas implícitas](capabilities.md#4-reglas-implícitas).
+Un oráculo es una regla que Nadir comprueba en la respuesta de un paso: "el status es 200", "el cuerpo cumple el esquema", "el registro no existe". Cada paso declara los suyos en `oracles`, y cada regla que falla es un hallazgo.
+
+Los oráculos de un paso se evalúan en el caso base y en cada variante. La excepción son los casos que rompen la entrada a propósito (`malform`, `body`, `envfile`, `envar` con `mode: spec`) y los de un mutador con [`expect`](cases.md#expect-lo-que-deben-dar-los-casos-de-un-mutador): en el paso que cambia, a esos casos los juzga su [regla implícita](capabilities.md#4-reglas-implícitas) en lugar de tus oráculos, porque un `equals: 200` pensado para la entrada buena fallaría con la rota.
 
 | `use` | Qué comprueba | Falla cuando |
 |---|---|---|
@@ -74,7 +76,7 @@ En el registro, `expected` dice `matches /^tok_/`, `length 16` o `contains "…"
 
 ### Comparar con otro paso
 
-En `equals`, `one_of`, `not_equals`, `length_equals`, `contains` y `not_contains`, un valor puede ser la salida de un paso **anterior o del mismo paso**: `"${steps.<id>.outputs.<nombre>}"`, entero, sin texto alrededor. Las salidas de un paso se extraen antes de evaluar sus oráculos, así que un paso puede compararse con lo que él mismo envió: `length_equals: "${steps.encrypt.outputs.sent}"` comprueba que FPE conserve la longitud del texto de ese caso. `matches` no acepta referencias: es un patrón. Se compara con el valor de **ese caso**, así que sirve con mutadores: si un `json` cambia el `plaintext` de `encrypt`, cada caso compara con lo que envió. Con una salida [`from: request.body.*`](experiment.md#outputs-pasar-datos-entre-pasos), el valor es el que salió en la petición.
+En `equals`, `one_of`, `not_equals`, `length_equals`, `contains` y `not_contains`, un valor puede ser la salida de un paso **anterior o del mismo paso**: `"${steps.<id>.outputs.<nombre>}"`, entero, sin texto alrededor. Las salidas de un paso se extraen antes de evaluar sus oráculos, así que un paso puede compararse con lo que él mismo envió: `length_equals: "${steps.encrypt.outputs.sent}"` comprueba que un cifrado que conserva el formato devuelva un texto del mismo largo que el que recibió en ese caso. `matches` no acepta referencias: es un patrón. Se compara con el valor de **ese caso**, así que sirve con mutadores: si un `json` cambia el `plaintext` de `encrypt`, cada caso compara con lo que envió. Con una salida [`from: request.body.*`](experiment.md#outputs-pasar-datos-entre-pasos), el valor es el que salió en la petición.
 
 ```yaml
 - id: encrypt

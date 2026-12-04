@@ -74,7 +74,7 @@ Ningún módulo fuera de `src/adapters/` compara nombres de protocolo ni hace `m
 
 Se eligió un conjunto cerrado de enums con un solo lugar de despacho, en vez de plugins abiertos con `dyn`. Así el compilador comprueba que cada protocolo cubra todos los casos, y Nadir no carga protocolos de crates externos.
 
-**Formato.** `PayloadFormat` (`formats/mod.rs`) es el único punto de entrada: `parse`, `name`, `media_type`, `encode`, `decode` y `of_media_type`. Un formato nuevo es `formats/<nombre>.rs`, que codifica y decodifica a un árbol `serde_json::Value`, más una variante. Las respuestas se decodifican según su `Content-Type`; sin uno conocido se leen como JSON, como antes. Siguen siendo de JSON, a propósito: `openapi_schema` (valida con JSON Schema), los ejemplos `syntax` y `process.stdout.json`.
+**Formato.** `PayloadFormat` (`formats/mod.rs`) es el único punto de entrada: `parse`, `name`, `media_type`, `encode`, `decode` y `of_media_type`. Un formato nuevo es `formats/<nombre>.rs`, que codifica y decodifica a un árbol `serde_json::Value`, más una variante. Las respuestas se decodifican según su `Content-Type`; sin uno conocido se leen como JSON, como antes. Siguen siendo de JSON, a propósito: `openapi_schema` (valida con JSON Schema), los ejemplos `syntax` y `process.stdout_json`.
 
 ## Contrato de replay
 
@@ -83,12 +83,38 @@ Un caso guardado no copia los valores que envió: guarda cómo reconstruirlos. P
 - **Casos aleatorios.** Se reconstruyen a partir de la configuración, el contrato, los insumos de mutación, la semilla, la iteración y las opciones del generador guardado. El generador de números es SplitMix64. La prueba `generated_values_stay_stable_for_replay` fija la secuencia de los valores generados.
 - **Reglas de generación:** cada caso aleatorio guarda la regla que lo creó (`generator`). Una regla nueva se agrega como versión nueva y las anteriores se conservan sin tocar (la `V1` se usa para los casos guardados antes de `V2`, y la `V2` para los guardados antes de `V3`, número `4`, que deja fuera las listas exactas y guarda el mutador de cada cambio). Agregar una unidad nueva a la regla actual solo es válido si, sin ella, los sorteos no cambian (así se agregó `use: body`).
 - **Variantes enumeradas:** se identifican por nombre estable (`wrong_type_number`, `script_tag`, `line 7`, `PUT`), no por posición. Los casos enumerados de `body` (`flips 3 #2`, `size 2097152`) se guardan como `body_case`; los registros que dicen `body_flips`, de antes de existir `byte_sizes`, se siguen leyendo. Los nombres antiguos (`use: headers` por posición) se siguen resolviendo.
-- **Archivos de valores.** Una variante de `path` guarda la línea y una huella derivada del SHA-256 del archivo. Una variante de un campo en un archivo CLI también guarda el SHA-256 de ese archivo. Los casos aleatorios y los casos enumerados de `body` de versión 10 verifican `source_fingerprints`. [Contrato de replay](capabilities.md#6-registros-y-replay).
+- **Archivos de valores.** Una variante de `path` guarda la línea y una huella derivada del SHA-256 del archivo. Una variante de un campo en un archivo CLI también guarda el SHA-256 de ese archivo. Los casos aleatorios y los casos enumerados de `body` de versión 10 verifican `source_fingerprints` ([versiones de los registros](#versiones-de-los-registros)).
 - **Recorridos de `flips`:** un caso `flips N #R` toma sus posiciones de `Rng::for_case(semilla, (N << 16) | R)`, donde la semilla es el FNV-1a de 64 bits de `paso/selector` (`paso/VARIABLE` en `envar`, `paso/body` en `body`). Ni la clave ni la fórmula pueden cambiar. Un rango sin `each` solo sortea la cantidad cuando `min < max`, así que `flips: N` genera lo mismo que antes de existir los rangos.
 - **`flips` sobre un valor de otro paso:** el caso guarda las ediciones de texto (`TextEdit`, en `mutation::edit`), no el texto: las posiciones salen de la misma clave `paso/selector` y se reducen módulo el largo del valor recibido al enviar. Los campos con un valor conocido de antemano siguen con el `flip` de siempre, para no cambiar los casos ya guardados.
 - **`flips` sobre un texto vacío:** cada `Flip` escribe su carácter, así que N cambios dan N caracteres, igual que el `flip` de un campo sin valor. Antes un cuerpo o un valor vacío se enviaba igual, como el caso base; solo esos casos cambian al repetirlos.
 - **Orden estable:** las variables de la forma de mapa de `envar` se ordenan por nombre; las ediciones de `use: body` sortean sus posiciones antes de conocer el texto y las reducen módulo su largo al aplicarlas; recortar un valor de ruta a `max_path_chars` no consume sorteos.
 - **Registros:** cada registro lleva `artifact_version`; los campos nuevos son opcionales al leer, para que los registros viejos se sigan cargando, y una versión desconocida se rechaza.
+
+## Versiones de los registros
+
+Cada registro de caso lleva `artifact_version`. `replay` acepta las versiones que conoce y rechaza una desconocida con `unsupported case record version N`. El tipo de caso decide la versión y desde dónde se reconstruye:
+
+| Versión | Tipo de caso | Se reconstruye desde |
+|---|---|---|
+| 1 | Registros antiguos | Su posición en el catálogo (avisa de que no puede verificar el contrato original) |
+| 2 | Caso base, variante de un mutador (también `json` con `file`), ejemplo con `field`/`value`, caso aleatorio anterior a la versión 10 | El nombre del valor en el catálogo, el ejemplo, o la semilla y la iteración |
+| 3 | `file` / `file_fuzz` | La línea, la iteración y la huella del archivo |
+| 4 | Ejemplo que cambia el JSON entero (`syntax`, renombre fijo) | El ejemplo guardado |
+| 5 | `malform` | El nombre de la malformación |
+| 6 | `envar` | La variable y el caso (`value`, `line`, `spec`, `catalog`, `unset`) |
+| 7 | `envfile` sin huella | El nombre del caso; se reproduce con un aviso de base sin verificar y, si el nombre se repite, usa el primer archivo que lo declara |
+| 8 | `envfile` | El nombre del caso, el archivo copiado y su huella |
+| 9 | Caso enumerado de `body` sin huellas | El tamaño o el número y la repetición del cambio |
+| 10 | Caso enumerado de `body` o caso aleatorio | El identificador del caso o la semilla y la iteración, con huellas de las fuentes |
+| 11 | Caso con `target.workdir` | La versión del tipo de caso y las huellas de los archivos de estado inicial del target |
+
+- **Huellas de las fuentes (versión 10).** `regression_plan.source_fingerprints` es un mapa de ID de paso a rutas de origen y sus SHA-256. Un caso enumerado de `body` en CLI guarda el origen de `workdir.copy`; un caso aleatorio, las fuentes candidatas de la generación (los archivos base de `json` y `body` y las listas de `path`). El mapa queda vacío si no hay archivos locales de mutación. Las respuestas de pasos anteriores y las variables de entorno se obtienen durante el replay. Los casos de `body` y aleatorios sin huellas se reproducen con un aviso de fuentes sin verificar.
+- **Estado del target (versión 11).** `regression_plan.target_state` guarda la versión del tipo de caso en `case_version` y un mapa de rutas de destino a SHA-256 en `fingerprints`. En casos de tipo 10 también se comprueban las huellas de las fuentes. Un registro sin huellas de estado avisa si el target declara archivos de estado.
+- **Generadores de casos aleatorios** (`regression_plan.fuzz.generator`). El `4` es el actual: igual al `2`, pero deja fuera las listas exactas y guarda de qué mutador salió cada cambio (`origins`). Un caso derivado del corpus se guarda con el `3` y sus valores. Los casos del `2` se siguen regenerando con el `2`, y los registros sin `generator` usan la regla anterior de 1 a 3 campos.
+- **`expect` por mutador.** Un caso sin `variant.mutator`, o uno aleatorio de un generador anterior al `4`, se juzga con el `expect` de cualquier mutador del campo, la regla de cuando se admitía un solo `expect` por campo.
+- **Otros campos opcionales.** Un `run.json` sin `counters.cases_saved` es anterior a ese contador: sus totales se calcularon a partir de los casos guardados. Los registros viejos dicen `non_loopback` donde los nuevos dicen `destination_rejected`.
+
+## Pruebas
 
 Ejecuta la misma suite que GitHub Actions con `cargo +1.100.0 test --locked`.
 Instala esa versión con `rustup toolchain install 1.100.0 --profile minimal`.

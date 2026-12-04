@@ -4,7 +4,7 @@ Nadir busca errores en APIs HTTP locales. Ejecuta un **flujo de trabajo** de var
 
 Tú describes el flujo en un archivo YAML (el *experimento*), y las operaciones HTTP se toman de la especificación OpenAPI de tu servicio.
 
-> **Estado actual.** Nadir prueba valores de catálogos fijos, valores derivados del esquema OpenAPI de cada campo (`mode: schema`) y tus propios valores. Con `strategy: fuzz` añade una fase de **casos aleatorios** reproducibles por semilla con las mismas fuentes. El fuzzing es de caja negra. `validate`, `run` y `replay` rechazan `target.coverage` en el YAML, y `run` rechaza la opción de línea de comandos `--corpus`. Más detalles en [Limitaciones](doc/limitations.md#limitaciones).
+**Qué puede probar:** APIs HTTP con cuerpos JSON (`protocol: http`), el parser HTTP con peticiones mal formadas (`http_raw`), comandos y servicios locales con sus variables de entorno y archivos de configuración (`cli`), y recargas de archivos en caliente (`file`). Prueba valores de catálogos fijos, valores derivados del esquema OpenAPI y tus propios valores, y con `strategy: fuzz` añade casos aleatorios reproducibles. Lo que todavía no hace está en [Limitaciones](doc/limitations.md).
 
 ---
 
@@ -12,25 +12,112 @@ Tú describes el flujo en un archivo YAML (el *experimento*), y las operaciones 
 
 En esta página:
 
-1. [Cómo funciona](#cómo-funciona)
-2. [Inicio rápido (demo)](#inicio-rápido-demo)
-3. [Comandos y códigos de salida](#comandos-y-códigos-de-salida)
+1. [Inicio rápido (demo)](#inicio-rápido-demo)
+2. [Por dónde seguir](#por-dónde-seguir)
+3. [Conceptos](#conceptos)
+4. [Cómo funciona](#cómo-funciona)
+5. [Comandos y códigos de salida](#comandos-y-códigos-de-salida)
 
-Documentación de referencia, en [`doc/`](doc/):
+---
+
+## Inicio rápido (demo)
+
+Requisitos: Linux, Rust estable con Cargo, Python 3.9 o superior y los puertos locales 8080, 8081 y 8091 libres. Ejecuta los comandos desde la raíz del repositorio. No hace falta definir ninguna variable de entorno.
+
+Compila y deja `nadir` en el `PATH` de esta terminal, para que los comandos de la documentación funcionen tal cual:
+
+```bash
+cargo build
+```
+```bash
+export PATH="$PWD/target/debug:$PATH"
+```
+```bash
+nadir run examples/create-record/experiment.yaml
+```
+
+El bloque [`target`](doc/experiment.md#target-que-nadir-arranque-tu-servicio) del experimento hace que Nadir arranque la API de ejemplo ([tests/fixtures/python_api/server.py](tests/fixtures/python_api/server.py)), espere a que responda en `/health`, ejecute [el experimento create-record](examples/create-record/experiment.yaml) y pare la API al terminar. Salida esperada (el pid, la duración y el identificador de la corrida cambian):
+
+```text
+Target ready: pid 12844 at http://127.0.0.1:8080
+Endpoints: 4
+Enumeration cases: 7
+Cases: 8/8
+Findings: 0
+Duration: 0.2s
+Stop reason: EnumerationComplete
+Run record: examples/create-record/.nadir/runs/<run-id>/run.json
+```
+
+`Enumeration cases: 7` cuenta las variantes: 2 valores de cabecera (`en`, `es`) más 5 valores *edge cases* para `title`. `Cases: 8/8` suma el caso base. `Findings: 0` significa que ninguna regla falló, y el código de salida es `0`.
+
+Ahora activa un error a propósito en el servidor (la plantilla devuelve un título distinto cuando `Accept-Language: es`):
+
+```bash
+NADIR_FIXTURE_MODE=title_regression nadir run examples/create-record/experiment.yaml
+```
+
+```text
+crash: template-title-preserved · get_template · header.Accept-Language = "es" · HTTP 200 → examples/create-record/artifacts/crashes/<fecha>-<id>.json
+step get_template, rule template-title-preserved: fail; expected "Invoice Template", observed "Invoice Template (draft)"
+change: header.Accept-Language = "es"
+case record: examples/create-record/.nadir/runs/<run-id>/cases/0002.json
+replay: nadir replay 'examples/create-record/experiment.yaml' --case 'examples/create-record/.nadir/runs/<run-id>/cases/0002.json'
+…
+Findings: 1
+```
+
+Cómo leerlo: falló la regla `template-title-preserved` del paso `get_template`; el caso que la hizo fallar cambió la cabecera `Accept-Language` a `"es"`. El código de salida es `1`.
+
+Para reproducir ese caso concreto, **copia la línea `replay:` que imprimió Nadir** y ejecútala con y sin el error:
+
+```bash
+NADIR_FIXTURE_MODE=title_regression nadir replay 'examples/create-record/experiment.yaml' --case 'examples/create-record/.nadir/runs/<run-id>/cases/0002.json'
+```
+Sale con `1`: el error sigue.
+
+```bash
+nadir replay 'examples/create-record/experiment.yaml' --case 'examples/create-record/.nadir/runs/<run-id>/cases/0002.json'
+```
+Sale con `0`: corregido.
+
+[`demo.py`](examples/create-record/demo.py) hace lo mismo con opciones más cortas: `python3 examples/create-record/demo.py [--regression] [--case archivo.json]`.
+
+---
+
+## Por dónde seguir
+
+1. **[Guía: tu primer experimento](doc/guide.md).** Un tutorial que puedes copiar y correr contra la API de ejemplo, y luego adaptar a tu servicio. Incluye los demás ejemplos del repositorio.
+2. **[El archivo de experimento](doc/experiment.md).** Todas las opciones: `target`, `bind`, `auth`, `outputs`, `hidden`, `max_cases`, fuzzing.
+3. **[`cases`: qué variar](doc/cases.md)** y **[`oracles`: qué es un error](doc/oracles.md).** Los dos bloques que escribirás más.
+4. **[Pantalla, resultados y reproducción](doc/output.md).** Cómo leer la salida, dónde queda la evidencia y cómo usar `replay`.
+
+Referencia:
 
 | Página | Contenido |
 |---|---|
-| [Mapa de capacidades](doc/capabilities.md) | Protocolos, mutadores, modos, reglas implícitas, selectores y `replay`, en tablas |
-| [Configuración: el archivo de experimento](doc/experiment.md) | Estructura completa, `exploration`, `max_cases`, referencias `${...}`, `target`, `bind`, `auth`, `outputs`, `hidden` |
-| [`cases`: qué variar](doc/cases.md) | Mutadores `json` y `http`, corpus de texto, `examples`, nombres de claves y sintaxis JSON |
-| [`http_raw` y `malform`](doc/http-raw.md) | Peticiones HTTP mal formadas |
+| [Mapa de capacidades](doc/capabilities.md) | Protocolos, mutadores, modos, reglas implícitas y selectores, en tablas |
 | [`protocol: cli`](doc/cli.md) | Comandos locales, `env_file`, `workdir`, `service`, mutador `envar` y `mode: spec` |
+| [`http_raw` y `malform`](doc/http-raw.md) | Peticiones HTTP mal formadas |
 | [`protocol: file`](doc/file.md) | Reemplazar archivos del target en medio del caso, para probar recargas |
-| [`oracles`](doc/oracles.md) | Qué se considera un error y selectores |
-| [Pantalla, resultados y reproducción](doc/output.md) | `print`, `debug`, registros, `replay`, `artifacts/crashes/`, diagnósticos |
-| [Guía: probar tu propio servicio](doc/guide.md) | Pasos para tu servicio y ejemplos incluidos |
 | [Limitaciones](doc/limitations.md) | Lo que Nadir todavía no hace |
-| [Arquitectura del código](doc/architecture.md) | Módulos y flujo interno |
+| [Arquitectura del código](doc/architecture.md) | Para contribuir: módulos, flujo interno y compatibilidad de los registros |
+
+---
+
+## Conceptos
+
+| Término | Qué es |
+|---|---|
+| **Experimento** | El archivo YAML que describe el flujo, qué variar y qué comprobar. |
+| **Paso** (`steps`) | Una petición HTTP, un comando local o una escritura de archivos. Los pasos de un caso se ejecutan en orden. |
+| **Caso base** | El flujo completo con los valores normales. Tiene que pasar para que las variantes tengan sentido. |
+| **Caso** o **variante** | El flujo completo otra vez, con un cambio. Cada caso se guarda en `cases/NNNN.json`. |
+| **Mutador** (`cases.mutators`) | Qué parte de la petición cambia y con qué valores (su **modo**: `edge_cases`, `schema`, `raw`…). |
+| **Oráculo** o **regla** (`oracles`) | Una comprobación sobre la respuesta: status, esquema, un campo. Algunas reglas son **implícitas**: Nadir las agrega sola según el mutador, como `schema:rejects-invalid`. |
+| **Hallazgo** (`Findings`) | Una regla que falló. Los casos que hacen fallar la misma regla en el mismo paso cuentan como un solo hallazgo. En pantalla y en `artifacts/crashes/` cada caso que hace fallar una regla se llama *crash*, aunque el servicio no se haya caído. |
+| **Inconcluso** | No hubo respuesta utilizable (timeout, conexión cortada): la regla ni pasa ni falla. |
+| **Replay** | Repetir un caso guardado para comprobar si el error sigue. |
 
 ---
 
@@ -82,57 +169,9 @@ Paso a paso:
 
 ---
 
-## Inicio rápido (demo)
-
-Requisitos: Linux, Rust estable con Cargo, Python 3.9 o superior y los puertos locales 8080, 8081 y 8091 libres. Ejecuta los comandos desde la raíz del repositorio. No hace falta definir ninguna variable de entorno.
-
-```bash
-cargo build
-```
-```bash
-./target/debug/nadir run examples/create-record/experiment.yaml
-```
-
-El bloque [`target`](doc/experiment.md#target-que-nadir-arranque-tu-servicio) del experimento hace que Nadir arranque la API de ejemplo ([tests/fixtures/python_api/server.py](tests/fixtures/python_api/server.py)), espere a que responda en `/health`, ejecute [el experimento create-record](examples/create-record/experiment.yaml) y pare la API al terminar. Salida esperada:
-
-```text
-Target ready: pid 12844 at http://127.0.0.1:8080
-Enumeration cases: 7
-Findings: 0
-Stop reason: EnumerationComplete
-Run record: …/examples/create-record/.nadir/runs/<run-id>/run.json
-```
-
-`Enumeration cases: 7` cuenta las variantes, sin incluir el caso base: 2 valores de cabecera (`en`, `es`) más 5 valores *edge cases* para `title`.
-
-Ahora activa un error a propósito en el servidor (la plantilla devuelve un título distinto cuando `Accept-Language: es`):
-
-```bash
-NADIR_FIXTURE_MODE=title_regression ./target/debug/nadir run examples/create-record/experiment.yaml
-```
-
-```text
-step get_template, rule template-title-preserved: fail; expected "Invoice Template", observed "Invoice Template (draft)"
-case record: …/.nadir/runs/<run-id>/cases/0002.json
-replay: nadir replay '…/experiment.yaml' --case '…/cases/0002.json'
-Findings: 1
-```
-
-El código de salida es `1`. Reproduce ese caso concreto con y sin el error:
-
-```bash
-case_file='/ruta/de/la/linea/case-record.json'
-NADIR_FIXTURE_MODE=title_regression ./target/debug/nadir replay examples/create-record/experiment.yaml --case "$case_file"   # sale con 1: el error sigue
-./target/debug/nadir replay examples/create-record/experiment.yaml --case "$case_file"                                       # sale con 0: corregido
-```
-
-[`demo.py`](examples/create-record/demo.py) hace lo mismo con opciones más cortas: `python3 examples/create-record/demo.py [--regression] [--case archivo.json]`.
-
----
-
 ## Comandos y códigos de salida
 
-Compila con `cargo build` y usa `target/debug/nadir`, o sustituye `nadir` por `cargo run --` desde la raíz.
+Compila con `cargo build` y usa `target/debug/nadir` (o añade `target/debug` al `PATH`, como en el inicio rápido), o sustituye `nadir` por `cargo run --` desde la raíz. La salida de Nadir está en inglés.
 
 | Comando | Qué hace |
 |---|---|
@@ -148,5 +187,7 @@ Si tu experimento usa una variable de entorno sin valor por defecto (`${env.NOMB
 | `0` | La validación fue correcta, o la ejecución terminó con estado `passed`. |
 | `1` | Hay al menos un hallazgo: una regla falló o el servicio arrancado por Nadir se cayó. |
 | `2` | Error de configuración o de infraestructura (por ejemplo, el `target` no arrancó), ejecución incompleta (timeout, conexión cortada, caso base incompleto) o fallo de una regla `setup`. |
+
+**Con `strategy: fuzz` y `duration_s`, espera a menudo un `2` aunque no haya hallazgos.** Cuando vence el plazo, el caso que estaba en curso se corta y queda inconcluso, y una corrida con un caso inconcluso y sin hallazgos sale con `2`. Pasa con el ejemplo `fuzz-probe`: la salida muestra `step probe: deadline_expired`. Revisa `Findings:` y las líneas de pasos inconclusos antes de tratarlo como un fallo de infraestructura. Más detalles en [`exploration`](doc/experiment.md#exploration-enumeración-o-fuzzing).
 
 En CI, ejecuta `nadir run experiment.yaml` directamente para conservar el código devuelto por Nadir.

@@ -2,6 +2,8 @@
 
 ## Estructura completa
 
+Este bloque es un mapa de todas las opciones, no un experimento para copiar: los `{}` marcan bloques que se explican más abajo. Para uno que funciona, empieza por la [guía](guide.md).
+
 ```yaml
 version: 1                       # obligatorio, solo existe la versión 1
 
@@ -29,23 +31,30 @@ experiment:
     cli:
       timeout_ms: 5000                  # opcional, por defecto 5000
 
-  steps:                        # se requiere al menos un paso
+  steps:                        # se requiere al menos un paso; se ejecutan en orden
     - id: login                  # identificador único del paso
-      protocol: http             # http, http_raw (peticiones mal formadas) o cli (comando local)
-      format: json               # opcional; JSON es el valor predeterminado
+      protocol: http             # http, http_raw (peticiones mal formadas), cli (comando local) o file
       operation_id: login        # operationId en el OpenAPI
-      # operation_path: "/login.post"  # alternativa por plantilla y método
-      bind: { ... }              # valores de entrada fijos
-      auth: { ... }              # token bearer
-      outputs: { ... }           # valores para pasos posteriores
-      cases: { ... }             # qué variar en este paso
-      oracles: [ ... ]           # qué comprobar en este paso
+      # operation_path: "/login.post"  # alternativa: plantilla de ruta y método
+      body_example: {user: admin}      # opcional: cuerpo inicial; si no, el example del OpenAPI
+      bind: {}                   # valores de entrada fijos (ver bind)
+      auth: {}                   # token bearer (ver auth)
+      outputs: {}                # valores para pasos posteriores (ver outputs)
+      cases: {}                  # qué variar en este paso (ver cases.md)
+      oracles: []                # qué comprobar en este paso (ver oracles.md)
       print: true                # opcional: muestra la plantilla de la petición
       debug: true                # opcional: muestra cada petición antes de enviarla
-      command: ["./app", "run"]  # protocol: cli — programa y argumentos
-      env:                       # protocol: cli — entorno inicial
+
+    - id: render                 # un paso cli (ver cli.md)
+      protocol: cli
+      command: ["./app", "run"]  # programa y argumentos
+      env:                       # entorno del proceso (no hereda el de Nadir)
         VAR: valor
 ```
+
+**Nombres anteriores.** `adapters` y `adapter` siguen siendo válidos como alias de `protocols` y `protocol` (los ejemplos del repositorio los usan). En cada nivel se escribe un solo nombre. El campo opcional `format` de un paso solo admite `json`, el valor por defecto.
+
+**Anclas de YAML.** Nadir lee YAML estándar, así que `&nombre` y `*nombre` repiten un bloque sin copiarlo: `body_example: &trio {…}` en un paso y `body_example: *trio` en los siguientes, o un mismo `expect: &never_valid {…}` en varios mutadores. La copia es exacta. `<<:` no combina bloques: Nadir no aplica esa extensión, así que en un `body_example` quedaría como una clave `<<` del JSON enviado.
 
 **`max_path_chars`** (solo `protocol: http`, de 1 a 65 534, por defecto 4096) limita el largo de los valores **aleatorios** de parámetros de ruta: las mutaciones que parten del catálogo o de tus `values` pueden crecer mucho, y codificadas con `%XX` armarían URLs más largas de lo que el cliente HTTP acepta (65 534 bytes). Con 4096 siempre caben; hasta 5461 también, porque un carácter ocupa como mucho 12 bytes codificado. Por encima, algunos casos pueden salir como `unsendable` (petición no enviable, no un fallo del servicio). Súbelo para apuntar al límite de URL del servicio (muchos responden `414` a partir de 8 KB). No afecta a los generadores (`alpha`, `raw`…, que usan su `length`), a los casos enumerados ni a `http_raw`, que escribe la petición byte a byte y no tiene ese límite.
 
@@ -56,8 +65,6 @@ experiment:
 **`base_url` y `remote`.** Sin `remote`, `base_url` tiene que ser una IP literal de loopback (`127.0.0.0/8` o `[::1]`); un nombre, incluido `localhost`, o cualquier otra IP se rechaza al validar, con un mensaje que lo dice. Con `protocols.http.remote: true` se acepta cualquier host, por nombre o por IP: `http://api.ejemplo.com:8080`, `http://10.0.0.5:3000`, o `https://…` con un certificado público. La línea existe porque Nadir envía casos agresivos (`malform`, `unconstrained`, firmas alteradas): salir de tu máquina tiene que ser una decisión escrita, no un error de tipeo. Dos cosas siguen siendo locales aunque haya `remote`: el bloque `target`, porque Nadir arranca ese proceso en tu máquina (con un `base_url` fuera de loopback, la validación lo rechaza), y `service.ready` de los pasos `cli`. `http_raw` habla solo `http` plano; resuelve el nombre una vez al empezar y prueba cada dirección que obtiene. Nadir no sigue redirecciones: un 3xx se registra como la respuesta de ese paso.
 
 **HTTPS y `tls_skip_verify`.** Con un `base_url` `https://`, Nadir verifica el certificado del servidor contra las raíces públicas. Un certificado autofirmado, como el de un servicio de laboratorio, se rechaza, el caso base queda incompleto y el paso dice `transport_error (tls_failed, before_headers)`. Con `protocols.http.tls_skip_verify: true`, Nadir habla TLS sin verificar el certificado y lo avisa al empezar: `warning: TLS verification is off for https://…; the server's certificate is not checked`. Úsalo con servidores de prueba: junto a `remote: true`, la API key y los demás valores irían a un servidor cuya identidad nadie comprobó. Con un `base_url` `http://`, `tls_skip_verify` da error al validar. Las sondas de disponibilidad del bloque `target` usan la misma configuración. `http_raw` todavía no habla TLS: un paso `http_raw` con un `base_url` `https://` da error al validar. El cuerpo de una respuesta se lee hasta 256 KiB y lo que pasa de ahí se corta.
-
-`protocol` selecciona cómo se comunica Nadir con el objetivo y `format` cómo procesa el contenido. Los nombres anteriores `adapters` y `adapter` siguen siendo válidos como alias de `protocols` y `protocol`. En cada nivel se escribe un solo nombre.
 
 Cada paso debe elegir un selector. `operation_path: "/sign/{kid}.post"` selecciona la operación `POST` de la plantilla exacta `/sign/{kid}`, aunque el OpenAPI omita `operationId`. El método admite mayúsculas y minúsculas. Los valores de parámetros como `kid` se siguen pasando con `bind`.
 
@@ -106,7 +113,7 @@ En las cabeceras solo se envía ASCII visible, para que la petición se pueda co
 - **Para qué sirve:** como cada firma guarda su último caso, la derivación recorre el espacio de entradas en vez de quedarse en el primer ejemplo. Encuentra, por ejemplo, la longitud exacta que exige un perfil aunque el generador nunca la elija, y sigue explorando desde las entradas que el servicio sí acepta.
 - **Determinista:** con la misma semilla y las mismas respuestas del servicio, la corrida es la misma.
 
-**Reproducible.** Un caso sorteado se regenera a partir de la semilla, la iteración, la versión del generador y `max_fields` si se declaró. El generador actual es el `4`: igual al `2`, pero sin las listas exactas y guardando de qué mutador salió cada cambio. Los casos guardados con el `2` se siguen regenerando con el `2`. Un caso derivado depende de lo que pasó antes, así que se guarda con generador `3` y sus valores, y `replay` los usa tal cual. `replay` exige el mismo contenido del YAML. En los registros de versión 10 también verifica las huellas del OpenAPI y de las fuentes de mutación. Los registros antiguos sin `generator` usan la regla anterior de 1 a 3 campos. [Compatibilidad de los registros](capabilities.md#6-registros-y-replay).
+**Reproducible.** Un caso sorteado se regenera a partir de la semilla y la iteración guardadas, así que `replay` envía lo mismo. Un caso derivado del corpus depende de lo que pasó antes en la corrida, así que guarda sus valores y `replay` los usa tal cual. En los dos casos, `replay` exige el mismo YAML, el mismo OpenAPI y los mismos archivos de mutación ([qué puede cambiar](capabilities.md#6-registros-y-replay)).
 
 **Qué se guarda.** La fase aleatoria conserva hasta 200 casos en total. Toma hasta cinco muestras por regla y una muestra por combinación de código de salida y señal del target. Esa muestra de caída se guarda siempre, aunque ya se haya llegado a los 200, para que cada caída distinta tenga un caso que repetir con `replay`. Si se interrumpe un caso al vencer el plazo, puede guardarse dentro del mismo límite. Todas las ocurrencias de un hallazgo cuentan aunque ya exista una muestra. `run.json` incluye un resumen en `"fuzz"`: `seed`, `executed`, `kept`, `incomplete`, `responses` (por paso, cuántos casos terminaron en cada status o resultado), `signatures`, `corpus`, `derived` y, si se llenó el corpus, `unsaved_signatures`. La salida muestra:
 
@@ -131,7 +138,11 @@ Los casos aleatorios no llevan la regla implícita `schema:rejects-invalid`, por
 
 ## Referencias `${...}`
 
-Se pueden usar en `bind`, `auth.bearer` y, en el caso de `${case.id}`, en `expect.equals`. En el bloque `target` solo se permiten `${env.…}` y `${target.port}`.
+Dónde se pueden usar:
+- **`bind`, `auth.bearer` y las `variants` de [`concurrent`](#concurrent-enviar-a-la-vez):** todas.
+- **Valores de oráculos y de `expect` de mutadores** (`equals`, `one_of`, `not_equals`, `length_equals`, `contains`, `not_contains`): `${steps.<id>.outputs.<nombre>}` entero, de un paso anterior o del mismo ([comparar con otro paso](oracles.md#comparar-con-otro-paso)); `${case.id}` en `equals`.
+- **`env` de un paso `cli`:** `${env.…}`, `${case.id}` y `${target.port}` ([cli.md](cli.md)).
+- **Bloque `target`:** solo `${env.…}` y `${target.port}`.
 
 | Referencia | Valor |
 |---|---|
@@ -173,7 +184,7 @@ target:
 | `workdir.copy` | Arranca el proceso en una copia temporal en lugar de la carpeta del YAML. Ver [Estado aislado](#estado-aislado-workdir-y-restart). No se combina con `cwd`. |
 | `restart` | `each_run` (por defecto): un arranque por corrida. `each_case`: un arranque, sobre una copia nueva, por cada caso. Requiere `workdir`. |
 
-Declara `ready.path: /` si la sonda debe consultar la raíz. Con una `base_url` que termina en `/api`, `ready.path: /health` consulta `/health` y `ready.path: /api/health` consulta `/api/health`. La query de la sonda se puede declarar en `ready.path`. Al actualizar un YAML que usaba la ruta implícita, la huella cambia. Genera nuevos registros con `nadir run` para reproducir casos con esa configuración.
+Declara `ready.path: /` si la sonda debe consultar la raíz. Con una `base_url` que termina en `/api`, `ready.path: /health` consulta `/health` y `ready.path: /api/health` consulta `/api/health`. La query de la sonda se puede declarar en `ready.path`.
 
 Cómo se comporta:
 
@@ -227,7 +238,9 @@ bind:
 
 - `body_example` permite declarar el cuerpo JSON inicial en el paso. Si se omite, Nadir usa el `example` del `requestBody` del OpenAPI cuando existe. Los valores de `bind` se aplican encima, y los campos que solo aparecen en el ejemplo se pueden mutar.
 - Todos los parámetros de ruta obligatorios (`{id}`) deben tener un `bind` de tipo `path.`.
-- Los valores pueden ser cadenas, números, booleanos u objetos JSON.
+- Los valores pueden ser cadenas, números, booleanos, listas u objetos JSON.
+- **Tipo de una referencia:** un valor que es **entero** una referencia (`body.shares: "${steps.split.outputs.shares}"`) conserva el tipo JSON de lo que referencia: una lista sigue siendo lista y un número sigue siendo número. Con texto alrededor (`"Bearer ${…}"`) el resultado es siempre texto.
+- **Índices:** en `body.<ruta>`, un número elige un elemento de una lista que ya existe en el cuerpo (`body.shares.0`, `body.items.1.ref`) y `*` los elige todos (`body.items.*.profile`). El elemento tiene que existir en el `body_example` (o en el ejemplo del OpenAPI): un índice fuera de la lista no escribe nada. Para enviar tres elementos que vienen de otros pasos, declara una lista de tres en `body_example` y reemplaza cada uno con su `bind`.
 - **No se puede mutar un campo del cuerpo que tenga `bind`,** salvo que el `bind` sea entero una salida de un paso anterior (abajo). Nadir lo rechaza para que la variante sea inequívoca. Los campos se comparan por segmentos: `bind: body.metadata` choca con un mutador sobre `metadata.source`, pero `body.subtitle` no choca con `title`. Las cabeceras y los parámetros de ruta **sí** se pueden mutar aunque tengan `bind`: el caso base envía el valor del `bind` y cada caso mutado lo reemplaza (ver [`http`](cases.md#http-cabeceras-y-parámetros-de-ruta)).
 
 ### Mutar lo que devolvió un paso anterior

@@ -98,7 +98,7 @@ Cada entrada de `workdir.copy` debe tener su propio destino. Si dos rutas se ref
 
   Debajo van los valores de `env` (también los de variables mutadas: son la base que cambia cada caso; las referencias quedan sin expandir, `${env.NOMBRE}`) y cuántas variables vienen del `env_file`. Los valores de `hidden` salen como `[hidden]`. **`debug`** muestra solo la variable que cambió en ese caso, con el valor que tenía (`APP_MODE = "nadir-invalid"   (was: "dev")`), y el resultado (`result: exited 1 before ready · …` o `result: ready, stopped with 0`).
 
-**Límite actual:** Los pasos CLI no generan `outputs` que otros pasos puedan consumir. Las referencias `${steps.<id>.outputs.<name>}` no funcionan entre pasos CLI. Esta limitación se levantará en una versión futura.
+**Límite actual:** los pasos CLI no generan `outputs` que otros pasos puedan consumir, así que `${steps.<id>.outputs.<nombre>}` no funciona entre pasos CLI.
 
 ## `use: envar`: variar variables de entorno
 
@@ -163,7 +163,7 @@ cases:
 - Una misma variable no puede aparecer dos veces en el mismo mutador ni en varios mutadores del paso (dos reglas chocarían en `replay`). Usa otro paso con el mismo comando para combinar modos.
 - **Orden de los casos:** en la forma de mapa, los casos van ordenados por nombre de variable, porque un mapa YAML no tiene orden propio y `replay` necesita uno estable.
 - La forma de lista requiere exactamente uno de `mode`, `path` o `values`. La de mapa requiere exactamente uno de `value`, `values` o `path` en cada variable, y no admite `mode`, `length`, `path` ni `values` en el mutador.
-- `length` requiere `reference` y un modo que genere texto (`alpha`, `alphanum`, `num` o `raw`).
+- `length` requiere `reference` y un modo generador (`alpha`, `alphanum`, `num`, `raw`, `hex` o `base64url`).
 - Los campos de otros mutadores (`fields`, `seed`, `repetitions`, `keys`, `rename_to`, `expect_status`) y `only` fuera de `mode: spec` dan error en lugar de ignorarse.
 - `print` muestra cada regla con su detalle: `APP_LABEL={{raw}}   (random values, length ~64, max 256)`, `APP_PATH={{file}}   (12 cases, from ./payloads.txt)`.
 
@@ -267,7 +267,7 @@ cases:
 - `Security` si la salida contiene el valor inyectado (cada uno lleva una marca `nadir-…` única);
 - `Assertion` si el error no dice dónde: `line N` para los casos de línea, o el nombre del archivo para los del archivo entero.
 
-Un crash aparece como `envfile:refuses · serve · unknown_name · exited 0`. Cada registro de caso `envfile` de versión 8 guarda el paso, el nombre del caso, el archivo de destino de `workdir.copy` y el SHA-256 de los bytes base. Si cambia el archivo base, incluso en un comentario o salto de línea, `replay` sale con código `2` antes de arrancar el target o ejecutar un paso. Los registros de versión 7 pueden reproducirse con un aviso de base sin verificar. Si el nombre se repite, la versión 7 usa el primer archivo que lo declara.
+Un crash aparece como `envfile:refuses · serve · unknown_name · exited 0`. Cada caso `envfile` guarda el paso, el nombre del caso, el archivo de destino de `workdir.copy` y el SHA-256 del archivo base. Si cambia el archivo base, incluso en un comentario o un salto de línea, `replay` sale con código `2` antes de arrancar el target o ejecutar un paso.
 
 ## `use: json` y `use: body` con `file`: mutar un archivo JSON
 

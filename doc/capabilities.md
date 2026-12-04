@@ -73,7 +73,8 @@ La regla es que todo modo funcione en todo mutador. Si un transporte no puede ll
 
 **Sin equivalente en los demás, a propósito:**
 - `malform`, `envfile` y `body` rompen el mensaje, el archivo o el texto del cuerpo completo, no un valor (`body` usa los alfabetos de los generadores);
-- `non_unicode` solo existe en `envar`, porque JSON y las cabeceras no pueden llevar bytes que no son UTF-8.
+- `non_unicode` solo existe en `envar`, porque JSON y las cabeceras no pueden llevar bytes que no son UTF-8;
+- `methods` solo existe en `http`, sobre el campo `method`: prueba los métodos que la ruta no declara.
 
 ## 4. Reglas implícitas
 
@@ -115,25 +116,20 @@ Se agregan solas a los casos de su tipo. Las tres primeras se suman a tus orácu
 
 ## 6. Registros y `replay`
 
-Cada caso guardado se repite con `nadir replay`. El tipo de caso decide la versión del registro y desde dónde se reconstruye:
+Cada caso guardado se repite con `nadir replay`. Un caso no guarda los valores que envió, sino cómo reconstruirlos: el nombre del valor en el catálogo (`wrong_type_number`, `script_tag`), la línea de un archivo, el nombre de la malformación, o la semilla y la iteración de un caso aleatorio.
 
-| Versión | Tipo de caso | Se reconstruye desde |
-|---|---|---|
-| 1 | Registros antiguos | Su posición en el catálogo |
-| 2 | Caso base, variante de un mutador (también `json` con `file`), ejemplo con `field`/`value`, caso aleatorio histórico | El nombre del valor en el catálogo, el ejemplo, o la semilla y la iteración |
-| 3 | `file` / `file_fuzz` | La línea, la iteración y la huella del archivo |
-| 4 | Ejemplo que cambia el JSON entero (`syntax`, renombre fijo) | El ejemplo guardado |
-| 5 | `malform` | El nombre de la malformación |
-| 6 | `envar` | La variable y el caso (`value`, `line`, `spec`, `catalog`, `unset`) |
-| 7 | `envfile` histórico | El nombre del caso |
-| 8 | `envfile` | El nombre del caso, el archivo copiado y su huella |
-| 9 | Caso enumerado de `body` histórico | El tamaño o el número y la repetición del cambio |
-| 10 | Caso enumerado de `body` o caso aleatorio | El identificador del caso o la semilla y la iteración, con huellas de las fuentes |
-| 11 | Caso con `target.workdir` | La versión del tipo de caso y las huellas de los archivos de estado inicial del target |
+Por eso `replay` se niega, con código `2` y antes de arrancar el servicio, si cambió algo de lo que necesita para reconstruir el caso:
 
-`replay` se niega si el YAML del experimento cambió o si cambió el archivo de un caso de `path`, `file` o `file_fuzz`, o el archivo de origen de una variante de `json` con `file`. Un caso aleatorio o un caso `body` HTTP de versión 10 también requiere el OpenAPI original. Las variantes individuales pueden usar un OpenAPI actualizado si el campo y el valor guardado siguen siendo compatibles.
+| Cambió… | ¿`replay` funciona? |
+|---|---|
+| El YAML del experimento (aunque sea un comentario) | No |
+| El archivo de un caso de `path`, `file`, `file_fuzz`, `envfile`, o el archivo de origen de `json`/`body` con `file` | No |
+| Los archivos de estado de `target.workdir` (salvo los de `program_files`) | No |
+| El OpenAPI, en un caso aleatorio o de `body` | No |
+| El OpenAPI, en una variante enumerada | Sí, si el campo y el valor siguen siendo compatibles; lo avisa con `Replay used a changed OpenAPI contract` |
+| El código de tu servicio | Sí: es justo lo que quieres comprobar |
 
-Si cambia o falta una fuente registrada en la versión 10, `replay` devuelve código `2` antes del arranque. Los casos históricos de `body` y los aleatorios sin huellas se pueden reproducir con un aviso de fuentes sin verificar. [Formato de las huellas](output.md).
+Los casos guardados con versiones anteriores de Nadir se siguen pudiendo repetir; algunos avisan de que no pueden verificar sus fuentes. El formato de cada versión de registro está en [Arquitectura: versiones de los registros](architecture.md#versiones-de-los-registros).
 
 ## 7. Diagnósticos fuera de los oráculos
 
@@ -146,7 +142,7 @@ No todo lo que sale mal es un hallazgo de una regla. Esto es lo que Nadir regist
 | `transport_error`: `connection_failed`, `timeout`, `reset`, `connection_closed`, `body_read_failed` | La petición salió y la conexión falló | `artifacts/transport-errors/`, una captura por paso, motivo y fase |
 | `transport_error (unsendable)` | El cliente HTTP no pudo armar la petición (URL de más de 65 534 bytes, cabecera inválida): no llegó nada al servicio | Solo en el caso; los oráculos del paso quedan `inconclusive` |
 | `transport_error (tls_failed)` | El servidor HTTPS presentó un certificado que Nadir no acepta (autofirmado sin `tls_skip_verify: true`, nombre que no coincide) o el handshake falló | `artifacts/transport-errors/`, una captura por paso, motivo y fase |
-| `invalid_url`, `destination_rejected` | La configuración apunta a una URL inválida, o fuera de loopback sin `protocols.http.remote: true` (los registros viejos dicen `non_loopback`) | Error de preparación |
+| `invalid_url`, `destination_rejected` | La configuración apunta a una URL inválida, o fuera de loopback sin `protocols.http.remote: true` | Error de preparación |
 | Enumeración cortada por `max_cases` | Quedaron casos enumerados sin correr (los últimos del orden: `malform`, `body`, `envar`) | Solo en la salida: el progreso (`Enumeration cases: 40/185 · max_cases runs 99`) y el resumen (`99 of 185 (max_cases reached: …)`); no cambia el código de salida |
 
 En los casos que juzgan `wire:handled` y `body:handled`, un timeout o un cierre de conexión es parte de la regla (falla o pasa según cada una), no un error de transporte. Detalles en [`output.md`](output.md#diagnósticos-fuera-de-los-oráculos).
